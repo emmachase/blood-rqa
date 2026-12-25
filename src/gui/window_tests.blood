@@ -250,6 +250,25 @@ test "the import field has an arrow when a press opens its accounts" {
     }
 }
 
+test "light cone warps are 75/25, character warps 50/50" {
+    provide { std.sys.Clock.Live } {
+        for scene in ["warp-history", "warp-screen", "warp-correct", "warp-set-pity"] {
+            for pool in [rqa.warps.Pool.Character, rqa.warps.Pool.LightCone] {
+                let k = bench(scene)
+                k.app.warps.pool = pool
+                let row = if k.app.warps_stats(pool) is .Some(stats) { stats.fives[0].row ?? 0 } else { 0 }
+                if scene == "warp-correct" { k.app.edit_pull(pool, row) }
+                if scene == "warp-set-pity" { k.app.edit_counters(pool, false) }
+                // The other warp has to be gone
+                let _ = tell(mut k, "step 3000")
+                let said = tell(mut k, "snap --all")
+                let other = if pool == .LightCone { "50/50" } else { "75/25" }
+                assert(said.contains(pool.toss()) && !said.contains(other))
+            }
+        }
+    }
+}
+
 test "the latest pulls are all there, down to what's before the first" {
     provide { std.sys.Clock.Live } {
         let k = bench("warp-history")

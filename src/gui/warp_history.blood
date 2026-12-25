@@ -70,7 +70,7 @@ priv fn history_heading(mut a: App, mut ui: sp.Ui, stats: rqa.warps.PoolStats, s
             figure(mut ui, grouped(stats.count5), "5-stars", t)
             figure(mut ui, grouped(stats.count4), "4-stars", t)
             if stats.avg_pity5 is .Some(avg) { figure(mut ui, fixed(avg, 1), "average 5-star pity", t) }
-            if stats.played5 > 0 { figure(mut ui, percent(stats.won5.to_f64() / stats.played5.to_f64()), "won ${stats.won5} of ${stats.played5} 50/50s", t) }
+            if stats.played5 > 0 { figure(mut ui, percent(stats.won5.to_f64() / stats.played5.to_f64()), "won ${stats.won5} of ${stats.played5} ${stats.pool.toss()}s", t) }
         }
     }
 }
@@ -106,16 +106,16 @@ priv fn fives_card(mut a: App, mut ui: sp.Ui, stats: rqa.warps.PoolStats, s: War
         if scrolls {
             // The cells' own room is what's between them
             ui.tiles("history-fives-tiles", stats.fives.len(), sp.vec2(CELL, CELL_TALL), row: .{ align: .Center }, style: .{ label: "5-stars", w: .Fill, h: .Fill, min_h: 0.0, pad_x: 22.0, pad_t: 16.0, pad_b: 4.0, fade_ends: 16.0 }) { ui, i =>
-                if five_cell(a, mut ui, stats.fives[i], t) { edit = stats.fives[i].row }
+                if five_cell(a, mut ui, s.pool, stats.fives[i], t) { edit = stats.fives[i].row }
             }
         } else {
             ui.row(w: .Fill, pad_x: 22.0, pad_y: 16.0, wrap: true) { ui =>
-                for i in 0..stats.fives.len() { ui.each(i) { ui => if five_cell(a, mut ui, stats.fives[i], t) { edit = stats.fives[i].row } } }
+                for i in 0..stats.fives.len() { ui.each(i) { ui => if five_cell(a, mut ui, s.pool, stats.fives[i], t) { edit = stats.fives[i].row } } }
             }
         }
         if rate_up {
             ui.row(w: .Fill, pad_x: 22.0, pad_t: if scrolls { 12.0 } else { 0.0 }, pad_b: 20.0, gap: 16.0, wrap: true) { ui =>
-                for (label, ink) in [("Won the 50/50", t.good), ("Guaranteed", t.gold), ("Lost the 50/50", t.bad)] {
+                for (label, ink) in [("Won the ${s.pool.toss()}", t.good), ("Guaranteed", t.gold), ("Lost the ${s.pool.toss()}", t.bad)] {
                     ui.row(key: label.clone(), gap: 6.0, align: .Center) { ui =>
                         ui.block(w: .Px(8.0), h: .Px(8.0), radius: 4.0, border: 1.5, border_color: ink)
                         ui.text(label, SMALL.ink(t.faint))
@@ -128,12 +128,12 @@ priv fn fives_card(mut a: App, mut ui: sp.Ui, stats: rqa.warps.PoolStats, s: War
 }
 
 /// One 5 star. True when it's pressed, which one with a row of its own can be
-priv fn five_cell(a: App, mut ui: sp.Ui, five: rqa.warps.Highlight, t: Theme) -> bool needs { std.sys.Clock } {
+priv fn five_cell(a: App, mut ui: sp.Ui, pool: rqa.warps.Pool, five: rqa.warps.Highlight, t: Theme) -> bool needs { std.sys.Clock } {
     let name = if a.warps_summary() is .Some(summary) { summary.name(five.item_id) } else { "" }
     let ring = outcome_color(five.outcome, t)
     let live = if five.confirmed { "" } else { "  ·  seen live, not in the game's history yet" }
     let edited = if five.correction is .Some(_) { "  ·  corrected" } else { "" }
-    let about: str = "$name  ·  pity ${five.pity}${outcome_suffix(five.outcome)}  ·  ${local(five.time, "%Y-%m-%d")}$live$edited"
+    let about: str = "$name  ·  pity ${five.pity}${outcome_suffix(pool, five.outcome)}  ·  ${local(five.time, "%Y-%m-%d")}$live$edited"
     let can = five.row is .Some(_)
     ui.button_with(
         key: "five", label: name.clone(), tone: .Quiet, w: .Px(CELL), h: .Fit, min_h: 0.0, flow: .Column, pad_x: 0.0, pad_b: 14.0, gap: 5.0, align: .Center, radius: 8.0, bg: t.text.alpha(0.0)
@@ -203,10 +203,10 @@ priv fn latest_line(a: App, mut ui: sp.Ui, stats: rqa.warps.PoolStats, line: Lin
     match line {
         .Pull(i) => if pull_row(a, mut ui, stats.recent[i], t) && stats.recent[i].pull.row is .Some(row) { mend = .Pull(row) }
         .Set(i) => if stats.recent[i].set_after is .Some(set) {
-            match marker(mut ui, "Pity set to ${describe(set)}", i == 0, t) { 1 => mend = .Counters(false), 2 => mend = .Remove(stats.recent[i].pull.row ?? rqa.warps.POOL_START), _ => {} }
+            match marker(mut ui, "Pity set to ${describe(stats.pool, set)}", i == 0, t) { 1 => mend = .Counters(false), 2 => mend = .Remove(stats.recent[i].pull.row ?? rqa.warps.POOL_START), _ => {} }
         }
         .Oldest => if stats.carried_in is .Some(carried) {
-            match marker(mut ui, "Before the first pull: ${describe(carried)}", true, t) { 1 => mend = .Counters(true), 2 => mend = .Remove(rqa.warps.POOL_START), _ => {} }
+            match marker(mut ui, "Before the first pull: ${describe(stats.pool, carried)}", true, t) { 1 => mend = .Counters(true), 2 => mend = .Remove(rqa.warps.POOL_START), _ => {} }
         } else {
             ui.row(w: .Fill, pad_t: 8.0, gap: 8.0, align: .Center) { ui =>
                 ui.text("The history may start partway, so its first pity can be short.", .{ w: .Fill, min_w: 0.0, ..SMALL.ink(t.faint) })
@@ -231,7 +231,7 @@ priv fn pull_row(a: App, mut ui: sp.Ui, recent: rqa.warps.RecentPull, t: Theme) 
     ) { ui =>
         if can {
             pressed = ui.clicked()
-            ui.tip("Correct its pity or 50/50")
+            ui.tip("Correct its pity or ${pull.pool.toss()}")
         }
         ui.block(w: .Px(3.0), h: .Px(16.0), radius: 1.5, bg: tint)
         ui.text(name, .{ w: .Fill, min_w: 0.0, lines: 1, ..(if five { LABEL } else { SMALL }).ink(ink) })
@@ -435,8 +435,8 @@ fn correction_sheet(mut a: App, mut ui: sp.Ui, t: Theme) {
                     let now: u64 = 0
                     for i in 0..4u64 { if all[i] == e.outcome { now = i } }
                     ui.col(w: .Fill, gap: 6.0) { ui =>
-                        ui.text("50/50", BODY.ink(t.text))
-                        if ui.segmented("50/50", mut now, ["Auto", "Won", "Lost", "Guaranteed"]) { e.outcome = all[now] }
+                        ui.text(e.pool.toss(), BODY.ink(t.text))
+                        if ui.segmented(e.pool.toss(), mut now, ["Auto", "Won", "Lost", "Guaranteed"]) { e.outcome = all[now] }
                     }
                 }
             } else {
@@ -450,7 +450,7 @@ fn correction_sheet(mut a: App, mut ui: sp.Ui, t: Theme) {
                     for i in 0..3u64 { if all[i] == e.guarantee5 { now = i } }
                     ui.col(w: .Fill, gap: 6.0) { ui =>
                         ui.text("Next 5-star", BODY.ink(t.text))
-                        if ui.segmented("Next 5-star", mut now, ["Auto", "50/50", "Guaranteed"]) { e.guarantee5 = all[now] }
+                        if ui.segmented("Next 5-star", mut now, ["Auto", e.pool.toss(), "Guaranteed"]) { e.guarantee5 = all[now] }
                     }
                 }
             }
@@ -473,17 +473,18 @@ priv fn pity_field(mut ui: sp.Ui, t: Theme, label: str, mut value: str, error: s
 }
 
 /// What a correction to the counters sets, in a few words
-fn describe(set: rqa.warps.Correction) -> str {
+fn describe(pool: rqa.warps.Pool, set: rqa.warps.Correction) -> str {
     let parts: Vec<str> = []
     if set.pity5 is .Some(pity) { parts.push("$pity") }
     if set.pity4 is .Some(pity) { parts.push("4★ $pity") }
-    if set.guarantee5 is .Some(sure) { parts.push(if sure { "guaranteed" } else { "50/50" }) }
+    if set.guarantee5 is .Some(sure) { parts.push(if sure { "guaranteed" } else { pool.toss() }) }
     std.text.join(parts, "  ·  ")
 }
 
 priv fn origin_label(origin: rqa.warps.KeyOrigin) -> str { match origin { .Capture => "the game", .Cache => "the game's cache", .Link => "a pasted link" } }
 
 test "a correction reads in a few words" {
-    assert(describe(rqa.warps.Correction { pity5: .Some(12), pity4: .Some(3), guarantee5: .Some(true) }) == "12  ·  4★ 3  ·  guaranteed")
-    assert(describe(rqa.warps.Correction { guarantee5: .Some(false) }) == "50/50")
+    assert(describe(.Character, rqa.warps.Correction { pity5: .Some(12), pity4: .Some(3), guarantee5: .Some(true) }) == "12  ·  4★ 3  ·  guaranteed")
+    assert(describe(.Character, rqa.warps.Correction { guarantee5: .Some(false) }) == "50/50")
+    assert(describe(.LightCone, rqa.warps.Correction { guarantee5: .Some(false) }) == "75/25")
 }

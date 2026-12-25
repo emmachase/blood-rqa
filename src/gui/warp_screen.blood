@@ -97,13 +97,13 @@ fn outcome_color(outcome: rqa.warps.Outcome, t: Theme) -> sp.Color {
 }
 
 /// How a 5 star's 50/50 went, empty when there's nothing to say
-fn outcome_words(outcome: rqa.warps.Outcome) -> str {
-    match outcome { .Won => "won the 50/50", .Guaranteed => "guaranteed", .Lost => "lost the 50/50", _ => "" }
+fn outcome_words(pool: rqa.warps.Pool, outcome: rqa.warps.Outcome) -> str {
+    match outcome { .Won => "won the ${pool.toss()}", .Guaranteed => "guaranteed", .Lost => "lost the ${pool.toss()}", _ => "" }
 }
 
 /// [[outcome_words]] to follow a 5 star's pity
-fn outcome_suffix(outcome: rqa.warps.Outcome) -> str {
-    let words = outcome_words(outcome)
+fn outcome_suffix(pool: rqa.warps.Pool, outcome: rqa.warps.Outcome) -> str {
+    let words = outcome_words(pool, outcome)
     if words.is_empty() { "" } else { ", $words" }
 }
 
@@ -640,8 +640,8 @@ priv fn pity_block(mut ui: sp.Ui, stats: rqa.warps.PoolStats, t: Theme) {
                 if stats.pool.has_rate_up() {
                     match stats.guarantee5 {
                         .Some(true) => big_pill(mut ui, "Guaranteed", t.gold)
-                        .Some(false) => big_pill(mut ui, "50/50", t.text.alpha(0.75))
-                        .None => big_pill(mut ui, "50/50?", t.text.alpha(0.5))
+                        .Some(false) => big_pill(mut ui, stats.pool.toss(), t.text.alpha(0.75))
+                        .None => big_pill(mut ui, "${stats.pool.toss()}?", t.text.alpha(0.5))
                     }
                 }
                 ui.text("of ${rates.hard} pity", LABEL.ink(t.muted))
@@ -672,7 +672,7 @@ priv fn pity_block(mut ui: sp.Ui, stats: rqa.warps.PoolStats, t: Theme) {
         }
         let to_hard = if rates.hard > stats.pity5 { rates.hard - stats.pity5 } else { 0 }
         let left: str = if in_soft { "In soft pity" } else if soft_pity is .Some(from) { "${from - 1 - stats.pity5} to soft pity, $to_hard to hard pity" } else { "$to_hard to hard pity" }
-        let four: str = match stats.guarantee4 { .Some(true) => "  ·  next 4-star featured", .Some(false) => "  ·  next 4-star a 50/50", .None => "" }
+        let four: str = match stats.guarantee4 { .Some(true) => "  ·  next 4-star featured", .Some(false) => "  ·  next 4-star a ${stats.pool.toss()}", .None => "" }
         let within: u32 = if stats.pity4 + 1 < FOUR_STAR_PITY { FOUR_STAR_PITY - stats.pity4 } else { 1 }
         ui.text("$left  ·  4-star within $within$four", SMALL.ink(t.faint))
     }
@@ -763,7 +763,7 @@ priv fn name_tags(a: App, mut ui: sp.Ui, s: WarpShown, t: Theme) {
     let .Some(item) = s.hero else { return }
     let .Some(summary) = a.warps_summary() else { return }
     let .Some(stats) = summary.pool(s.pool) else { return }
-    let under: str = if s.featured is .Some(_) { "Featured 5-star" } else if stats.fives.is_empty() { "5-star" } else { "Latest 5-star  ·  pity ${stats.fives[0].pity}${outcome_suffix(stats.fives[0].outcome)}" }
+    let under: str = if s.featured is .Some(_) { "Featured 5-star" } else if stats.fives.is_empty() { "5-star" } else { "Latest 5-star  ·  pity ${stats.fives[0].pity}${outcome_suffix(stats.pool, stats.fives[0].outcome)}" }
     let owned: str = if a.warp_roster() is .Some(r) {
         let copies = r.copies(item)
         if copies == 0 { "Not owned" } else { "Owned  ·  ${s.pool.copy_level(copies)}" }
@@ -803,7 +803,7 @@ priv fn history_strip(a: App, mut ui: sp.Ui, stats: rqa.warps.PoolStats, t: Them
     if a.warps_summary() is .Some(summary) {
         for i in 0..n {
             let five = stats.fives[n - 1 - i]
-            about.push("${summary.name(five.item_id)}  ·  pity ${five.pity}${outcome_suffix(five.outcome)}  ·  ${local(five.time, "%Y-%m-%d")}")
+            about.push("${summary.name(five.item_id)}  ·  pity ${five.pity}${outcome_suffix(stats.pool, five.outcome)}  ·  ${local(five.time, "%Y-%m-%d")}")
         }
     }
     ui.button_with(
@@ -862,7 +862,7 @@ priv fn session_row(a: App, mut ui: sp.Ui, s: WarpShown, t: Theme) {
     for recent in pulls {
         if recent.pull.rarity != 5 { continue }
         words.push("  ·  ${summary.name(recent.pull.item_id)} at ${recent.pity}")
-        let how = outcome_words(recent.outcome)
+        let how = outcome_words(recent.pull.pool, recent.outcome)
         if !how.is_empty() { words.push(" ($how)") }
     }
     ui.row(key: "session", w: .Fill, gap: 10.0, align: .Center, enter: RISEN, enter_motion: RISE, enter_nested: true) { ui =>

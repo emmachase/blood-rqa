@@ -98,6 +98,7 @@ what it does differently from the Rust version, on purpose or because Blood can'
 - several log lines can be selected at once
 - the warp screen has dots for its pages, and in a wide window its history lists all the pulls it has (200), not 150
 - a picked ticket shines right away
+- light cone warps say 75/25, the Rust version calls them 50/50 too
 - hints in empty fields are a bit brighter
 - no `--snap`, `--scene` or test controller, `rqa.dev` and `sp` do what they're for
 

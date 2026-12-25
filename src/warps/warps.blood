@@ -91,6 +91,9 @@ pub fn Pool.limit(p: Pool) -> Option<u32> { if p == .Departure { .Some(50) } els
 /// Whether a 5 star can be the featured one or not.
 pub fn Pool.has_rate_up(p: Pool) -> bool { p != .Standard && p != .Departure }
 
+/// What it's called when a 4 or 5 star can be a featured one or not, after its odds: 75/25 on a light cone warp.
+pub fn Pool.toss(p: Pool) -> str { if p.is_light_cone() { "75/25" } else { "50/50" } }
+
 /// Collab warps are listed by a history of their own.
 pub fn Pool.is_collab(p: Pool) -> bool { p == .CollabCharacter || p == .CollabLightCone }
 
