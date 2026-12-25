@@ -421,7 +421,7 @@ priv fn profile_picker(mut a: App, mut ui: sp.Ui, t: Theme) {
 fn correction_sheet(mut a: App, mut ui: sp.Ui, t: Theme) {
     let (save, reset) = (false, false)
     let editing = std.mem.take(mut a.warps.editing)
-    let closed = sheet(mut ui, t, "Pity Correction", editing is .Some(_), 440.0) { ui => if std.mem.take(mut editing) is .Some(e) {
+    let closed = sheet(mut ui, t, "Edit Pity", editing is .Some(_), 440.0) { ui => if std.mem.take(mut editing) is .Some(e) {
         let (error, four): (str, bool) = if (try e.correction()) is .Err(bad) { (bad.text.clone(), bad.four) } else { ("", false) }
         ui.col(w: .Fill, pad_x: 22.0, pad_t: 14.0, pad_b: 20.0, gap: 12.0) { ui =>
             ui.text(

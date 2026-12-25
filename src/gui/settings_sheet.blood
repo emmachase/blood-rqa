@@ -87,7 +87,7 @@ priv fn window_settings(mut a: App, mut ui: sp.Ui, t: Theme) {
         let on = a.settings.run_on_start
         if toggle(mut ui, t, "Start with Windows", "", mut on) { a.order(.RunOnStart(on)) }
         if a.run_on_start_error is .Some(error) { error_note(mut ui, t, "Couldn't update: $error") }
-        if toggle(mut ui, t, "Start as administrator", "Works without Npcap, but Windows asks every time", mut a.settings.start_as_admin) { a.save_settings() }
+        if toggle(mut ui, t, "Start as administrator", "Allows capture without Npcap by using Pktmon", mut a.settings.start_as_admin) { a.save_settings() }
     }
 }
 
