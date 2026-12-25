@@ -827,10 +827,11 @@ priv fn history_strip(a: App, mut ui: sp.Ui, stats: rqa.warps.PoolStats, t: Them
                 let five = stats.fives[n - 1 - i]
                 // By its warp and its number among all of them, which stays its own when there are more
                 ui.each(stats.pool.gacha_type().to_u64() * 100000 + stats.fives.len() - n + i) { ui =>
-                    // New ones rise one after another, the last first
+                    // New ones fade in one after another, the oldest first. They stay where they are, as how high they are is
+                    // read against the soft pity
                     ui.stack(
-                        w: .Px(wide), h: .Fill, justify: .End, delay: 0.3 + 0.012 * (n - 1 - i).to_f32()
-                        enter: .{ y: 10.0, opacity: 0.0 }, enter_motion: RISE, enter_nested: true, exit: .{ y: 10.0, opacity: 0.0 }, exit_motion: SINK
+                        w: .Px(wide), h: .Fill, justify: .End, delay: 0.3 + 0.012 * i.to_f32()
+                        enter: .{ opacity: 0.0 }, enter_motion: RISE, enter_nested: true, exit: .{ opacity: 0.0 }, exit_motion: SINK
                     ) { ui =>
                         let share: f32 = if five.confirmed { 0.78 } else { 0.4 }
                         let bar: f32 = if ui.hovered() { 1.0 } else { share }
