@@ -1,0 +1,578 @@
+/// Windows' own packet monitor: capturing without Npcap, as an administrator, and reading .etl
+/// recordings.
+///
+/// Live capture uses the realtime API that Windows 11 has. On Windows 10 it goes through the driver, whose
+/// packets arrive as events of a trace session (ETW). An .etl recording holds the same events.
+///
+/// Windows hands packets to callbacks, on threads that aren't Blood's. Those have no heap to allocate from
+/// and may not fail a check, so the callbacks only copy the packet into a ring in memory of Windows' own,
+/// under a lock of Windows' own. [[EventPackets.next]] takes them from there.
+namespace rqa
+
+/// What the callbacks call too.
+shareable extern service Events {
+    fn property(event: u64, contexts: u32, context: u64, properties: u32, property: u64, size: u32, into: u64) -> u32 = "TdhGetProperty"
+    fn process(traces: u64, count: u32, from: u64, to: u64) -> u32 = "ProcessTrace"
+}
+
+shareable extern service Tracing {
+    fn open(file: u64) -> u64 = "OpenTraceW"
+    fn close(trace: u64) -> u32 = "CloseTrace"
+    fn start(mut session: u64, name: u64, properties: u64) -> u32 = "StartTraceW"
+    fn control(session: u64, name: u64, properties: u64, code: u32) -> u32 = "ControlTraceW"
+    fn enable(session: u64, provider: u64, code: u32, level: u8, any: u64, all: u64, timeout: u32, parameters: u64) -> u32 = "EnableTraceEx2"
+    fn thread(security: u64, stack: u64, run: std.ffi.CFn<fn(u64) -> u32>, context: u64, flags: u32, id: u64) -> u64 = "CreateThread"
+    fn load(@ptr name: [u16], reserved: u64, flags: u32) -> u64 = "LoadLibraryExW"
+    fn unload(library: u64) -> i32 = "FreeLibrary"
+    fn is_admin() -> i32 = "IsUserAnAdmin"
+
+    @c_symbol("rqa_on_event") fn on_event() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("rqa_on_buffer") fn on_buffer() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("rqa_read_events") fn read_events() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("rqa_on_stream_event") fn on_stream_event() -> std.ffi.CFn<fn(u64, u64, i32) -> ()>
+    @c_symbol("rqa_on_packet") fn on_packet() -> std.ffi.CFn<fn(u64, u64) -> ()>
+}
+
+/// The shapes of the functions in PktMonApi.dll. Each takes the address of the function first.
+shareable extern service PktMonApi {
+    @indirect fn initialize(f: u64, version: u32, reserved: u64, mut monitor: u64) -> i32
+    @indirect fn create(f: u64, monitor: u64, what: u64, mut handle: u64) -> i32
+    @indirect fn attach(f: u64, session: u64, with: u64) -> i32
+    @indirect fn set_active(f: u64, session: u64, active: u32) -> i32
+    @indirect fn close(f: u64, handle: u64)
+    /// The driver's functions, with what isn't used 0
+    @indirect fn driver(f: u64, with: u64, reserved: u64) -> u32
+}
+
+priv const GAME_PORTS: [u16; 2] = [23301, 23302]
+priv const ETHERNET_PACKET: u32 = 1
+priv const UDP_TRANSPORT: u8 = 17
+
+// ---- What the callbacks share with the rest ----
+
+/// Guards the ring
+priv const LOCK: u64 = 0
+/// Something arrived, was taken, or ended
+priv const CHANGED: u64 = 8
+/// How many bytes ever went into the ring and came out
+priv const WROTE: u64 = 16
+priv const TAKEN: u64 = 24
+priv const ENDED: u64 = 32
+/// Asks the trace to stop
+priv const STOPPING: u64 = 36
+/// A recording waits for room. Live packets are dropped when nobody takes them
+priv const WAITS: u64 = 40
+/// Where a property of an event goes
+priv const VALUE: u64 = 44
+priv const TRACE: u64 = 48
+/// What to ask an event for: PROPERTY_DATA_DESCRIPTORs, 16 bytes each
+priv const ASK_TYPE: u64 = 64
+priv const ASK_LENGTH: u64 = 80
+priv const ASK_COMPONENT: u64 = 96
+priv const ASK_PAYLOAD: u64 = 112
+priv const NAMES: u64 = 128
+/// For the structs that are only needed while starting
+priv const SCRATCH: u64 = 4096
+/// A packet on its way from an event to the ring
+priv const PAYLOAD: u64 = 65536
+priv const RING: u64 = 131072
+priv const RING_SIZE: u64 = 64 * 1024 * 1024
+
+/// The longest a packet can be.
+priv const LONGEST: u32 = 65535
+/// In place of a length: the rest of the ring is skipped, the next packet is at its start.
+priv const SKIP: u32 = 0xFFFF_FFFF
+priv const FOREVER: u32 = 0xFFFF_FFFF
+
+/// Puts a packet into the ring: its length, its source, and its bytes, up to a multiple of 8.
+@overflow(wrap)
+priv fn push(m: Memory, source: u32, data: u64, length: u32) needs { Kernel, std.Unsafe } {
+    if length == 0 || length > LONGEST { return }
+    let size = 8 + (length.to_u64() + 7) / 8 * 8
+    Kernel.lock(m.at + LOCK)
+    while true {
+        let wrote: u64 = m.get(WROTE)
+        let taken: u64 = m.get(TAKEN)
+        let at = wrote % RING_SIZE
+        let left = RING_SIZE - at
+        let needed = if left < size { left + size } else { size }
+        if RING_SIZE - (wrote - taken) >= needed {
+            let to = if left < size { 0 } else { at }
+            if left < size { m.set(RING + at, SKIP) }
+            m.set(RING + to, length)
+            m.set(RING + to + 4, source)
+            Kernel.copy(m.at + RING + to + 8, data, length.to_u64())
+            m.set(WROTE, wrote + needed)
+            break
+        }
+        let waits: u32 = m.get(WAITS)
+        let stopping: u32 = m.get(STOPPING)
+        if waits == 0 || stopping != 0 { break }
+        let _ = Kernel.sleep(m.at + CHANGED, m.at + LOCK, FOREVER, 0)
+    }
+    Kernel.unlock(m.at + LOCK)
+    Kernel.wake(m.at + CHANGED)
+}
+
+/// Sets ENDED or STOPPING and wakes whoever waits.
+@overflow(wrap)
+priv fn mark(m: Memory, flag: u64) needs { Kernel, std.Unsafe } {
+    Kernel.lock(m.at + LOCK)
+    m.set(flag, 1u32)
+    Kernel.unlock(m.at + LOCK)
+    Kernel.wake(m.at + CHANGED)
+}
+
+/// What the realtime API tells about the stream.
+@c_fn("rqa_on_stream_event")
+@overflow(wrap)
+priv fn on_stream_event(context: u64, _info: u64, kind: i32) {
+    // 1 is stopped and 2 a fatal error. What else is told doesn't end it
+    if kind == 1 || kind == 2 { provide { Kernel, std.Unsafe } { mark(Memory { at: context }, ENDED) } }
+}
+
+/// A packet of the realtime API.
+@c_fn("rqa_on_packet")
+@overflow(wrap)
+priv fn on_packet(context: u64, descriptor: u64) {
+    provide { Kernel, std.Unsafe } {
+        // PACKETMONITOR_STREAM_DATA_DESCRIPTOR: data, its size, offsets of metadata and packet, its length
+        let d = Memory { at: descriptor }
+        let data: u64 = d.get(0)
+        let metadata_at: u32 = d.get(12)
+        let packet_at: u32 = d.get(16)
+        let length: u32 = d.get(20)
+        let metadata = Memory { at: data + metadata_at.to_u64() }
+        let kind: u16 = metadata.get(14)
+        let component: u16 = metadata.get(16)
+        if kind.to_u32() == ETHERNET_PACKET { push(Memory { at: context }, component.to_u32(), data + packet_at.to_u64(), length) }
+    }
+}
+
+/// Asks an event for one of its properties. Their sizes differ between versions of the event, too small a
+/// buffer is an error.
+@overflow(wrap)
+priv fn read_property(event: u64, ask: u64, into: u64, size: u32) -> bool needs { Events } {
+    Events.property(event, 0, 0, 1, ask, size, into) == 0
+}
+
+/// A property that's a number.
+@overflow(wrap)
+priv fn read_number(m: Memory, event: u64, ask: u64) -> Option<u32> needs { Events, std.Unsafe } {
+    m.set(VALUE, 0u32)
+    if read_property(event, m.at + ask, m.at + VALUE, 4) { .Some(m.get(VALUE)) } else { .None }
+}
+
+/// The id of the driver's events that hold a packet.
+priv const FRAME_PAYLOAD: u16 = 160
+/// Microsoft-Windows-PktMon, 4d4f80d9-c8bd-4d73-bb5b-19c90402c5ac, as Windows keeps it in memory.
+priv const PROVIDER_LOW: u64 = 0x4d73_c8bd_4d4f_80d9
+priv const PROVIDER_HIGH: u64 = 0xacc5_0204_c919_5bbb
+
+/// An event of a trace, one at a time.
+@c_fn("rqa_on_event")
+@overflow(wrap)
+priv fn on_event(event: u64) {
+    provide { Events, Kernel, std.Unsafe } {
+        // EVENT_RECORD
+        let record = Memory { at: event }
+        let id: u16 = record.get(40)
+        let low: u64 = record.get(24)
+        let high: u64 = record.get(32)
+        if id != FRAME_PAYLOAD || low != PROVIDER_LOW || high != PROVIDER_HIGH { return }
+        let context: u64 = record.get(104)
+        let m = Memory { at: context }
+        if read_number(m, event, ASK_TYPE) != .Some(ETHERNET_PACKET) { return }
+        let .Some(length) = read_number(m, event, ASK_LENGTH) else { return }
+        if length == 0 || length > LONGEST { return }
+        if !read_property(event, m.at + ASK_PAYLOAD, m.at + PAYLOAD, length) { return }
+        let .Some(component) = read_number(m, event, ASK_COMPONENT) else { return }
+        push(m, component, m.at + PAYLOAD, length)
+    }
+}
+
+/// After each buffer of a trace: whether to go on.
+@c_fn("rqa_on_buffer")
+@overflow(wrap)
+priv fn on_buffer(file: u64) -> u32 {
+    provide { std.Unsafe } {
+        // EVENT_TRACE_LOGFILEW
+        let context: u64 = Memory { at: file }.get(440)
+        let stopping: u32 = Memory { at: context }.get(STOPPING)
+        if stopping == 0 { 1 } else { 0 }
+    }
+}
+
+/// The thread that reads a trace: it hands every event to [[on_event]], and returns at the end.
+@c_fn("rqa_read_events")
+@overflow(wrap)
+priv fn read_events(context: u64) -> u32 {
+    provide { Events, Kernel, std.Unsafe } {
+        let _ = Events.process(context + TRACE, 1, 0, 0)
+        mark(Memory { at: context }, ENDED)
+    }
+    0
+}
+
+// ---- Opening ----
+
+/// Packets being captured, or read from a recording. Has to be closed.
+pub struct EventPackets {
+    priv memory: Memory
+    priv library: u64 = 0
+    priv realtime: Realtime = Realtime {}
+    /// The trace session of the driver's events
+    priv session: u64 = 0
+    /// The driver was started
+    priv driver: bool = false
+    priv trace: u64 = 0
+    priv thread: u64 = 0
+}
+
+/// What the realtime API gave.
+@derive(Copy)
+priv struct Realtime { monitor: u64 = 0, session: u64 = 0, stream: u64 = 0 }
+
+pub enum NextEvent {
+    Packet { source: u64, data: Vec<u8> },
+    Nothing,
+    Ended,
+}
+
+priv fn failed(what: str, code: u32) -> CaptureError needs { Kernel } {
+    CaptureError { text: "$what: ${windows_error(code)} (0x${hex(code)})" }
+}
+
+priv fn hex(code: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..8 {
+        let digit = (code >> (28 - 4 * i).to_u32() & 15).to_u64()
+        out.push(digits[digit..digit + 1])
+    }
+    out
+}
+
+priv fn EventPackets.new() -> EventPackets needs { Kernel, Tracing, std.Unsafe } fails { CaptureError } {
+    let .Some(m) = Memory.new(RING + RING_SIZE) else { fail CaptureError { text: "there's not enough memory" } }
+    let at = NAMES
+    for (ask, name) in [(ASK_TYPE, "PacketType"), (ASK_LENGTH, "LoggedPayloadSize"), (ASK_COMPONENT, "ComponentId"), (ASK_PAYLOAD, "Payload")] {
+        m.set(ask, m.set_wide(at, name))
+        m.set(ask + 8, 0xFFFF_FFFFu32)
+        at += (name.len() + 1) * 2
+    }
+    EventPackets { memory: m }
+}
+
+/// Starts reading a trace, `file` being its EVENT_TRACE_LOGFILEW.
+priv fn EventPackets.read(mut p: EventPackets, file: Memory, what: str) needs { Kernel, Tracing, std.Unsafe } fails { CaptureError } {
+    let m = p.memory
+    file.set(400, Tracing.on_buffer().raw())
+    file.set(424, Tracing.on_event().raw())
+    file.set(440, m.at)
+    let trace = Tracing.open(file.at)
+    if trace == std.u64.MAX { fail failed(what, Kernel.last_error()) }
+    p.trace = trace
+    m.set(TRACE, trace)
+    p.thread = Tracing.thread(0, 0, Tracing.read_events(), m.at, 0, 0)
+    if p.thread == 0 { fail failed(what, Kernel.last_error()) }
+}
+
+/// Opens an .etl recording.
+pub fn EventPackets.file(path: str) -> EventPackets needs { Kernel, PktMonApi, Tracing, Library, std.Unsafe } fails { CaptureError } {
+    let p = EventPackets.new()?
+    let m = p.memory
+    m.set(WAITS, 1u32)
+    let what = "couldn't open the recording"
+    // Longer than Windows takes
+    if path.len() > 32000 { m.free(); fail CaptureError { text: "$what: its path is too long" } }
+    let file = Memory { at: m.at + SCRATCH }
+    // With room for the path, the packet's place isn't in use yet
+    file.set(0, m.set_wide(PAYLOAD, path))
+    file.set(28, 0x1000_0000u32)
+    let read = try p.read(file, what)
+    if read is .Err(e) {
+        let text = e.text.clone()
+        (move p).close()
+        fail CaptureError { text }
+    }
+    p
+}
+
+/// Starts capturing, or says why it can't.
+pub fn EventPackets.live() -> EventPackets needs { Kernel, PktMonApi, Tracing, Library, std.Unsafe } fails { CaptureError } {
+    let p = EventPackets.new()?
+    let started = try start_live(mut p)
+    if started is .Err(e) {
+        let text = e.text.clone()
+        (move p).close()
+        fail CaptureError { text }
+    }
+    p
+}
+
+priv const LOAD_FROM_SYSTEM: u32 = 0x800
+
+priv fn start_live(mut p: EventPackets) needs { Kernel, PktMonApi, Tracing, Library, std.Unsafe } fails { CaptureError } {
+    p.library = Tracing.load(wide("PktMonApi.dll"), 0, LOAD_FROM_SYSTEM)
+    if p.library == 0 { fail failed("couldn't load the packet monitor", Kernel.last_error()) }
+    let realtime = try p.start_realtime()
+    if realtime is .Ok(_) { return }
+    p.stop_realtime()
+    p.start_driver()?
+}
+
+/// The addresses of functions of the library, all of them or none.
+priv fn functions(library: u64, names: [str]) -> Option<Vec<u64>> needs { Library } {
+    let found: Vec<u64> = []
+    for name in names {
+        let at = Library.find(library, c_text(name))
+        if at == 0 { return .None }
+        found.push(at)
+    }
+    .Some(found)
+}
+
+/// An address in a library that has it, as it was found before.
+priv fn function(p: EventPackets, name: str) -> u64 needs { Library } { Library.find(p.library, c_text(name)) }
+
+// ---- The realtime API, Windows 11 ----
+
+priv const HAS_TRANSPORT: u32 = 1 << 5
+priv const HAS_PORT_1: u32 = 1 << 11
+
+priv fn EventPackets.start_realtime(mut p: EventPackets) needs { Kernel, PktMonApi, Tracing, Library, std.Unsafe } fails { CaptureError } {
+    let .Some(f) = functions(p.library, [
+        "PacketMonitorInitialize", "PacketMonitorCreateLiveSession", "PacketMonitorCreateRealtimeStream",
+        "PacketMonitorAttachOutputToSession", "PacketMonitorAddCaptureConstraint", "PacketMonitorSetSessionActive",
+        "PacketMonitorCloseRealtimeStream", "PacketMonitorCloseSessionHandle", "PacketMonitorUninitialize",
+    ]) else { fail CaptureError { text: "this version of Windows can't capture in real time" } }
+    let what = "couldn't start the packet monitor"
+    let m = p.memory
+    let monitor: u64 = 0
+    check(what, PktMonApi.initialize(f[0], 0x0001_0000, 0, mut monitor))?
+    p.realtime.monitor = monitor
+
+    let session: u64 = 0
+    check(what, PktMonApi.create(f[1], monitor, m.set_wide(SCRATCH, "reliquary-archiver"), mut session))?
+    p.realtime.session = session
+
+    // PACKETMONITOR_REALTIME_STREAM_CONFIGURATION: the context, the callbacks, how much to buffer, and
+    // where to cut packets off
+    let configuration = Memory { at: m.at + SCRATCH + 256 }
+    configuration.set(0, m.at)
+    configuration.set(8, Tracing.on_stream_event().raw())
+    configuration.set(16, Tracing.on_packet().raw())
+    configuration.set(24, 10u16)
+    configuration.set(26, 9000u16)
+    let stream: u64 = 0
+    check(what, PktMonApi.create(f[2], monitor, configuration.at, mut stream))?
+    p.realtime.stream = stream
+    check(what, PktMonApi.attach(f[3], session, stream))?
+
+    for i in 0..GAME_PORTS.len() {
+        // PACKETMONITOR_PROTOCOL_CONSTRAINT
+        let constraint = Memory { at: m.at + SCRATCH + 1024 * (i + 1) }
+        let _ = constraint.set_wide(0, "UDP Filter")
+        constraint.set(128, HAS_TRANSPORT | HAS_PORT_1)
+        constraint.set(150, UDP_TRANSPORT)
+        constraint.set(186, GAME_PORTS[i])
+        check(what, PktMonApi.attach(f[4], session, constraint.at))?
+    }
+    check(what, PktMonApi.set_active(f[5], session, 1))?
+}
+
+priv fn check(what: str, result: i32) needs { Kernel } fails { CaptureError } {
+    if result < 0 { fail failed(what, result.cast_unsigned()) }
+}
+
+priv fn EventPackets.stop_realtime(mut p: EventPackets) needs { PktMonApi, Library } {
+    let r = p.realtime
+    if r.session != 0 { let _ = PktMonApi.set_active(function(p, "PacketMonitorSetSessionActive"), r.session, 0) }
+    if r.stream != 0 { PktMonApi.close(function(p, "PacketMonitorCloseRealtimeStream"), r.stream) }
+    if r.session != 0 { PktMonApi.close(function(p, "PacketMonitorCloseSessionHandle"), r.session) }
+    if r.monitor != 0 { PktMonApi.close(function(p, "PacketMonitorUninitialize"), r.monitor) }
+    p.realtime = Realtime {}
+}
+
+// ---- The driver, Windows 10 ----
+
+priv const TRACE_SESSION: str = "reliquary-archiver-pktmon"
+priv const PAYLOAD_KEYWORD: u64 = 0x10
+priv const LEVEL_INFORMATION: u8 = 4
+
+/// Where the driver's structs go: its status, its start and a filter, and the trace session's.
+priv const STATUS: u64 = SCRATCH
+priv const START: u64 = SCRATCH + 8192
+priv const FILTER_AT: u64 = SCRATCH + 8448
+priv const PROVIDER: u64 = SCRATCH + 8704
+priv const SESSION_AT: u64 = SCRATCH + 8960
+priv const SESSION_NAME_AT: u64 = SCRATCH + 9216
+priv const LOGFILE: u64 = SCRATCH + 9728
+
+priv fn EventPackets.start_driver(mut p: EventPackets) needs { Kernel, PktMonApi, Tracing, Library, std.Unsafe } fails { CaptureError } {
+    let .Some(f) = functions(p.library, ["PktmonGetStatus", "PktmonStop", "PktmonRemoveAllFilters", "PktmonAddFilter", "PktmonStart"]) else {
+        fail CaptureError { text: "this version of Windows has no packet monitor to capture with" }
+    }
+    let what = "couldn't start the packet monitor's driver"
+    let m = p.memory
+    for i in 0..1024 { m.set(SCRATCH + i * 8, 0u64) }
+    let code = PktMonApi.driver(f[0], m.at + STATUS, 0)
+    let running: u8 = m.get(STATUS)
+    if code == 0 && running != 0 { code = PktMonApi.driver(f[1], m.at + STATUS, 0) }
+    if code == 0 { code = PktMonApi.driver(f[2], 0, 0) }
+    for port in GAME_PORTS {
+        if code != 0 { break }
+        // What the driver takes for a filter. Windows doesn't document it
+        m.set(FILTER_AT, 200u16)
+        let _ = m.set_wide(FILTER_AT + 2, "UDP Filter")
+        m.set(FILTER_AT + 146, UDP_TRANSPORT)
+        m.set(FILTER_AT + 186, port)
+        code = PktMonApi.driver(f[3], m.at + FILTER_AT, 0)
+    }
+    if code != 0 { fail failed(what, code) }
+
+    // One that a crash left running
+    stop_session(m)
+    set_session(m)
+    let session: u64 = 0
+    code = Tracing.start(mut session, m.at + SESSION_NAME_AT, m.at + SESSION_AT)
+    if code == 0 {
+        p.session = session
+        m.set(PROVIDER, PROVIDER_LOW)
+        m.set(PROVIDER + 8, PROVIDER_HIGH)
+        code = Tracing.enable(session, m.at + PROVIDER, 1, LEVEL_INFORMATION, PAYLOAD_KEYWORD, 0, 0, 0)
+    }
+    if code != 0 { fail failed(what, code) }
+    let file = Memory { at: m.at + LOGFILE }
+    file.set(8, m.at + SESSION_NAME_AT)
+    file.set(28, 0x1000_0100u32)
+    p.read(file, what)?
+
+    // What's captured, 1 for packets, and how, 1 for in real time
+    m.set(START, 1u32)
+    m.set(START + 8, 1u32)
+    code = PktMonApi.driver(f[4], m.at + START, 0)
+    if code != 0 { fail failed(what, code) }
+    p.driver = true
+}
+
+/// EVENT_TRACE_PROPERTIES for the session, with its name right after.
+priv fn set_session(m: Memory) needs { std.Unsafe } {
+    for i in 0..48 { m.set(SESSION_AT + i * 8, 0u64) }
+    let s = Memory { at: m.at + SESSION_AT }
+    s.set(0, 384u32)
+    // 5b2b901c-294b-4eab-8cd4-8039a6086f36, our own
+    s.set(24, 0x4eab_294b_5b2b_901cu64)
+    s.set(32, 0x366f_08a6_3980_d48cu64)
+    s.set(40, 1u32)
+    s.set(44, 0x0002_0000u32)
+    // Kilobytes, and seconds
+    s.set(48, 16384u32)
+    s.set(64, 0x0800_0100u32)
+    s.set(68, 1u32)
+    s.set(116, 120u32)
+    let _ = m.set_wide(SESSION_NAME_AT, TRACE_SESSION)
+}
+
+priv fn stop_session(m: Memory) needs { Tracing, std.Unsafe } {
+    set_session(m)
+    let _ = Tracing.control(0, m.at + SESSION_NAME_AT, m.at + SESSION_AT, 1)
+}
+
+// ---- Reading ----
+
+/// The next packet, waiting up to `wait_ms` for it.
+pub fn EventPackets.next(mut p: EventPackets, wait_ms: u32) -> NextEvent needs { Kernel, std.Unsafe } {
+    let m = p.memory
+    Kernel.lock(m.at + LOCK)
+    let empty = m.get<u64>(WROTE) == m.get<u64>(TAKEN)
+    if empty && m.get<u32>(ENDED) == 0 {
+        let _ = Kernel.sleep(m.at + CHANGED, m.at + LOCK, wait_ms, 0)
+        empty = m.get<u64>(WROTE) == m.get<u64>(TAKEN)
+    }
+    let next: NextEvent = if !empty { take(m) } else if m.get<u32>(ENDED) != 0 { .Ended } else { .Nothing }
+    Kernel.unlock(m.at + LOCK)
+    // A recording may wait for the room
+    if next is .Packet { .. } { Kernel.wake(m.at + CHANGED) }
+    next
+}
+
+/// Takes the first packet out of the ring, which isn't empty and is locked.
+priv fn take(m: Memory) -> NextEvent needs { std.Unsafe } {
+    let taken: u64 = m.get(TAKEN)
+    let at = taken % RING_SIZE
+    if m.get<u32>(RING + at) == SKIP {
+        taken += RING_SIZE - at
+        at = 0
+    }
+    let length = m.get<u32>(RING + at).to_u64()
+    let source: u32 = m.get(RING + at + 4)
+    let data: Vec<u8> = Vec.with_capacity(length)
+    let bytes = std.ffi.Ptr.from_raw<u8>(m.at + RING + at + 8)
+    for i in 0..length { data.push(bytes.read_at(i)) }
+    m.set(TAKEN, taken + 8 + (length + 7) / 8 * 8)
+    .Packet { source: source.to_u64(), data: move data }
+}
+
+pub fn EventPackets.close(move p: EventPackets) needs { Kernel, PktMonApi, Tracing, Library, std.Unsafe } {
+    let m = p.memory
+    mark(m, STOPPING)
+    p.stop_realtime()
+    if p.driver {
+        let _ = PktMonApi.driver(function(p, "PktmonStop"), m.at + STATUS, 0)
+        let _ = PktMonApi.driver(function(p, "PktmonRemoveAllFilters"), 0, 0)
+    }
+    if p.session != 0 {
+        let _ = Tracing.enable(p.session, m.at + PROVIDER, 0, 0, 0, 0, 0, 0)
+        stop_session(m)
+    }
+    // Reading events only returns by itself at a file's end, or with its session
+    if p.trace != 0 { let _ = Tracing.close(p.trace) }
+    if p.thread != 0 {
+        let _ = Kernel.wait(p.thread, FOREVER)
+        let _ = Kernel.close(p.thread)
+    }
+    if p.library != 0 { let _ = Tracing.unload(p.library) }
+    m.free()
+}
+
+/// Whether the program runs with administrator rights.
+pub fn is_admin() -> bool needs { Tracing } { Tracing.is_admin() != 0 }
+
+test "the ring keeps packets whole and in order, around its end too" {
+    provide { std.Unsafe } { provide { Kernel, Tracing, PktMonApi, Library } { ring_works()? } }
+}
+
+priv fn ring_works() needs { Kernel, Tracing, PktMonApi, Library, std.Unsafe } fails { CaptureError } {
+    let p = EventPackets.new()?
+    let m = p.memory
+    let sent: u64 = 0
+    let got: u64 = 0
+    // Twice around: it's never more than half full, so nothing is dropped
+    while sent < 6000 {
+        for _ in 0..500 {
+            let length = 1 + sent * 7919 % LONGEST.to_u64()
+            m.set(PAYLOAD, (sent & 255).to_u8())
+            m.set(PAYLOAD + length - 1, (sent + length & 255).to_u8())
+            push(m, (sent % 1000).to_u32(), m.at + PAYLOAD, length.to_u32())
+            sent += 1
+        }
+        while p.next(0) is .Packet { source, data } {
+            let length = 1 + got * 7919 % LONGEST.to_u64()
+            assert source == got % 1000 && data.len() == length
+            assert data[length - 1] == (got + length & 255).to_u8()
+            got += 1
+        }
+        assert got == sent
+    }
+    assert p.next(0) is .Nothing
+    // Live packets are dropped once it's full, those before stay
+    for _ in 0..2000 { push(m, 1, m.at + PAYLOAD, LONGEST) }
+    let kept: u64 = 0
+    while p.next(0) is .Packet { .. } { kept += 1 }
+    assert kept > 1000 && kept < 1030
+    mark(m, ENDED)
+    assert p.next(1000) is .Ended
+    (move p).close()
+}

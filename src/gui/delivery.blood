@@ -1,0 +1,59 @@
+/// The two ways into the optimizer: live sync, which keeps it current while the app runs, and an export file
+/// for its import. Laid out like the game's detail band: a gold title, what it means, and the action past a
+/// divider.
+namespace rqa.gui
+
+fn delivery_plate(mut a: App, mut ui: sp.Ui, t: Theme) {
+    plate(mut ui, t, .{ key: "delivery", tag: "Optimizer", tint: t.secondary, tears: ["perforation"] }) { ui =>
+        live_sync(mut a, mut ui, t)
+        tear(mut ui, t, "perforation")
+        export_file(mut a, mut ui, t)
+    }
+}
+
+priv fn live_sync(mut a: App, mut ui: sp.Ui, t: Theme) {
+    let (status, tone, port): (str, Tone, Option<u16>) = match a.sync {
+        .Starting => ("Starting…", .Quiet, .None)
+        .Running { port, clients } => match clients {
+            0 => ("Waiting for the optimizer", .Quiet, .Some(port))
+            1 => ("Optimizer connected", .Good, .Some(port))
+            _ => ("$clients optimizer tabs connected", .Good, .Some(port))
+        }
+        .Failed(error) => ("Couldn't start: $error", .Bad, .None)
+        .Closed => ("Paused for update", .Quiet, .None)
+    }
+    ui.row(key: "live-sync", w: .Fill, pad_x: 22.0, pad_y: 14.0, gap: 14.0, align: .Center) { ui =>
+        medal(mut ui, t, BROADCAST)
+        ui.col(w: .Fill, min_w: 0.0, gap: 3.0) { ui =>
+            ui.text("Live sync", TITLE.ink(t.text))
+            ui.row(w: .Fill, gap: 7.0, align: .Center) { ui =>
+                status_dot(mut ui, tone.dot(t), false)
+                ui.text(status, .{ key: "sync-status", w: .Fill, min_w: 0.0, lines: 1, ..SMALL.ink(tone.ink(t)) })
+            }
+            if port is .Some(p) { ui.text("ws://localhost:$p/ws", .{ key: "address", selectable: true, ..MONO.ink(t.faint) }) }
+        }
+        if port is .Some(p) {
+            divider(mut ui, t, 34.0)
+            if pill(mut ui, t, "Copy", key: "copy-address", icon: COPY) {
+                a.order(.Copy("ws://localhost:$p/ws"))
+                a.notify_info("Address copied", "Paste it into the optimizer")
+            }
+        } else if a.sync is .Failed(_) {
+            divider(mut ui, t, 34.0)
+            if pill(mut ui, t, "Change port") { a.toggle_panel(.Settings) }
+        }
+    }
+}
+
+priv fn export_file(mut a: App, mut ui: sp.Ui, t: Theme) {
+    let ready = a.stage() is .Ready { .. }
+    ui.row(key: "export-file", w: .Fill, pad_x: 22.0, pad_y: 14.0, gap: 14.0, align: .Center) { ui =>
+        medal(mut ui, t, DOWNLOAD)
+        ui.col(w: .Fill, min_w: 0.0, gap: 3.0) { ui =>
+            ui.text("Export file", TITLE.ink(t.text))
+            ui.text(if ready { "JSON for the optimizer's import" } else { "Available after login" }, .{ lines: 1, ..SMALL.ink(t.muted) })
+        }
+        divider(mut ui, t, 34.0)
+        if pill(mut ui, t, "Save", key: "save-export", icon: DOWNLOAD, kind: if ready { .Primary } else { .Secondary }, off: !ready) { a.save_export() }
+    }
+}

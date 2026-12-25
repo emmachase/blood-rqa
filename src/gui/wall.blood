@@ -1,0 +1,111 @@
+/// What's behind the main window: its color with a warm light from the top right, like a nebula over the dark, and on
+/// it the chart or the user's own image where the settings place it (see [[place]]), with what fills the window around
+/// it. The settings show the same scaled down.
+namespace rqa.gui
+
+/// How blurred the image behind is for [[BackgroundFill.Blur]]
+priv const BLUR: f32 = 28.0
+/// [[BackgroundFill.MirrorBlur]]: sharp where the reflections leave the image, and this blurred from this far on
+priv const MIRROR_BLUR: f32 = 32.0
+priv const MIRROR_REACH: f32 = 380.0
+/// How tall the fade at the top and the bottom of the window is
+priv const FADE: f32 = 96.0
+
+fn backdrop(a: App, mut ui: sp.Ui, t: Theme) {
+    ui.stack(key: "backdrop", place: .Absolute, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, ghost: true, clip: true, z: -1) { ui =>
+        ui.block(place: .Absolute, right: -620.0, top: -520.0, w: .Px(1240.0), h: .Px(1040.0), gradient: sp.Gradient { kind: .Radial, radius: sp.vec2(0.5, 0.5), c0: t.accent.alpha(0.1), c1: t.accent.alpha(0.0) })
+        if a.background.shown is .Some(image) {
+            let s = a.settings
+            let far: f32 = if s.background_vignette { FADE } else { 0.0 }
+            ui.stack(key: "wall", place: .Absolute, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, clip: true, opacity: s.background_opacity, fade: sp.Edges { t: far, b: far }) { ui =>
+                wall(mut ui, image, Wall { at: a.wall_rect(image, ui.size), cover: a.cover_rect(image, ui.size), size: ui.size, fill: s.background_fill, color: a.background_color(sp.BLACK) })
+            }
+        } else {
+            // It's the same until the window or the colors change
+            let size = ui.size
+            let version = (size.x * 8.0).to_u64() + (size.y * 8.0).to_u64() * 65536 + (t.accent.pack().to_u64() ^ (if t.dark { 1 } else { 0 })) * 4294967296
+            ui.canvas(key: "sky", place: .Absolute, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, keep: version | 1) { mut p => sky(mut p, size.x, size.y, t) }
+        }
+    }
+}
+
+/// Where the image goes in a window so large, on whole pixels, so it isn't softened by sitting between them.
+fn App.wall_rect(a: App, image: Shown, window: sp.Vec2) -> sp.Rect {
+    let s = a.settings
+    // The image's own size is one of its pixels per pixel of the display
+    let own = sp.vec2(image.size.x / a.scale, image.size.y / a.scale)
+    let r = place(s.image_fit, s.background_zoom, own, window, s.background_anchor, s.background_target)
+    let k = a.scale
+    sp.rect((r.x * k).round() / k, (r.y * k).round() / k, (r.w * k).round() / k, (r.h * k).round() / k)
+}
+
+/// Where the image goes in a window so large when it covers it.
+fn App.cover_rect(a: App, image: Shown, window: sp.Vec2) -> sp.Rect { place(.Cover, 1.0, image.size, window, a.settings.background_anchor, a.settings.background_target) }
+
+/// An image and its fill, in a box that stands for a window.
+@derive(Copy)
+struct Wall {
+    /// Where the image goes in it
+    at: sp.Rect
+    /// Where it would go to cover all of it, for [[BackgroundFill.Blur]]
+    cover: sp.Rect
+    size: sp.Vec2
+    fill: BackgroundFill
+    /// What [[BackgroundFill.Color]] fills with
+    color: sp.Color
+    /// How much smaller it is than the window, which blurs scale with
+    scale: f32 = 1.0
+    /// What the blurred mirror's reach scales with: `scale`, but less where it's too small for that to show
+    reach: f32 = 1.0
+}
+
+/// Goes into a clipped stack as large as [[Wall.size]].
+fn wall(mut ui: sp.Ui, image: Shown, w: Wall) {
+    let r = w.at
+    let covers = r.x <= 0.5 && r.y <= 0.5 && r.x + r.w >= w.size.x - 0.5 && r.y + r.h >= w.size.y - 0.5
+    if !covers { around(mut ui, image, w) }
+    ui.block(key: "picture", place: .Absolute, left: r.x, top: r.y, w: .Px(r.w), h: .Px(r.h), label: " ", image: image.image, fit: .Stretch, motion: .None, layout_motion: .None)
+}
+
+priv fn around(mut ui: sp.Ui, image: Shown, w: Wall) {
+    let whole = sp.rect(0.0, 0.0, w.size.x, w.size.y)
+    let beyond: sp.Beyond = match w.fill {
+        .None => return
+        .Color => {
+            ui.block(place: .Absolute, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, bg: w.color, motion: .None)
+            return
+        }
+        .EdgeColor => {
+            let .Some(edges) = image.edges else { return }
+            let r = w.at
+            ui.canvas(key: "edges", place: .Absolute, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0) { mut p =>
+                p.rect(sp.rect(0.0, 0.0, r.x.max(0.0), w.size.y), color: edges[3])
+                p.rect(sp.rect(r.x + r.w, 0.0, (w.size.x - r.x - r.w).max(0.0), w.size.y), color: edges[1])
+                p.rect(sp.rect(r.x, 0.0, r.w, r.y.max(0.0)), color: edges[0])
+                p.rect(sp.rect(r.x, r.y + r.h, r.w, (w.size.y - r.y - r.h).max(0.0)), color: edges[2])
+            }
+            return
+        }
+        .Blur => {
+            // Covering the window, and past its edges so they aren't seen through the blur
+            let over = BLUR * 3.0 * w.scale
+            let whole = sp.rect(over + w.cover.x, over + w.cover.y, w.cover.w, w.cover.h)
+            ui.canvas(key: "blurred", place: .Absolute, left: 0.0 - over, top: 0.0 - over, right: 0.0 - over, bottom: 0.0 - over, blur: BLUR * w.scale, motion: .None) { mut p =>
+                p.image(image.image, sp.rect(0.0, 0.0, p.size.x, p.size.y), beyond: .Clamp, whole: whole)
+            }
+            return
+        }
+        .Extend => .Clamp
+        .Mirror => .Mirror
+        .MirrorBlur => .Mirror
+        .Repeat => .Repeat
+    }
+    if w.fill == .MirrorBlur {
+        let near = ui.outline { mut s => s.beside("picture") { mut s => s.fill(0.0) } }
+        ui.canvas(
+            key: "around", place: .Absolute, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, motion: .None, blur: MIRROR_BLUR * w.scale, blur_inside: true, blur_by: .{ from: near, reach: MIRROR_REACH * w.reach }
+        ) { mut p => p.image(image.image, whole, beyond: beyond, whole: w.at) }
+        return
+    }
+    ui.canvas(key: "around", place: .Absolute, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, motion: .None) { mut p => p.image(image.image, whole, beyond: beyond, whole: w.at) }
+}

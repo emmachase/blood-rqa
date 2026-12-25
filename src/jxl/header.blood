@@ -1,0 +1,358 @@
+/// What a JPEG XL file says about itself before the pixels: the image's header, then one for
+/// every frame.
+namespace rqa.jxl
+
+/// A channel besides the colors. Only alpha means anything here.
+@derive(Copy)
+pub struct Extra { alpha: bool = true, premultiplied: bool = false, bits: u32 = 8, dim_shift: u32 = 0 }
+
+pub struct ImageHeader {
+    w: u64
+    h: u64
+    /// Bits in a color sample
+    bits: u32 = 8
+    extras: Vec<Extra> = []
+    /// Colors are XYB, the color space lossy images use
+    xyb: bool = true
+    gray: bool = false
+    /// Colors aren't stretched for the eye
+    linear: bool = false
+    opsin: Opsin = Opsin {}
+}
+
+/// From XYB to linear sRGB, and how quantized values are nudged back.
+@derive(Copy)
+pub struct Opsin {
+    matrix: [f32; 9] = [
+        11.031566901960783, -9.866943921568629, -0.16462299647058826,
+        -3.254147380392157, 4.418770392156863, -0.16462299647058826,
+        -3.6588512862745097, 2.7129230470588235, 1.9459282392156863,
+    ]
+    bias: [f32; 3] = [-0.0037930732552754493, -0.0037930732552754493, -0.0037930732552754493]
+    quant_bias: [f32; 3] = [0.94534992669284599, 0.92994550108251407, 0.950064896662656345]
+    quant_bias_numerator: f32 = 0.145
+}
+
+priv const SIZES: [Way; 4] = [Way { base: 1, bits: 9 }, Way { base: 1, bits: 13 }, Way { base: 1, bits: 18 }, Way { base: 1, bits: 30 }]
+
+/// Width and height.
+priv fn read_size(mut b: Bits) -> (u64, u64) {
+    let eighths = b.flag()
+    let h = if eighths { (b.read(5).to_u64() + 1) * 8 } else { b.pick(SIZES).to_u64() }
+    let w = match b.read(3) {
+        0 => if eighths { (b.read(5).to_u64() + 1) * 8 } else { b.pick(SIZES).to_u64() },
+        1 => h,
+        2 => h * 12 / 10,
+        3 => h * 4 / 3,
+        4 => h * 3 / 2,
+        5 => h * 16 / 9,
+        6 => h * 5 / 4,
+        _ => h * 2,
+    }
+    (w, h)
+}
+
+priv fn read_enum(mut b: Bits) -> u32 {
+    b.pick([Way { base: 0 }, Way { base: 1 }, Way { base: 2, bits: 4 }, Way { base: 18, bits: 6 }])
+}
+
+priv fn read_bit_depth(mut b: Bits) -> u32 fails { JxlError } {
+    if b.flag() { fail .Unsupported("floating point samples") }
+    let bits = b.pick([Way { base: 8 }, Way { base: 10 }, Way { base: 12 }, Way { base: 1, bits: 6 }])
+    if bits > 24 { fail .Unsupported("that many bits") }
+    bits
+}
+
+priv fn skip_name(mut b: Bits) {
+    let n = b.pick([Way { base: 0 }, Way { base: 0, bits: 4 }, Way { base: 16, bits: 5 }, Way { base: 48, bits: 10 }])
+    for _ in 0..n { b.read(8) }
+}
+
+priv fn skip_extensions(mut b: Bits) fails { JxlError } {
+    let which = b.long()
+    let total: u64 = 0
+    for i in 0..64u64 {
+        if (which >> i) & 1 == 1 {
+            let n = b.long()
+            if n > 0x10000000 { fail .Broken("an extension") }
+            total += n
+        }
+    }
+    b.check()?
+    while total > 0 {
+        let n = std.num.min(total, 32)
+        b.read(n)
+        total -= n
+    }
+    b.check()?
+}
+
+pub fn ImageHeader.read(mut b: Bits) -> ImageHeader fails { JxlError } {
+    if b.read(16) != 0x0aff { fail .Broken("its start") }
+    let (w, h) = read_size(mut b)
+    b.check()?
+    if w * h > 0x4000000 { fail .Unsupported("a size this large") }
+    let head = ImageHeader { w, h }
+    if !b.flag() {
+        let more = b.flag()
+        if more {
+            if b.read(3) != 0 { fail .Unsupported("a rotation") }
+            if b.flag() { read_size(mut b) }
+            if b.flag() { fail .Unsupported("a preview") }
+            if b.flag() { fail .Unsupported("animation") }
+        }
+        head.bits = read_bit_depth(mut b)?
+        b.flag() // whether 16 bits are enough to decode in
+        let extras = b.pick([Way { base: 0 }, Way { base: 1 }, Way { base: 2, bits: 4 }, Way { base: 1, bits: 12 }])
+        if extras > 16 { fail .Unsupported("that many channels") }
+        for _ in 0..extras { head.extras.push(Extra.read(mut b)?) }
+        head.xyb = b.flag()
+        head.read_colors(mut b)?
+        if more && !b.flag() {
+            // Tone mapping, of which only how bright the image may get matters
+            let target = b.half()?
+            b.half()?
+            b.flag()
+            b.half()?
+            if target != 255.0 { fail .Unsupported("high dynamic range") }
+        }
+        skip_extensions(mut b)?
+    }
+    if !b.flag() {
+        if head.xyb && !b.flag() {
+            for i in 0..9u64 { head.opsin.matrix[i] = b.half()? }
+            for i in 0..3u64 { head.opsin.bias[i] = b.half()? }
+            for i in 0..3u64 { head.opsin.quant_bias[i] = b.half()? }
+            head.opsin.quant_bias_numerator = b.half()?
+        }
+        if b.read(3) != 0 { fail .Unsupported("its own upsampling") }
+    }
+    b.align()?
+    b.check()?
+    move head
+}
+
+priv fn Extra.read(mut b: Bits) -> Extra fails { JxlError } {
+    if b.flag() { return Extra {} }
+    let kind = read_enum(mut b)
+    let bits = read_bit_depth(mut b)?
+    let dim_shift = b.pick([Way { base: 0 }, Way { base: 3 }, Way { base: 4 }, Way { base: 1, bits: 3 }])
+    skip_name(mut b)
+    if kind == 2 || kind == 5 { fail .Unsupported("special colors") }
+    let premultiplied = kind == 0 && b.flag()
+    Extra { alpha: kind == 0, premultiplied, bits, dim_shift }
+}
+
+/// The color space. Only sRGB's own colors are read, gray or not, with its curve or none.
+priv fn ImageHeader.read_colors(mut head: ImageHeader, mut b: Bits) fails { JxlError } {
+    if b.flag() { return }
+    if b.flag() { fail .Unsupported("an embedded color profile") }
+    let space = read_enum(mut b)
+    if space > 1 { fail .Unsupported("another color space") }
+    head.gray = space == 1
+    if read_enum(mut b) != 1 { fail .Unsupported("another white point") }
+    if space == 0 && read_enum(mut b) != 1 { fail .Unsupported("another set of colors") }
+    if b.flag() { fail .Unsupported("another brightness curve") }
+    match read_enum(mut b) {
+        13 => {}
+        8 => { head.linear = true }
+        _ => { fail .Unsupported("another brightness curve") }
+    }
+    let _ = read_enum(mut b) // how to fit colors that don't fit
+}
+
+@derive(Copy, Eq)
+pub enum FrameKind { Regular, Low, Reference, SkipProgressive }
+
+/// How a smoothing filter that keeps edges is set up.
+@derive(Copy)
+pub struct EdgeFilter {
+    rounds: u32 = 2
+    sharpness: [f32; 8] = [0.0, 0.14285714285714285, 0.2857142857142857, 0.42857142857142855, 0.5714285714285714, 0.7142857142857143, 0.8571428571428571, 1.0]
+    channels: [f32; 3] = [40.0, 5.0, 3.5]
+    quant_mul: f32 = 0.46
+    first_scale: f32 = 0.9
+    last_scale: f32 = 6.5
+    border_mul: f32 = 0.6666666666666666
+    /// The strength everywhere in a lossless frame
+    flat: f32 = 1.0
+}
+
+pub struct FrameHeader {
+    kind: FrameKind = .Regular
+    /// Lossless coding, or lossy without transforms
+    modular: bool = false
+    patches: bool = false
+    smooth_low: bool = true
+    w: u64
+    h: u64
+    group_dim: u64 = 256
+    x_scale: u32 = 3
+    b_scale: u32 = 2
+    /// How much each pass's values are shifted
+    pass_shifts: Vec<u32> = [0]
+    /// Which channel shifts are in each pass, smallest and largest
+    pass_ranges: Vec<(i32, i32)>
+    last: bool = true
+    save_as: u64 = 0
+    before_colors: bool = false
+    /// Gaborish: how much of the sides and corners goes in a pixel, for each color
+    blur: Option<[f32; 6]> = .Some([0.115169525, 0.061248592, 0.115169525, 0.061248592, 0.115169525, 0.061248592])
+    edges: EdgeFilter = EdgeFilter {}
+}
+
+priv const ONE_TO_EIGHT: [Way; 4] = [Way { base: 1 }, Way { base: 2 }, Way { base: 4 }, Way { base: 8 }]
+priv const CROP: [Way; 4] = [Way { base: 0, bits: 8 }, Way { base: 256, bits: 11 }, Way { base: 2304, bits: 14 }, Way { base: 18688, bits: 30 }]
+
+pub fn FrameHeader.read(mut b: Bits, image: ImageHeader) -> FrameHeader fails { JxlError } {
+    let f = FrameHeader { w: image.w, h: image.h, pass_ranges: [(0, 2)] }
+    if b.flag() {
+        if !image.xyb { f.x_scale = 2 }
+        return move f
+    }
+    f.kind = match b.read(2) { 0 => .Regular, 1 => .Low, 2 => .Reference, _ => .SkipProgressive }
+    f.modular = b.flag()
+    let flags = b.long()
+    if flags & 1 != 0 { fail .Unsupported("added noise") }
+    if flags & 0x10 != 0 { fail .Unsupported("splines") }
+    if f.kind == .Low || flags & 0x20 != 0 { fail .Unsupported("a separate preview frame") }
+    f.patches = flags & 2 != 0
+    f.smooth_low = flags & 0x80 == 0
+    if !image.xyb && b.flag() { fail .Unsupported("a transcoded JPEG") }
+    if b.pick(ONE_TO_EIGHT) != 1 { fail .Unsupported("upsampling") }
+    for _ in image.extras { if b.pick(ONE_TO_EIGHT) != 1 { fail .Unsupported("upsampling") } }
+    if f.modular {
+        f.group_dim = 128u64 << b.read(2).to_u64()
+        f.x_scale = 2
+    } else if image.xyb {
+        f.x_scale = b.read(3)
+        f.b_scale = b.read(3)
+    } else {
+        f.x_scale = 2
+    }
+    if f.kind != .Reference { f.read_passes(mut b)? }
+    let cropped = b.flag()
+    let whole = true
+    if cropped {
+        let x0: i64 = 0
+        let y0: i64 = 0
+        if f.kind != .Reference {
+            x0 = signed(b.pick(CROP)).to_i64()
+            y0 = signed(b.pick(CROP)).to_i64()
+        }
+        f.w = b.pick(CROP).to_u64()
+        f.h = b.pick(CROP).to_u64()
+        if f.w * f.h > 0x4000000 { fail .Unsupported("a size this large") }
+        whole = x0 == 0 && y0 == 0 && f.w == image.w && f.h == image.h
+    }
+    if f.w == 0 || f.h == 0 { fail .Broken("a frame's size") }
+    if f.kind != .Reference {
+        // How it goes over the frames before. Only one that replaces them is read
+        for i in 0..image.extras.len() + 1 {
+            if b.pick([Way { base: 0 }, Way { base: 1 }, Way { base: 2 }, Way { base: 3, bits: 2 }]) != 0 || !whole {
+                fail .Unsupported("frames in layers")
+            }
+        }
+        f.last = b.flag()
+        if !f.last { fail .Unsupported("more than one frame") }
+    } else {
+        f.last = false
+        f.save_as = b.read(2).to_u64()
+        f.before_colors = b.flag()
+    }
+    skip_name(mut b)
+    if !b.flag() {
+        f.read_filters(mut b)?
+        skip_extensions(mut b)?
+    }
+    skip_extensions(mut b)?
+    b.check()?
+    move f
+}
+
+priv fn FrameHeader.read_passes(mut f: FrameHeader, mut b: Bits) fails { JxlError } {
+    let n = b.pick([Way { base: 1 }, Way { base: 2 }, Way { base: 3 }, Way { base: 4, bits: 3 }]).to_u64()
+    if n == 1 { return }
+    let steps = b.pick([Way { base: 0 }, Way { base: 1 }, Way { base: 2 }, Way { base: 3, bits: 1 }]).to_u64()
+    f.pass_shifts = []
+    for _ in 0..n - 1 { f.pass_shifts.push(b.read(2)) }
+    f.pass_shifts.push(0)
+    let sizes: Vec<u32> = []
+    for _ in 0..steps { sizes.push(b.pick(ONE_TO_EIGHT)) }
+    let ends: Vec<u64> = []
+    for _ in 0..steps { ends.push(b.pick([Way { base: 0 }, Way { base: 1 }, Way { base: 2 }, Way { base: 0, bits: 3 }]).to_u64()) }
+    f.pass_ranges = []
+    let max: i32 = 2
+    let min: i32 = 3
+    for i in 0..n {
+        for j in 0..steps {
+            if ends[j] == i { min = match sizes[j] { 8 => 3, 4 => 2, 2 => 1, _ => 0 } }
+        }
+        if i == n - 1 { min = 0 }
+        f.pass_ranges.push((min, max))
+        max = min - 1
+    }
+}
+
+priv fn FrameHeader.read_filters(mut f: FrameHeader, mut b: Bits) fails { JxlError } {
+    if !b.flag() {
+        f.blur = .None
+    } else if b.flag() {
+        let w: [f32; 6] = [0.0; 6]
+        for i in 0..6u64 { w[i] = b.half()? }
+        f.blur = .Some(w)
+    }
+    let e = EdgeFilter { rounds: b.read(2) }
+    if e.rounds > 0 {
+        if !f.modular && b.flag() { for i in 0..8u64 { e.sharpness[i] = b.half()? } }
+        if b.flag() {
+            for i in 0..3u64 { e.channels[i] = b.half()? }
+            b.read(32)
+        }
+        if b.flag() {
+            if !f.modular { e.quant_mul = b.half()? }
+            e.first_scale = b.half()?
+            e.last_scale = b.half()?
+            e.border_mul = b.half()?
+        }
+        if f.modular { e.flat = b.half()? }
+    }
+    f.edges = e
+}
+
+pub fn FrameHeader.passes(f: FrameHeader) -> u64 { f.pass_shifts.len() }
+pub fn FrameHeader.columns(f: FrameHeader) -> u64 { (f.w + f.group_dim - 1) / f.group_dim }
+pub fn FrameHeader.rows(f: FrameHeader) -> u64 { (f.h + f.group_dim - 1) / f.group_dim }
+pub fn FrameHeader.groups(f: FrameHeader) -> u64 { f.columns() * f.rows() }
+pub fn FrameHeader.low_columns(f: FrameHeader) -> u64 { (f.w + f.group_dim * 8 - 1) / (f.group_dim * 8) }
+pub fn FrameHeader.low_groups(f: FrameHeader) -> u64 { f.low_columns() * ((f.h + f.group_dim * 8 - 1) / (f.group_dim * 8)) }
+
+/// Where each of a frame's sections is, in the order the format numbers them.
+pub fn read_sections(mut b: Bits, f: FrameHeader) -> Vec<(u64, u64)> fails { JxlError } {
+    let n = if f.groups() == 1 && f.passes() == 1 { 1u64 } else { 2 + f.low_groups() + f.groups() * f.passes() }
+    if n > 65536 { fail .Broken("its sections") }
+    let order: Vec<u64> = []
+    if b.flag() {
+        let code = Code.read(mut b, 8)?
+        let s = code.begin(mut b)
+        order = read_order(code, mut b, mut s, n, 0)?
+        code.finish(s)?
+    }
+    b.align()?
+    let sizes: Vec<u64> = []
+    for _ in 0..n {
+        sizes.push(b.pick([Way { base: 0, bits: 10 }, Way { base: 1024, bits: 14 }, Way { base: 17408, bits: 22 }, Way { base: 4211712, bits: 30 }]).to_u64())
+    }
+    b.align()?
+    b.check()?
+    let stored: Vec<(u64, u64)> = []
+    let at = b.used() / 8
+    for size in sizes {
+        stored.push((at, size))
+        at += size
+    }
+    if order.len() == 0 { return move stored }
+    let out: Vec<(u64, u64)> = []
+    for i in order { out.push(stored[i]) }
+    move out
+}

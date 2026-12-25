@@ -1,0 +1,131 @@
+/// Where an authkey for the warp history comes from, besides the capture: a link to the history the user
+/// pastes, or the one the game's own browser last opened, which it keeps in its cache.
+namespace rqa.warps
+
+/// Reads the authkey and region out of a link to the warp history. The link only picks between the two
+/// servers the history is on, the authkey is never sent where it points.
+pub fn key_from_link(link: str) -> Option<HistoryKey> {
+    let url = std.text.trim(link)
+    let .Ok(colon) = (try std.text.find_from(url, "://", 0)) else { return .None }
+    let scheme = std.text.ascii_lower_str(url[0..colon].clone())
+    if scheme != "https" && scheme != "http" { return .None }
+    let rest: str = url[colon + 3..url.len].clone()
+    if (try std.text.find_from(rest, "#", 0)) is .Ok(hash) { rest = rest[0..hash].clone() }
+    let query: str = ""
+    if (try std.text.find_from(rest, "?", 0)) is .Ok(mark) {
+        query = rest[mark + 1..rest.len].clone()
+        rest = rest[0..mark].clone()
+    }
+    let host = host_of(rest)
+    if host.is_empty() { return .None }
+
+    let authkey: str = ""
+    let game_biz: Option<str> = .None
+    for part in std.text.split(query, "&") {
+        let at = std.text.find_from(part, "=", 0) catch { _ => continue }
+        let value: str = ""
+        std.enc.push_percent_decode_form_lossy(mut value, part[at + 1..part.len])
+        match part[0..at] {
+            "authkey" => authkey = value,
+            "game_biz" => game_biz = .Some(value),
+            _ => {},
+        }
+    }
+    if authkey.is_empty() { return .None }
+    let mainland = match game_biz {
+        .Some(biz) => biz == "hkrpg_cn",
+        .None => host == "mihoyo.com" || std.text.ends_with(host, ".mihoyo.com"),
+    }
+    .Some(HistoryKey { authkey, mainland })
+}
+
+/// The host of an address without its scheme and query, in lower case.
+priv fn host_of(rest: str) -> str {
+    let host = rest.clone()
+    if (try std.text.find_from(host, "/", 0)) is .Ok(slash) { host = host[0..slash].clone() }
+    if (try std.text.find_from(host, "@", 0)) is .Ok(at) { host = host[at + 1..host.len].clone() }
+    if (try std.text.find_from(host, ":", 0)) is .Ok(port) { host = host[0..port].clone() }
+    std.text.ascii_lower_str(host)
+}
+
+/// The warp history link the game's browser opened last, from its cache. The game writes where it's
+/// installed into its log, and keeps one cache folder per version of its browser. `profile` is the user's
+/// own folder.
+pub fn key_from_game_cache(profile: str) -> HistoryKey needs { std.sys.Fs } fails { NotReadable } {
+    let .Some(data_dir) = game_data_dir(profile) else {
+        fail NotReadable { text: "Couldn't find where the game is installed. Start it once, then try again." }
+    }
+    let caches = std.sys.Fs.list("$data_dir\\webCaches") catch {
+        _ => fail NotReadable { text: "The game hasn't opened any web pages yet." }
+    }
+    let files: Vec<str> = ["$data_dir\\webCaches\\${c.name}\\Cache\\Cache_Data\\data_2" for c in caches]
+    for file in newest_first(files) {
+        let data = std.sys.Fs.read(file) catch { _ => continue }
+        if last_history_link(data) is .Some(key) { return key }
+    }
+    fail NotReadable { text: "The game hasn't opened its warp history lately. Open Warp → View Details in the game, then try again." }
+}
+
+/// Those of the files that are there, the one written last first.
+priv fn newest_first(files: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let there: Vec<(i64, u64)> = []
+    for i in 0..files.len() {
+        let stat = std.sys.Fs.stat(files[i]) catch { _ => continue }
+        there.push((stat.modified.ns, i))
+    }
+    there.sort_by({ a, b => b.0.cmp(a.0) })
+    [files[i].clone() for (_, i) in there]
+}
+
+/// The last link to the warp history in a cache file. A link is printable ASCII without spaces, the cache's
+/// own bytes around it aren't.
+fn last_history_link(data: [u8]) -> Option<HistoryKey> {
+    let scheme: [u8] = std.bytes.of_str("https://")
+    let path: [u8] = std.bytes.of_str("/hkrpg_gacha_record/api/get")
+    let last: Option<HistoryKey> = .None
+    let at: u64 = 0
+    while true {
+        let start = std.bytes.find(data, at, data.len(), scheme)
+        if start >= data.len() { return last }
+        let end = start
+        while end < data.len() && data[end] >= '!' && data[end] <= '~' { end += 1 }
+        // There's a host between the two
+        let from_at = std.num.min(start + scheme.len() + 1, end)
+        if std.bytes.find(data, from_at, end, path) < end {
+            let text = std.bytes.to_str(data[start..end]) catch { _ => "" }
+            let key = key_from_link(text)
+            if key is .Some(_) { last = key }
+        }
+        at = std.num.max(end, start + scheme.len())
+    }
+    last
+}
+
+/// The game's `StarRail_Data` folder, from the logs it writes on every start, newest log first.
+priv fn game_data_dir(profile: str) -> Option<str> needs { std.sys.Fs } {
+    let logs: Vec<str> = []
+    for game in ["Cognosphere\\Star Rail", "miHoYo\\崩坏：星穹铁道"] {
+        for log in ["Player.log", "Player-prev.log"] { logs.push("$profile\\AppData\\LocalLow\\$game\\$log") }
+    }
+    for log in newest_first(logs) {
+        if data_dir_from_log(log) is .Some(dir) { return .Some(dir) }
+    }
+    .None
+}
+
+priv const LOADING: str = "Loading player data from "
+
+priv fn data_dir_from_log(log: str) -> Option<str> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(log) catch { _ => return .None }
+    let head = std.bytes.Bytes.new()
+    head.push_bytes(data[0..std.num.min(data.len(), 65536)])
+    for line in std.text.lines((move head).into_str_lossy()) {
+        if !std.text.starts_with(line, LOADING) { continue }
+        // The folder the data file is in, whichever way its slashes go
+        let file = std.text.replace(std.text.trim(line[LOADING.len..line.len]), "/", "\\")
+        let dir = std.path.parent_in(.Windows, file) catch { _ => return .None }
+        let stat = std.sys.Fs.stat(dir) catch { _ => return .None }
+        return if stat.kind == .Dir { .Some(dir) } else { .None }
+    }
+    .None
+}

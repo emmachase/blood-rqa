@@ -1,0 +1,374 @@
+/// The command line: captures until the export is complete, then writes it to a file.
+namespace rqa
+
+/// The version of reliquary-archiver this has the features of, releases newer than it are updates.
+const VERSION: str = "0.21.0"
+
+@derive(cli.Command)
+priv struct Args {
+    @cli.Command(positional: true, value_name: "OUTPUT", help: "path of the .json file to write (default: archive_output-%Y-%m-%dT%H-%M-%S.json)")
+    priv output: Option<str>
+    @cli.Command(value_name: "FILE", help: "read packets from a .pcap or .pcapng file instead of capturing live. A pipe, or - for stdin, is read as packets are written to it")
+    priv pcap: Option<str>
+    @cli.Command(value_name: "FILE", help: "read packets from an .etl file instead of capturing live")
+    priv etl: Option<str>
+    @cli.Command(default: "120", value_name: "SECONDS", help: "how long to wait for a login when capturing live")
+    priv timeout: u64
+    @cli.Command(short: "s", help: "host a WebSocket server that streams relic and light cone updates as they happen. This also disables the timeout")
+    priv stream: bool
+    @cli.Command(short: "p", default: "23313", value_name: "PORT", help: "port for the WebSocket server")
+    priv websocket_port: u16
+    @cli.Command(short: "v", count: true, help: "log more, up to 3 times. Has no effect if RUST_LOG is set")
+    priv verbose: u64
+    @cli.Command(short: "l", value_name: "FILE", help: "also write the log to this file, as JSON lines")
+    priv log_path: Option<str>
+    @cli.Command(value_name: "DIR", env: "RELIQUARY_ARCHIVER_DATA_DIR", help: "folder to keep the warp database in, instead of the app's data folder")
+    priv data_dir: Option<str>
+    @cli.Command(help: "don't check for updates")
+    priv no_update: bool
+    @cli.Command(help: "update without asking for confirmation")
+    priv always_update: bool
+    @cli.Command(value_name: "TOKEN", help: "GitHub token to use when checking for updates")
+    priv auth_token: Option<str>
+    @cli.Command(short: "e", help: "don't wait for enter to be pressed after capturing")
+    priv exit_after_capture: bool
+    @cli.Command(short: "H", alias: "cli nogui", help: "run without the window")
+    priv headless: bool
+    @cli.Command(short: "d", help: "detach from the terminal it's started from")
+    priv detach: bool
+    @cli.Command(hidden: true, help: "started by another instance to get administrator rights, so it doesn't ask for them again")
+    priv elevated: bool
+}
+
+pub fn main() -> u8
+    needs {
+        std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio,
+        std.sys.TlsRoots,
+    }
+{
+    provide { std.Unsafe } {
+        provide { sp.Native } {
+            provide { sp.Dialogs, std.os.Libc, Shell, Kernel, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } { launch() }
+        }
+    }
+}
+
+priv fn launch() -> u8
+    needs { sp.Native, sp.Asking, Shell, Kernel, http.Client, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks }
+{
+    // A windowed program has to take the console it was started from for anything to show there
+    let had_console = attach_console()
+    let args = match move (try cli.try_parse_env_as<Args>("reliquary-archiver", VERSION)) {
+        .Ok(a) => move a,
+        .Err(u) => return cli.report(move u),
+    }
+    if args.detach {
+        leave_console()
+    } else if args.headless && !had_console {
+        open_console()
+    }
+    let buffer = LogBuffer.new(console_rules(args.verbose, std.sys.Env.var("RUST_LOG")))
+    Shell.crash_arm()
+    let code = logged(args, buffer)
+    Shell.crash_disarm()
+    buffer.release()
+    code
+}
+
+/// Runs with the log going to the console, `buffer`, and the file that's asked for.
+priv fn logged(args: Args, buffer: LogBuffer) -> u8
+    needs { sp.Native, sp.Asking, Shell, Kernel, http.Client, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks }
+{
+    provide { Library, PktMonApi, Tracing, Wpcap, std.Log.Null } {
+        if args.log_path is .Some(path) {
+            let done = try {
+                provide { log.File(log.File.Config { path: path.clone(), min_level: .Trace }) } {
+                    provide { Console(buffer) } { run(args, buffer) }
+                }
+            }
+            provide { Console(buffer) } {
+                match done {
+                    .Ok(code) => {
+                        std.Log.info("wrote logs to $path")
+                        code
+                    },
+                    .Err(e) => {
+                        std.Log.error("couldn't create the log file $path: ${e.kind.message()}")
+                        1
+                    },
+                }
+            }
+        } else {
+            provide { Console(buffer) } { run(args, buffer) }
+        }
+    }
+}
+
+priv fn run(args: Args, buffer: LogBuffer) -> u8
+    needs {
+        sp.Native, sp.Asking, Library, Kernel, PktMonApi, Tracing, Shell, http.Client, Wpcap, std.Log, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Poll, std.os.Libc, std.sys.Stdio, std.tasks.Tasks,
+    }
+{
+    let folders = Folders.find(args.data_dir)
+    remove_replaced()
+    if !args.headless {
+        if args.pcap is .Some(_) || args.etl is .Some(_) {
+            std.Log.error("The GUI can't be started with a capture file, open it from the GUI or add --headless")
+            return 1
+        }
+        let start = rqa.gui.Start {
+            taps: available_taps(), folders, no_update: args.no_update || std.sys.Env.var("NO_SELF_UPDATE") == .Some("1"), token: args.auth_token.clone(), art: std.sys.Env.var("RQA_WARP_ART")
+            can_ask_for_admin: !args.elevated && !is_admin(), scene: .None
+        }
+        provide { Registry } { return rqa.gui.run_window(start, buffer) }
+    }
+    if !args.no_update && std.sys.Env.var("NO_SELF_UPDATE") != .Some("1") {
+        let updated = update_from_console(args.auth_token, args.always_update) catch {
+            e => {
+                std.Log.error("couldn't update: ${e.text}")
+                false
+            }
+        }
+        if updated { return 0 }
+    }
+    let recording: Option<str> = if args.pcap is .Some(path) && !is_pipe(path) { .Some(path.clone()) } else { args.etl.clone() }
+    if recording is .Some(path) { return finish(args.output, replay(path)) }
+    let taps: Vec<Tap> = if args.pcap is .Some(path) { [Tap.Pipe(path.clone())] } else { available_taps() }
+    // Without Npcap only pktmon is left, which takes administrator rights
+    if taps.len() == 1 && taps[0] is .Npcap && !npcap_works() {
+        prompt_for_admin()
+        return 1
+    }
+    listen(args, taps, folders)
+}
+
+/// Whether Npcap is installed and finds the network devices.
+priv fn npcap_works() -> bool needs { Library, Wpcap, std.Unsafe, std.sys.Env } {
+    let .Ok(npcap) = (try Npcap.load(std.sys.Env.var("SystemRoot") ?? "C:\\Windows")) else { return false }
+    (try npcap.devices()) is .Ok(_)
+}
+
+/// Writes the export, if there's one. Returns the program's exit code.
+priv fn finish(output: Option<str>, export: Option<Vec<u8>>) -> u8 needs { Kernel, Shell, std.Log, std.Unsafe, std.sys.Clock, std.sys.Fs } {
+    let .Some(data) = export else {
+        std.Log.warn("skipped writing output")
+        return 1
+    }
+    write(output, data.clone())
+}
+
+/// What to do after a frame.
+priv enum Onward { Continue, Stop }
+
+/// Reads a recording until there's nothing more to learn from it.
+pub fn replay(path: str) -> Option<Vec<u8>> 
+    needs { Kernel, Library, PktMonApi, Tracing, std.Log, std.Unsafe, std.sys.Clock, std.sys.Fs } {
+    std.Log.info("capturing from file: $path")
+    let frames = read_recording(path) catch {
+        e => {
+            std.Log.error(e.text)
+            return .None
+        }
+    }
+    let session = Session.new(std.sys.Clock.now())
+    for frame in frames {
+        let events = session.handle(0, frame, std.sys.Clock.now(), std.time.wall_ns())
+        if judge(events, false) is .Stop { break }
+        if is_complete(session) { break }
+    }
+    session.accounts.export()
+}
+
+/// Whether what a frame held is reason to stop capturing.
+priv fn judge(events: [SessionEvent], streaming: bool) -> Onward needs { std.Log } {
+    for event in events {
+        match event {
+            .LoginFinished => {
+                if streaming { continue }
+                std.Log.info("detected login end, assume initialization is finished")
+                return .Stop
+            },
+            .UnknownVersion => {
+                std.Log.warn("This game version isn't supported yet. It usually takes a few days after an update, try again later.")
+                return .Stop
+            },
+            _ => {},
+        }
+    }
+    .Continue
+}
+
+priv fn is_complete(session: Session) -> bool needs { std.Log } {
+    if !session.accounts.is_initialized() { return false }
+    std.Log.info("retrieved all relevant packets, stop listening")
+    true
+}
+
+/// Captures from every tap at once until there's nothing more to learn or the time is up. With live
+/// sync on, until it's stopped from outside.
+priv fn listen(args: Args, taps: [Tap], folders: Folders) -> u8
+    needs {
+        Library, Kernel, PktMonApi, Tracing, Shell, http.Client, Wpcap, std.Log, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        std.os.Libc, std.sys.Stdio, std.tasks.Tasks,
+    }
+{
+    let session = std.sync.Mutex.new(Session.new(std.sys.Clock.now()))
+    let reports: std.sync.Channel<TapReport> = std.sync.Channel.new(MOST_REPORTS)
+    let stopping = std.sync.Atomic.new(false)
+    let opened: std.sync.Channel<ServerReport> = std.sync.Channel.unbounded()
+    let server = Server.new()
+    // Warps are kept from live traffic only: a recording's pulls would be kept as made now
+    let warps = rqa.warps.WarpService.new()
+    let profile = std.sys.Env.var("USERPROFILE") ?? ""
+    let windows = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+    let code: u8 = 1
+    scope {
+        let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let serving = fork {
+            serve(server, session, opened)
+        }
+        let keeping = fork {
+            provide { std.Unsafe } { warps.run(folders.warps(), profile, { move u => log_warps(move u) }) }
+        }
+        let ready = true
+        if args.stream {
+            std.Log.info("WebSocket server starting on port ${args.websocket_port}...")
+            server.send(.Open(args.websocket_port))
+            if (try opened.recv()) is .Ok(.Failed(e)) {
+                std.Log.error("could not start the WebSocket server on port ${args.websocket_port}: ${e.text()}")
+                ready = false
+            }
+        }
+        if ready {
+            for i in 0..taps.len() {
+                running.push_linear(fork {
+                    let sink = reports.sink()
+                    provide { std.Unsafe } { taps[i].run(i, windows, sink, stopping) }
+                    std.sync.Sink.release(move sink)
+                })
+            }
+            follow(args, taps, session, reports, server, warps)
+        }
+        // What the capture saw last, a pull or an authkey and the sync it starts, is kept before exiting
+        let _ = warps.send(.Stop)
+        keeping.join_ok()
+        if ready {
+            code = finish(args.output, session.with { s => s.accounts.export() })
+            // Its thread may wait for a writer for as long as there's none
+            if taps.any({ t => t is .Pipe(_) }) {
+                Shell.crash_disarm()
+                std.os.exit(code)
+            }
+        }
+        stopping.store(true, .Release)
+        std.sync.Channel.close(reports)
+        Vec.drain_with(move running) { move t => t.join_ok() }
+        server.send(.Stop)
+        serving.join_ok()
+    }
+    server.release()
+    warps.release()
+    std.sync.Channel.release(move reports)
+    std.sync.Channel.release(move opened)
+    let _ = std.sync.Mutex.into_inner(move session)
+    code
+}
+
+/// Serves the accounts of `session` for as long as the server runs.
+priv fn serve(server: Server, session: std.sync.Mutex<Session>, reports: std.sync.Channel<ServerReport>)
+    needs { std.Log, std.sys.Net, std.sys.Poll }
+{
+    server.run(
+        { uid => state_of(session, uid) },
+        { move r => let _ = reports.try_send(move r) },
+    ) catch {
+        e => {
+            std.Log.error("the WebSocket server couldn't start: ${e.kind.message()}")
+            let _ = reports.try_send(.Failed(.Other(e.kind.message())))
+        }
+    }
+}
+
+priv fn state_of(session: std.sync.Mutex<Session>, uid: u32) -> Option<Vec<u8>> needs { std.Log } {
+    session.with { s => s.accounts.whole_state(uid) }
+}
+
+/// Headless, what the warp service has to say goes to the log.
+priv fn log_warps(move update: rqa.warps.WarpUpdate) needs { std.Log } {
+    match update {
+        .Unavailable(why) => std.Log.warn("not keeping warps: $why"),
+        .Notice(notice) => if notice.is_error() { std.Log.warn(notice.line()) } else { std.Log.info(notice.line()) },
+        .Busy { what, .. } => { if what is .Some(doing) { std.Log.debug(doing) } },
+        _ => {},
+    }
+}
+
+/// Reads what the taps deliver.
+priv fn follow(args: Args, taps: [Tap], session: std.sync.Mutex<Session>, reports: std.sync.Channel<TapReport>, server: Server, warps: rqa.warps.WarpService)
+    needs { std.Log, std.sys.Clock }
+{
+    let started = std.sys.Clock.now()
+    let limit = args.timeout * 1_000_000_000
+    if args.stream {
+        std.Log.info("WebSocket streaming enabled - capture will run until manually stopped")
+    } else {
+        std.Log.info("listening with a timeout of ${args.timeout} seconds...")
+    }
+    std.Log.info("instructions: go to main menu screen and go to the \"Click to Start\" screen")
+    let names: Vec<str> = [t.name() for t in taps]
+    let watch = TapWatch.new(names)
+    while !watch.is_over() {
+        if !args.stream && std.sys.Clock.now() - started >= limit {
+            std.Log.info("the time is up, stop listening")
+            return
+        }
+        let .Ok(report) = reports.recv_timeout(100_000_000) else { continue }
+        if watch.heard(report.tap, report.event) is .Some(why) { std.Log.warn(why) }
+        let .Packet { source, data } = report.event else { continue }
+        let (events, complete) = session.with { mut s =>
+            let events = s.handle(source, data, std.sys.Clock.now(), std.time.wall_ns())
+            let complete = !args.stream && is_complete(s)
+            (events, complete)
+        }
+        let onward = judge(events, args.stream)
+        for event in move events {
+            let .Captured(c) = event else { continue }
+            let _ = warps.send(.Capture(c.clone()))
+            if !args.stream { continue }
+            if c.event is .LoggedIn {
+                server.send(.Select(.Some(c.uid)))
+                std.Log.info("auto-selected account for WebSocket streaming", [.Uint("uid", c.uid.to_u64())])
+            }
+            if c.event.message() is .Some(message) {
+                server.send(.Learned { uid: c.uid, live: c.live || c.event is .Initialized(_), message: message.clone() })
+            }
+        }
+        if onward is .Stop || complete { return }
+    }
+}
+
+priv fn write(output: Option<str>, move export: Vec<u8>) -> u8
+    needs { Kernel, Shell, std.Log, std.Unsafe, std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) catch { std.sys.IoError { .. } => 0 }
+    let usual = std.time.format_civil(std.time.at_offset(now, offset), "archive_output-%Y-%m-%dT%H-%M-%S.json")
+    let path: str = output.clone() ?? usual.clone()
+    std.Log.info("exporting collected data")
+    while true {
+        let done = try std.sys.Fs.write(path, export)
+        match done {
+            .Ok(_) => {
+                std.Log.info("wrote output to ${full_path(path)}")
+                return 0
+            },
+            .Err(e) => std.Log.error("couldn't write to $path: ${e.kind.message()}"),
+        }
+        let .Some(other) = ask_where_to_save("Select output file location", usual, "JSON files", "json", 0) else {
+            std.Log.error("no other place was picked, the export isn't saved")
+            return 1
+        }
+        path = other
+    }
+    1
+}

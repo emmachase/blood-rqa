@@ -1,0 +1,338 @@
+/// Where packets come from. Taps deliver them as they happen, and open themselves again whenever they
+/// fail. Recordings are read once from start to end.
+namespace rqa
+
+/// Why packets can't be captured or read.
+pub struct CaptureError { pub text: str }
+
+pub enum Tap {
+    /// The network devices, through Npcap
+    Npcap,
+    /// The network devices, through Windows' own pktmon
+    Pktmon,
+    /// A recording as it's written to a pipe, or to stdin for `-`
+    Pipe(str),
+}
+
+/// What a tap has to report while it runs.
+pub enum TapEvent {
+    /// The capture is open. It may take a while until a packet arrives
+    Opened,
+    Packet { source: u64, data: Vec<u8> },
+    /// The capture couldn't be opened or broke down
+    Failed(str),
+    /// It's done for good
+    Finished,
+}
+
+/// What the tap of this number has to report.
+pub struct TapReport { pub tap: u64, pub event: TapEvent }
+
+priv const SECOND: u64 = 1_000_000_000
+/// How often to look for devices that have appeared since, in nanoseconds.
+priv const DEVICE_CHECK: u64 = 10 * SECOND
+/// How long to rest when no device has a packet. Npcap keeps what arrives in the meantime.
+priv const REST: i64 = 5_000_000
+/// How many reports can wait. A tap that's further ahead waits itself.
+pub const MOST_REPORTS: u64 = 4096
+
+/// Whether the path is `-`, which stands for stdin.
+priv fn is_stdin(path: str) -> bool { path == "-" }
+
+/// Whether the path is a pipe a new writer can connect to once the current one is done. The path tells:
+/// opening it would connect to the pipe and use it up.
+pub fn is_named_pipe(path: str) -> bool {
+    let p = std.text.ascii_lower_str(path)
+    p.starts_with("\\\\.\\pipe\\") || p.starts_with("\\\\?\\pipe\\")
+}
+
+/// Whether the contents arrive as they're written rather than all being there up front.
+pub fn is_pipe(path: str) -> bool { is_stdin(path) || is_named_pipe(path) }
+
+/// Every way to capture from the network devices the program has the rights for.
+pub fn available_taps() -> Vec<Tap> needs { Kernel, PktMonApi, Tracing, std.Log } {
+    let taps: Vec<Tap> = [.Npcap]
+    if is_admin() {
+        taps.push(.Pktmon)
+    } else {
+        std.Log.info("not capturing with pktmon, it needs administrator rights")
+    }
+    taps
+}
+
+/// What the log calls it.
+pub fn Tap.name(t: Tap) -> str {
+    match t {
+        .Npcap => "pcap",
+        .Pktmon => "pktmon",
+        .Pipe(_) => "the pipe",
+    }
+}
+
+/// How long to wait before opening it again after it ended, in seconds. `.None` when it's done for good.
+priv fn Tap.reopen_delay(t: Tap) -> Option<u64> {
+    match t {
+        // These shouldn't end, give whatever went wrong a moment to recover
+        .Npcap | .Pktmon => .Some(10),
+        // Opening it waits for the next writer
+        .Pipe(path) => if is_named_pipe(path) { .Some(0) } else { .None },
+    }
+}
+
+
+/// Reports, and returns whether to go on.
+priv fn tell(sink: std.sync.Sink<TapReport>, tap: u64, move event: TapEvent) -> bool {
+    sink.send(TapReport { tap, event }) is .Ok(_)
+}
+
+/// Runs a tap until `stopping` is set or nobody listens anymore. `windows` is where Windows is installed.
+pub fn Tap.run(t: Tap, number: u64, windows: str, sink: std.sync.Sink<TapReport>, stopping: std.sync.Atomic<bool>)
+    needs { Library, Kernel, PktMonApi, Tracing, Wpcap, std.Log, std.Unsafe, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    while !stopping.load(.Acquire) {
+        let ran = try {
+            match t {
+                .Npcap => tap_devices(number, windows, sink, stopping)?,
+                .Pktmon => tap_pktmon(number, sink, stopping)?,
+                .Pipe(path) => tap_pipe(path, number, sink, stopping)?,
+            }
+        }
+        let wait: u64 = 1
+        match ran {
+            .Ok(wanted) => {
+                if !wanted || stopping.load(.Acquire) { return }
+                let .Some(delay) = t.reopen_delay() else {
+                    std.Log.info("capture finished")
+                    let _ = tell(sink, number, .Finished)
+                    return
+                }
+                if delay == 0 {
+                    std.Log.info("pipe writer finished, waiting for the next one")
+                } else {
+                    std.Log.warn("capture ended unexpectedly, reopening in $delay seconds")
+                }
+                wait = delay
+            },
+            .Err(e) => { if !tell(sink, number, .Failed(e.text.clone())) { return } },
+        }
+        let until = std.sys.Clock.now() + wait * SECOND
+        while std.sys.Clock.now() < until && !stopping.load(.Acquire) {
+            std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+        }
+    }
+}
+
+/// Returns once it ended, with whether anyone still listens.
+priv fn tap_pktmon(tap: u64, sink: std.sync.Sink<TapReport>, stopping: std.sync.Atomic<bool>) -> bool
+    needs { Kernel, PktMonApi, Tracing, Library, std.Unsafe } fails { CaptureError }
+{
+    let packets = EventPackets.live()?
+    let wanted = tell(sink, tap, .Opened)
+    while wanted && !stopping.load(.Acquire) {
+        match packets.next(100) {
+            .Packet { source, data } => wanted = tell(sink, tap, .Packet { source, data }),
+            .Nothing => {},
+            .Ended => break,
+        }
+    }
+    packets.close()
+    wanted
+}
+
+priv fn tap_pipe(path: str, tap: u64, sink: std.sync.Sink<TapReport>, stopping: std.sync.Atomic<bool>) -> bool
+    needs { std.sys.Fs, std.sys.Stdio } fails { CaptureError }
+{
+    if is_stdin(path) {
+        return read_stream<CaptureError>(path, { mut into => std.sys.Stdio.read_in(mut into) catch { e => fail unreadable(path, e) } }, tap, sink, stopping)?
+    }
+    let pipe = std.sys.Fs.open(path, .Read) catch { e => fail CaptureError { text: "couldn't open $path: ${e.kind.message()}" } }
+    let read = try { read_stream<CaptureError>(path, { mut into => std.sys.Fs.read_some(pipe, mut into) catch { e => fail unreadable(path, e) } }, tap, sink, stopping)? }
+    std.sys.Fs.close_quiet(move pipe)
+    match move read {
+        .Ok(wanted) => wanted,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn unreadable(path: str, e: std.sys.IoError) -> CaptureError {
+    CaptureError { text: "couldn't read $path: ${e.kind.message()}" }
+}
+
+/// Reads a recording as it's written. `read` waits for more of it and returns how much came, 0 at the end.
+priv fn read_stream<E>(
+    path: str,
+    read: |mut std.bytes.Bytes| -> u64 fails E,
+    tap: u64,
+    sink: std.sync.Sink<TapReport>,
+    stopping: std.sync.Atomic<bool>,
+) -> bool fails { CaptureError, E } {
+    let source = std.hash.fnv1a(path)
+    let reader = CaptureReader.new()
+    let chunk = std.bytes.Bytes.new()
+    let wanted = tell(sink, tap, .Opened)
+    while wanted && !stopping.load(.Acquire) {
+        chunk.clear()
+        let got = read(mut chunk)?
+        if got == 0 { break }
+        reader.feed(chunk.view_of())
+        while wanted {
+            let next = reader.next() catch { e => fail CaptureError { text: "couldn't read $path: ${e.text()}" } }
+            let .Some(data) = next else { break }
+            wanted = tell(sink, tap, .Packet { source, data: move data })
+        }
+    }
+    wanted
+}
+
+priv struct OpenDevice { name: str, source: u64, capture: Capture }
+
+/// Why devices can't be captured from, to only log it when it's news.
+priv struct DeviceErrors { list: Option<str>, open: Map<str, str> }
+
+/// Captures from every device, and from those that appear later.
+priv fn tap_devices(tap: u64, windows: str, sink: std.sync.Sink<TapReport>, stopping: std.sync.Atomic<bool>) -> bool
+    needs { Library, Wpcap, std.Log, std.Unsafe, std.sys.Clock } fails { CaptureError }
+{
+    let npcap = Npcap.load(windows)?
+    let errors = DeviceErrors { list: .None, open: Map.new() }
+    let open: Vec<OpenDevice> = []
+    let found = npcap.devices()?
+    if found.is_empty() { std.Log.warn("could not find any network devices") }
+    npcap.open_new(found, mut open, mut errors)
+    let checked = std.sys.Clock.now()
+
+    let wanted = tell(sink, tap, .Opened)
+    while wanted && !stopping.load(.Acquire) {
+        let now = std.sys.Clock.now()
+        if now - checked >= DEVICE_CHECK {
+            checked = now
+            let listed = try npcap.devices()
+            match move listed {
+                .Ok(devices) => {
+                    if errors.list is .Some(_) { std.Log.info("listing devices works again") }
+                    errors.list = .None
+                    npcap.open_new(devices, mut open, mut errors)
+                },
+                .Err(e) => {
+                    if errors.list != .Some(e.text.clone()) {
+                        std.Log.warn("could not list network devices", [.Str("error", e.text)])
+                        errors.list = .Some(e.text.clone())
+                    }
+                },
+            }
+        }
+        let idle = true
+        let i: u64 = 0
+        while i < open.len() && wanted {
+            let d = open[i]
+            let source = d.source
+            let link = d.capture.link
+            match npcap.next(d.capture) {
+                .Packet(packet) => {
+                    idle = false
+                    if ethernet_frame(link, packet) is .Some(frame) {
+                        wanted = tell(sink, tap, .Packet { source, data: frame.clone() })
+                    }
+                    i += 1
+                },
+                .Nothing => i += 1,
+                // One that fails keeps failing. It's opened again if the next check still lists it
+                .Failed(why) => {
+                    std.Log.warn("capture failed, stopping it until the device is picked up again", [
+                        .Str("device", d.name), .Str("error", why),
+                    ])
+                    npcap.close(d.capture)
+                    let _ = open.try_remove(i)
+                },
+            }
+        }
+        if idle { std.sys.Clock.sleep(std.time.Duration { ns: REST }) }
+    }
+    for d in open { npcap.close(d.capture) }
+    wanted
+}
+
+/// Opens the devices that aren't open yet.
+priv fn Npcap.open_new(n: Npcap, devices: [Device], mut open: Vec<OpenDevice>, mut errors: DeviceErrors)
+    needs { Wpcap, std.Log, std.Unsafe }
+{
+    // One that's gone and comes back broken is news
+    for name in errors.open.keys() {
+        if !devices.any({ d => d.name == name }) { errors.open.remove(name) }
+    }
+    for d in devices {
+        if open.any({ o => o.name == d.name }) { continue }
+        let opened = try n.open(d.name)
+        match move opened {
+            .Ok(capture) => {
+                std.Log.info("capturing", [.Str("device", d.description)])
+                errors.open.remove(d.name)
+                open.push(OpenDevice { name: d.name.clone(), source: std.hash.fnv1a(d.name), capture })
+            },
+            .Err(e) => {
+                if errors.open.get_cloned(d.name) != .Some(e.text.clone()) {
+                    std.Log.warn("can't capture from device", [.Str("device", d.description), .Str("error", e.text)])
+                    errors.open.insert(d.name.clone(), e.text.clone())
+                }
+            },
+        }
+    }
+}
+
+/// Puts together what several taps report. They see the same traffic, which the session sorts out (see
+/// merge.blood). One that fails is only logged as long as another works. Once none does, the first one's
+/// errors are passed along: every tap keeps trying, and errors that take turns wouldn't tell anyone what
+/// to do.
+pub struct TapWatch {
+    priv names: Vec<str>
+    /// Why each doesn't work, if it doesn't
+    priv failures: Vec<Option<str>>
+    priv finished: u64
+}
+
+pub fn TapWatch.new(names: [str]) -> TapWatch {
+    TapWatch { names: names.to_vec(), failures: [Option<str>.None for _ in names], finished: 0 }
+}
+
+/// Takes in anything but a packet, and returns the error to pass along, if there's one.
+pub fn TapWatch.heard(mut w: TapWatch, tap: u64, event: TapEvent) -> Option<str> needs { std.Log } {
+    match event {
+        .Opened => {
+            if w.failures[tap] is .Some(_) { std.Log.info("capturing with ${w.names[tap]} works again") }
+            w.failures[tap] = .None
+        },
+        .Packet { .. } => w.failures[tap] = .None,
+        .Failed(why) => {
+            let news = w.failures[tap] != .Some(why.clone())
+            w.failures[tap] = .Some(why.clone())
+            if tap == 0 && w.failures.all({ f => f is .Some(_) }) { return .Some(why.clone()) }
+            if news { std.Log.warn("can't capture with ${w.names[tap]}", [.Str("error", why)]) }
+        },
+        .Finished => w.finished += 1,
+    }
+    .None
+}
+
+/// Whether every tap is done for good.
+pub fn TapWatch.is_over(w: TapWatch) -> bool { w.finished == w.names.len() }
+
+/// Every packet of a recording the game could have sent or got, as Ethernet frames.
+pub fn read_recording(path: str) -> Vec<Vec<u8>>
+    needs { Kernel, Library, PktMonApi, Tracing, std.Unsafe, std.sys.Fs } fails { CaptureError } {
+    let frames: Vec<Vec<u8>> = []
+    if std.text.ascii_lower_str(path).ends_with(".etl") {
+        if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) { fail CaptureError { text: "couldn't find $path" } }
+        let packets = EventPackets.file(path)?
+        loop {
+            match packets.next(1000) {
+                .Packet { source: _, data } => frames.push(data),
+                .Nothing => {},
+                .Ended => break,
+            }
+        }
+        packets.close()
+        return frames
+    }
+    let data = std.sys.Fs.read(path) catch { e => fail CaptureError { text: "couldn't read $path: ${e.kind.message()}" } }
+    frames_in(data) catch { e => fail CaptureError { text: "couldn't read $path: ${e.text()}" } }
+}

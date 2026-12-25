@@ -1,0 +1,99 @@
+/// What's exported: the format of Fribbels' HSR optimizer, which kel-z's HSR-Scanner came up with.
+namespace rqa
+
+pub struct Substat {
+    pub key: str
+    pub value: f32
+    pub count: u32
+    pub step: u32
+}
+
+pub struct Relic {
+    pub set_id: u32
+    pub name: str
+    pub slot: str
+    pub rarity: u32
+    pub level: u32
+    pub mainstat: str
+    pub substats: Vec<Substat>
+    /// Offered by a reroll that hasn't been decided on
+    pub reroll_substats: Option<Vec<Substat>>
+    pub preview_substats: Option<Vec<Substat>>
+    /// Id of the character who wears it, 0 for none
+    pub location: u32
+    pub lock: bool
+    pub discard: bool
+    pub uid: u32
+}
+
+/// A relic that relic recon offers to choose.
+pub struct BoxRelic {
+    pub set_id: u32
+    pub name: str
+    pub slot: str
+    pub rarity: u32
+    pub level: u32
+    pub mainstat: str
+    pub substats: Vec<Substat>
+}
+
+pub struct LightCone {
+    pub id: u32
+    pub name: str
+    pub level: u32
+    pub ascension: u32
+    pub superimposition: u32
+    pub location: u32
+    pub lock: bool
+    pub uid: u32
+}
+
+pub struct Material {
+    pub id: u32
+    pub name: str
+    pub count: u32
+}
+
+@derive(Copy)
+pub struct Skills {
+    pub basic: u32 = 0
+    pub skill: u32 = 0
+    pub ult: u32 = 0
+    pub talent: u32 = 0
+    pub elation: Option<u32> = .None
+}
+
+@derive(Copy)
+pub struct Traces {
+    pub ability: [bool; 3] = [false; 3]
+    pub stat: [bool; 10] = [false; 10]
+    pub special: bool = false
+    pub elation_debt: bool = false
+}
+
+@derive(Copy)
+pub struct Memosprite {
+    pub skill: u32 = 0
+    pub talent: u32 = 0
+}
+
+pub struct Character {
+    pub id: u32
+    pub name: str
+    pub path: str
+    /// Both 0 until the avatar they're kept under has been seen
+    pub level: u32 = 0
+    pub ascension: u32 = 0
+    pub eidolon: u32
+    pub skills: Skills
+    pub traces: Traces
+    pub memosprite: Memosprite
+    pub affinitive_eidolons: Option<Vec<u32>>
+    pub ability_version: u32
+}
+
+@derive(Copy)
+pub struct Funds {
+    pub stellar_jade: u32 = 0
+    pub oneiric_shards: u32 = 0
+}

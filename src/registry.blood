@@ -1,0 +1,49 @@
+/// What the program keeps in and reads from the user's part of Windows' registry: starting with Windows, and
+/// whether apps are dark.
+namespace rqa
+
+shareable extern service Registry {
+    fn read(key: u64, @ptr path: [u16], @ptr name: [u16], flags: u32, kind: u64, into: u64, mut size: u32) -> i32 = "RegGetValueW"
+    fn write(key: u64, @ptr path: [u16], @ptr name: [u16], kind: u32, @ptr value: [u16], size: u32) -> i32 = "RegSetKeyValueW"
+    fn remove(key: u64, @ptr path: [u16], @ptr name: [u16]) -> i32 = "RegDeleteKeyValueW"
+}
+
+/// HKEY_CURRENT_USER
+priv const USER: u64 = 0xFFFF_FFFF_8000_0001
+priv const RUN: str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"
+priv const RUN_NAME: str = "reliquary-archiver"
+priv const LOOKS: str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+priv const MISSING: i32 = 2
+priv const TEXT: u32 = 1
+/// Only text, only a number
+priv const AS_TEXT: u32 = 2
+priv const AS_NUMBER: u32 = 0x10
+
+/// Adds this program to those Windows starts on login, or takes it out.
+pub fn set_run_on_start(enabled: bool) needs { Registry, Kernel, std.os.Libc } fails { ShellError } {
+    if !enabled {
+        let code = Registry.remove(USER, wide(RUN), wide(RUN_NAME))
+        if code != 0 && code != MISSING { fail ShellError { text: "Couldn't remove the app from the startup programs: ${windows_error(code.cast_unsigned())}" } }
+        return
+    }
+    let .Some(exe) = exe_path() else { fail ShellError { text: "Couldn't find where the app is" } }
+    let path = wide(exe)
+    let code = Registry.write(USER, wide(RUN), wide(RUN_NAME), TEXT, path, (path.len() * 2).to_u32())
+    if code != 0 { fail ShellError { text: "Couldn't add the app to the startup programs: ${windows_error(code.cast_unsigned())}" } }
+}
+
+/// Whether Windows starts this program on login. An entry for another path (the program was moved since) is
+/// taken out, so it counts as off.
+pub fn starts_on_login() -> bool needs { Registry, Kernel, std.Log, std.Unsafe, std.os.Libc } {
+    let .Some(m) = Memory.new(65536) else { return false }
+    defer m.free()
+    let size: u32 = 65536
+    let code = Registry.read(USER, wide(RUN), wide(RUN_NAME), AS_TEXT, 0, m.at, mut size)
+    if code == MISSING { return false }
+    let registered: Option<str> = if code == 0 { .Some(m.wide_at(0, 32768)) } else { .None }
+    let .Some(exe) = exe_path() else { return false }
+    if registered is .Some(path) && std.text.eq_ignore_ascii_case(path, exe) { return true }
+    std.Log.info("the startup entry is stale, removing it", [.Str("registered", registered ?? ""), .Str("exe", exe)])
+    let _ = Registry.remove(USER, wide(RUN), wide(RUN_NAME))
+    false
+}

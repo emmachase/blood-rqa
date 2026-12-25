@@ -1,0 +1,327 @@
+/// What's behind the warp screen: the banner's backdrop over the whole window, its art where the game's screen
+/// would have it, and shade where the words go.
+namespace rqa.gui
+
+/// Narrower than this, the screen stacks
+priv const NARROW_SCREEN: f32 = 760.0
+/// At least this wide, the rail shows the warps in full
+priv const WIDE_SCREEN: f32 = 1180.0
+pub const PAD: f32 = 30.0
+pub const GAP: f32 = 26.0
+/// The game lays its warp screen out on this
+priv const REFERENCE: sp.Vec2 = sp.Vec2 { x: 1920.0, y: 1080.0 }
+/// A rail entry's width and its ticket's height, full and compact
+priv const TICKET_SIZE: sp.Vec2 = sp.Vec2 { x: 262.0, y: 62.0 }
+pub const COMPACT_TICKET: sp.Vec2 = sp.Vec2 { x: 172.0, y: 44.0 }
+/// Where the art's room starts from the top, under the header
+priv const ART_TOP: f32 = 64.0
+/// A narrow window's padding over its content, the header's height there as the art and the shade under it reckon
+/// it, and the gap under the header and under the rail
+pub const NARROW_TOP: f32 = 14.0
+pub const NARROW_HEADER: f32 = 40.0
+pub const NARROW_GAP: f32 = 18.0
+
+/// How far down a narrow window the rail's tickets reach, as the art and the shade under the band reckon it: past
+/// the header, and the rail's ticket without the room it leaves around it
+priv fn narrow_rail_foot() -> f32 { NARROW_TOP + NARROW_HEADER + NARROW_GAP + COMPACT_TICKET.y }
+
+/// How tall the art's band is in a narrow window
+pub fn narrow_band(height: f32) -> f32 { std.f32.clamp(height * 0.36, 200.0, 380.0) }
+
+/// How the screen lays out for the window's width
+@derive(Copy, Eq)
+pub enum Fit {
+    /// Rail, card and art side by side, the rail's tickets in full
+    Wide
+    /// The same with a compact rail, for narrower windows
+    Medium
+    /// Stacked: the tickets in a row, the art in a band, the card under it
+    Narrow
+}
+
+pub fn Fit.of(width: f32) -> Fit { if width < NARROW_SCREEN { .Narrow } else if width >= WIDE_SCREEN { .Wide } else { .Medium } }
+
+pub fn Fit.ticket(f: Fit) -> sp.Vec2 { if f is .Wide { TICKET_SIZE } else { COMPACT_TICKET } }
+
+/// The card's width in a window `width` wide, side by side
+pub fn Fit.card(f: Fit, width: f32) -> f32 { if f is .Wide { std.f32.clamp(width * 0.3, 360.0, 420.0) } else { std.f32.clamp(width * 0.4, 340.0, 400.0) } }
+
+/// Where the card starts, from the window's left: past the rail
+pub fn Fit.card_from(f: Fit) -> f32 { PAD + f.ticket().x + GAP }
+
+/// Where the room the art is sized and centered in starts: past the card
+fn Fit.stage_from(f: Fit, width: f32) -> f32 { f.card_from() + f.card(width) }
+
+// Where the art goes
+
+/// The share of the art's room a character takes, the same for every character so each carries the same weight
+/// however much art reaches out from them: their person's box, as detected, or without one the core of their opacity
+priv const FIGURE_AREA: f32 = 0.3
+priv const CORE_AREA: f32 = 0.34
+/// The share of the room their head takes, as the person's box takes `FIGURE_AREA` for the typical character. The
+/// head only ever draws them larger than their box does, when a sprawled pose widens it: a big head is a close
+/// crop, which the box already sizes well
+priv const HEAD_AREA: f32 = 0.0104
+/// How far past the game's own scale a character with a small core may be drawn
+priv const MAX_ZOOM: f32 = 1.5
+
+/// Takes a point on the game's reference screen into the window: scaled by `k`, then moved.
+@derive(Copy)
+priv struct Framing { k: f32, x: f32, y: f32 }
+
+/// How a banner's art is drawn in a window `window` large, laid out as `fit`, by its main layer, the character.
+///
+/// Side by side, the character stands in the middle of the room right of the card. Where they've been measured,
+/// they're sized by themselves: their person's box, or without one the core of their opacity (the body without the
+/// props and effects reaching out from it), takes the same share of the room for everyone, or more when their head
+/// says a sprawled pose widened the box. The box always fits in the room; whatever reaches out past the room falls
+/// off it. Unmeasured, the game's screen is drawn at the scale that covers the window, as in game, or smaller if the
+/// layer would then overflow the room.
+///
+/// Narrow, the character is fitted into the band under the tickets.
+priv fn frame_art(canvas: sp.Vec2, rect: sp.Rect, on_screen: sp.Rect, weight: Option<Weight>, window: sp.Vec2, fit: Fit) -> Framing {
+    let scale = on_screen.w / canvas.x
+    let shown = sp.Rect { x: on_screen.x + rect.x * scale, y: on_screen.y + rect.y * scale, w: rect.w * scale, h: rect.h * scale }
+    if fit is .Narrow {
+        let top = narrow_rail_foot() + NARROW_GAP
+        let k = std.f32.min(narrow_band(window.y) * 1.15 / shown.h, window.x * 1.05 / shown.w)
+        return Framing { k, x: window.x / 2.0 - (shown.x + shown.w / 2.0) * k, y: top - shown.y * k }
+    }
+    let room = fit.stage_from(window.x)
+    let (room_w, room_h) = (std.f32.max(window.x - room - PAD, 1.0), std.f32.max(window.y - ART_TOP - PAD, 1.0))
+    let cover = std.f32.max(window.x / REFERENCE.x, window.y / REFERENCE.y)
+    let center = sp.vec2((room + window.x - PAD) / 2.0, ART_TOP + room_h / 2.0)
+    let .Some(weight) = weight else {
+        let k = std.f32.min(std.f32.min(cover, room_w / shown.w), room_h / shown.h)
+        return Framing { k, x: center.x - (shown.x + shown.w / 2.0) * k, y: center.y - (shown.y + shown.h / 2.0) * k }
+    }
+    // The canvas's scale down the reference screen, which may differ from the one across
+    let down = on_screen.h / canvas.y
+    let (figure, area) = if weight.person is .Some(person) { (person, FIGURE_AREA) } else { (weight.core, CORE_AREA) }
+    let (figure_w, figure_h) = (figure.w * scale, figure.h * down)
+    // Centered on their person's box, or else across on the center of their opacity, and up and down on the core's
+    // middle
+    let middle = on_screen.x + (if weight.person is .Some(_) { figure.x + figure.w / 2.0 } else { weight.center.x }) * scale
+    let k = std.f32.sqrt(area * room_w * room_h / (figure_w * figure_h))
+    if weight.person is .Some(_) && weight.head is .Some(head) {
+        k = std.f32.max(k, std.f32.sqrt(HEAD_AREA * room_w * room_h / (head.w * scale * head.h * down)))
+    }
+    k = std.f32.min(std.f32.min(std.f32.min(k, room_w / figure_w), room_h / figure_h), cover * MAX_ZOOM)
+    Framing { k, x: center.x - middle * k, y: center.y - (on_screen.y + (figure.y + figure.h / 2.0) * down) * k }
+}
+
+// A light cone's card: its full art between two sheets of glass over a soft shadow, turned a little
+
+/// The share of the room the card, glass and all, may take
+priv const CONE_ROOM: f32 = 0.94
+/// How soft the art is as the window's backdrop, for a light cone without a banner's own
+priv const BACKDROP_BLUR: f32 = 36.0
+
+/// Where the card goes in a window: `scale` takes its units to points, `middle` is the middle of its art in the
+/// window
+@derive(Copy)
+priv struct CardPlace { scale: f32, middle: sp.Vec2 }
+
+/// A point turned clockwise about the origin
+priv fn spun(p: sp.Vec2, angle: f32) -> sp.Vec2 {
+    let (sin, cos) = (std.f32.sin(angle), std.f32.cos(angle))
+    sp.vec2(p.x * cos - p.y * sin, p.x * sin + p.y * cos)
+}
+
+/// The card in the middle of the art's room right of the panel, or of the band under the tickets in a narrow window,
+/// as large as fits. `wrapped` is how much lower than usual the tickets of a narrow window are
+priv fn CardPlace.of(card: Card, window: sp.Vec2, fit: Fit, wrapped: f32) -> CardPlace {
+    let room = if fit is .Narrow {
+        sp.Rect { x: 0.0, y: narrow_rail_foot() + wrapped + NARROW_GAP, w: window.x, h: narrow_band(window.y) }
+    } else {
+        let left = fit.stage_from(window.x)
+        sp.Rect { x: left, y: ART_TOP, w: window.x - PAD - left, h: window.y - ART_TOP - PAD }
+    }
+    // The box the turned card fills, its art and its glass, from the middle of its art. Its shadow, all blur, isn't
+    // counted
+    let (x0, y0, x1, y1): (f32, f32, f32, f32) = (1.0e9, 1.0e9, -1.0e9, -1.0e9)
+    for r in [sp.Rect { x: 0.0, y: 0.0, w: card.size.x, h: card.size.y }, card.back.at, card.front.at] {
+        for corner in [sp.vec2(r.x, r.y), sp.vec2(r.x + r.w, r.y), sp.vec2(r.x, r.y + r.h), sp.vec2(r.x + r.w, r.y + r.h)] {
+            let p = spun(sp.vec2(corner.x - card.size.x / 2.0, corner.y - card.size.y / 2.0), card.angle)
+            x0 = std.f32.min(x0, p.x)
+            y0 = std.f32.min(y0, p.y)
+            x1 = std.f32.max(x1, p.x)
+            y1 = std.f32.max(y1, p.y)
+        }
+    }
+    let scale = std.f32.min(std.f32.max(room.w, 1.0) / (x1 - x0), std.f32.max(room.h, 1.0) / (y1 - y0)) * CONE_ROOM
+    // What's drawn is centered, which the glass takes a little off the art's middle
+    CardPlace { scale, middle: sp.vec2(room.x + room.w / 2.0 - (x0 + x1) / 2.0 * scale, room.y + room.h / 2.0 - (y0 + y1) / 2.0 * scale) }
+}
+
+/// A piece `rect` large on the card, in the window: the box to give it before it's turned about its own middle, which
+/// is where turning the whole card about its art's takes it
+priv fn CardPlace.piece(p: CardPlace, card: Card, rect: sp.Rect, angle: f32) -> sp.Rect {
+    let m = spun(sp.vec2(rect.x + rect.w / 2.0 - card.size.x / 2.0, rect.y + rect.h / 2.0 - card.size.y / 2.0), angle)
+    let (w, h) = (rect.w * p.scale, rect.h * p.scale)
+    sp.Rect { x: p.middle.x + m.x * p.scale - w / 2.0, y: p.middle.y + m.y * p.scale - h / 2.0, w, h }
+}
+
+// The picture
+
+/// Art in the place, back to front: stretched to an area of the window, then turned about its middle.
+@derive(Copy)
+pub struct Slab {
+    pub art: Art
+    pub at: sp.Rect
+    pub angle: f32 = 0.0
+    /// Its edges fade away, so it reads as part of the place rather than a picture on it
+    pub soft: bool = false
+}
+
+/// What's over the whole window.
+@derive(Copy)
+pub enum Ground {
+    Nothing
+    /// The banner's own backdrop
+    Banner(Art)
+    /// A light cone's art, so large, blurred
+    Cone { art: Art, size: sp.Vec2 }
+    /// A wash of the banner's color
+    Wash(sp.Color)
+}
+
+pub struct Place {
+    pub fit: Fit
+    pub ground: Ground
+    pub slabs: Vec<Slab> = []
+}
+
+/// Puts the place behind a view of a warp together: what's here of its `hero`'s art, in a `room` under the window's
+/// strip. `wrapped` is how much lower than usual the tickets of a narrow window are.
+pub fn App.place(a: App, hero: Option<u32>, accent: sp.Color, room: sp.Vec2, wrapped: f32) -> Place {
+    let fit = Fit.of(room.x)
+    let p = Place { fit, ground: .Nothing }
+    let .Some(item) = hero else { return p }
+    let banner = a.art.banner(item)
+    let card = a.art.card(item)
+    let own: Art = .Piece { item, layer: .Backdrop }
+    if banner is .Some(b) && b.has(.Backdrop) {
+        p.ground = if a.art.get(own) is .Some(_) { .Banner(own) } else { .Wash(accent) }
+    } else if card is .Some(c) && a.art.get(.Portrait(item)) is .Some(_) {
+        p.ground = .Cone { art: .Portrait(item), size: c.size }
+    } else { p.ground = .Wash(accent) }
+
+    if banner is .Some(b) && b.placed() && b.layer(.Main) is .Some(main) && main.on_screen is .Some(on_screen) {
+        let f = frame_art(main.canvas, main.rect, on_screen, main.weight, room, fit)
+        // The layers come in together, so the art arrives whole rather than a piece at a time
+        let coming = false
+        for layer in [Layer.Back, Layer.Back2, Layer.Main, Layer.Front, Layer.Front2] {
+            let .Some(piece) = b.layer(layer) else { continue }
+            let .Some(on) = piece.on_screen else { continue }
+            let art: Art = .Piece { item, layer }
+            if a.art.get(art) is .None {
+                if a.art.coming(art) { coming = true }
+                continue
+            }
+            let scale = on.w / piece.canvas.x * f.k
+            let x = f.x + (on.x + piece.rect.x * on.w / piece.canvas.x) * f.k
+            let y = f.y + (on.y + piece.rect.y * on.h / piece.canvas.y) * f.k
+            p.slabs.push(Slab { art, at: sp.Rect { x, y: y, w: piece.rect.w * scale, h: piece.rect.h * scale } })
+        }
+        if coming { p.slabs.clear() }
+        return p
+    }
+    if card is .Some(c) {
+        let at = CardPlace.of(c, room, fit, wrapped)
+        // A banner's own shadow is tinted for its art, and lies where the shared one does
+        let own_shadow = if banner is .Some(b) { b.has(.Front) } else { false }
+        let shadow: Art = if own_shadow { .Piece { item, layer: .Front } } else { .Card(.Shadow) }
+        let whole = sp.Rect { x: 0.0, y: 0.0, w: c.size.x, h: c.size.y }
+        let pieces: [(Art, sp.Rect, f32); 4] = [(shadow, c.shadow.at, 0.0), (.Card(.Back), c.back.at, c.angle), (.Portrait(item), whole, c.angle), (.Card(.Front), c.front.at, c.angle)]
+        let coming = a.art.get(.Portrait(item)) is .None
+        for (art, rect, angle) in pieces {
+            if a.art.get(art) is .None {
+                if a.art.coming(art) { coming = true }
+                continue
+            }
+            let box = at.piece(c, rect, angle)
+            p.slabs.push(Slab { art, at: sp.Rect { x: box.x, y: box.y, w: box.w, h: box.h }, angle })
+        }
+        // Empty until all of it is there, so it arrives whole
+        if coming { p.slabs.clear() }
+        return p
+    }
+    // The portrait, over the right of the window or behind the top of a narrow one
+    if a.art.get(.Portrait(item)) is .Some(_) {
+        let at = if fit is .Narrow {
+            let side = narrow_band(room.y) * 1.25
+            sp.Rect { x: (room.x - side) / 2.0, y: narrow_rail_foot(), w: side, h: side }
+        } else {
+            let from = fit.stage_from(room.x)
+            let side = std.f32.max(std.f32.min(room.y - ART_TOP - PAD, room.x - from - PAD), 240.0)
+            sp.Rect { x: (from + room.x - PAD) / 2.0 - side / 2.0, y: ART_TOP + (room.y - ART_TOP - PAD - side) / 2.0, w: side, h: side }
+        }
+        p.slabs.push(Slab { art: .Portrait(item), at: sp.Rect { x: at.x, y: at.y, w: at.w, h: at.h }, soft: true })
+    }
+    p
+}
+
+priv fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.02 }
+
+/// A 1000 by 2000 canvas drawn 600 wide at the reference screen's right, its layer the whole of it.
+priv fn framed(weight: Option<Weight>, window: sp.Vec2) -> Framing {
+    frame_art(sp.vec2(1000.0, 2000.0), sp.Rect { x: 0.0, y: 0.0, w: 1000.0, h: 2000.0 }, sp.Rect { x: 1200.0, y: -100.0, w: 600.0, h: 1200.0 }, weight, window, Fit.of(window.x))
+}
+
+test "narrow, the character is centered under the tickets" {
+    let f = framed(.None, sp.vec2(540.0, 800.0))
+    assert(near(f.x + 1500.0 * f.k, 270.0))
+    assert(near(f.y - 100.0 * f.k, narrow_rail_foot() + NARROW_GAP))
+}
+
+test "unmeasured, the layer fits the room right of the card" {
+    let f = framed(.None, sp.vec2(1600.0, 900.0))
+    let room = Fit.Wide.stage_from(1600.0)
+    let (left, right, top, bottom) = (f.x + 1200.0 * f.k, f.x + 1800.0 * f.k, f.y - 100.0 * f.k, f.y + 1100.0 * f.k)
+    assert(left >= room - 0.02 && right <= 1570.02 && top >= ART_TOP - 0.02 && bottom <= 870.02)
+    assert(near((left + right) / 2.0, (room + 1570.0) / 2.0))
+}
+
+test "a person takes the same share of the room and stands in its middle" {
+    let person = sp.Rect { x: 300.0, y: 400.0, w: 400.0, h: 1200.0 }
+    let f = framed(.Some(Weight { center: sp.vec2(500.0, 1000.0), core: person, person: .Some(person), head: .None }), sp.vec2(1600.0, 900.0))
+    let (x0, y0, x1, y1) = (f.x + (1200.0 + 180.0) * f.k, f.y + (-100.0 + 240.0) * f.k, f.x + (1200.0 + 420.0) * f.k, f.y + (-100.0 + 960.0) * f.k)
+    let room = Fit.Wide.stage_from(1600.0)
+    let (w, h) = (1600.0 - room - PAD, 900.0 - ART_TOP - PAD)
+    assert(near((x0 + x1) / 2.0, (room + 1570.0) / 2.0) && near((y0 + y1) / 2.0, ART_TOP + h / 2.0))
+    assert((x1 - x0) * (y1 - y0) / (w * h) <= FIGURE_AREA + 0.001 && y1 - y0 <= h + 0.02)
+}
+
+priv fn test_card() -> Card {
+    Card {
+        size: sp.vec2(900.0, 1200.0), angle: 0.12217, shadow: CardPart { file: "s", at: sp.Rect { x: -300.0, y: -200.0, w: 1500.0, h: 1600.0 } }
+        back: CardPart { file: "b", at: sp.Rect { x: 30.0, y: 20.0, w: 940.0, h: 1280.0 } }, front: CardPart { file: "f", at: sp.Rect { x: -70.0, y: -80.0, w: 940.0, h: 1280.0 } }
+    }
+}
+
+test "a light cone's card and its glass stay in the room" {
+    let card = test_card()
+    for window in [sp.vec2(1280.0, 800.0), sp.vec2(1000.0, 700.0), sp.vec2(2560.0, 1300.0), sp.vec2(540.0, 800.0)] {
+        let fit = Fit.of(window.x)
+        let at = CardPlace.of(card, window, fit, 0.0)
+        let from = narrow_rail_foot() + NARROW_GAP
+        let (left, top, bottom) = if fit is .Narrow { (0.0f32, from, from + narrow_band(window.y)) } else { (fit.stage_from(window.x), ART_TOP, window.y - PAD) }
+        for rect in [card.back.at, card.front.at] {
+            let r = at.piece(card, rect, card.angle)
+            for corner in [sp.vec2(-r.w, -r.h), sp.vec2(r.w, -r.h), sp.vec2(-r.w, r.h), sp.vec2(r.w, r.h)] {
+                let d = spun(sp.vec2(corner.x / 2.0, corner.y / 2.0), card.angle)
+                let (x, y) = (r.x + r.w / 2.0 + d.x, r.y + r.h / 2.0 + d.y)
+                assert(x >= left && x <= window.x && y >= top && y <= bottom)
+            }
+        }
+    }
+}
+
+test "the glass turns with the art" {
+    let card = test_card()
+    let r = CardPlace { scale: 0.5, middle: sp.vec2(500.0, 400.0) }.piece(card, card.back.at, card.angle)
+    let d = spun(sp.vec2(r.x + r.w / 2.0 - 500.0, r.y + r.h / 2.0 - 400.0), -card.angle)
+    // The back sheet's middle is at 500, 660 on the card, the art's at 450, 600
+    assert(near(d.x, 25.0) && near(d.y, 30.0))
+}

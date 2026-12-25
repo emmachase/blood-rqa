@@ -1,0 +1,57 @@
+/// The game's encryption: commands are XORed with a key that repeats over them.
+namespace rqa
+
+/// What an unencrypted command starts with.
+pub const COMMAND_MAGIC: u32 = 0x9D74C714
+
+priv const KEY_WORDS: u64 = 512
+
+/// The key's start stands in for the game version: it's what a command's constant start reveals.
+pub fn game_version(command: [u8]) -> u32 { be32(command, 0) ^ COMMAND_MAGIC }
+
+pub fn decrypt(key: [u8], mut command: [u8]) {
+    let at: u64 = 0
+    for b in mut command {
+        b ^= key[at]
+        at += 1
+        if at == key.len() { at = 0 }
+    }
+}
+
+/// The key the version starts connections with, if it's a known one.
+pub fn initial_key(version: u32) -> Option<Vec<u8>> {
+    let text = rqa.wire.initial_key(version)?
+    (try std.enc.base64_decode_vec(text, .Standard)).ok()
+}
+
+/// The key of the rest of the connection, from the seed the server sends: the first numbers of a
+/// 64-bit Mersenne Twister, big-endian.
+@overflow(wrap)
+pub fn session_key(seed: u64) -> Vec<u8> {
+    let state: Vec<u64> = Vec.with_capacity(312)
+    state.push(seed)
+    for i in 1..312 {
+        let last = state[i - 1]
+        state.push(6364136223846793005 * (last ^ (last >> 62)) + i)
+    }
+    let key: Vec<u8> = Vec.with_capacity(KEY_WORDS * 8)
+    let index: u64 = 312
+    for _ in 0..KEY_WORDS {
+        if index == 312 {
+            for i in 0..312 {
+                let mixed = (state[i] & 0xFFFF_FFFF_8000_0000) | (state[(i + 1) % 312] & 0x7FFF_FFFF)
+                let twist: u64 = if mixed & 1 == 0 { 0 } else { 0xB502_6F5A_A966_19E9 }
+                state[i] = state[(i + 156) % 312] ^ (mixed >> 1) ^ twist
+            }
+            index = 0
+        }
+        let x = state[index]
+        index += 1
+        x ^= (x >> 29) & 0x5555_5555_5555_5555
+        x ^= (x << 17) & 0x71D6_7FFF_EDA6_0000
+        x ^= (x << 37) & 0xFFF7_EEE0_0000_0000
+        x ^= x >> 43
+        key.push_u64_be(x)
+    }
+    key
+}

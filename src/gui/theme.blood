@@ -1,0 +1,224 @@
+/// Colors and type, after the game's own interface: hairlines and numbers in the accent, a second color
+/// for secondary labels, and cyan for things going well, in a dark or a light variant.
+///
+/// Accents are hand picked rather than free: each gem's lightness is tuned for contrast in both variants,
+/// it comes with a second color that sets it off, and the error color moves away from it where they'd be
+/// confused.
+namespace rqa.gui
+
+@derive(Copy)
+pub struct Theme {
+    pub dark: bool
+    /// The window's background
+    pub bg: sp.Color
+    /// Panels on the background
+    pub panel: sp.Color
+    /// The fill of plates: nearly opaque, a background image only just shows through
+    pub glass: sp.Color
+    /// Insets inside panels
+    pub well: sp.Color
+    /// Panel edges and dividers
+    pub line: sp.Color
+    /// Marks what matters: titles, numbers, the current step
+    pub accent: sp.Color
+    /// The accent faded down, for hairlines that frame rather than mark
+    pub accent_line: sp.Color
+    /// Text on an accent fill
+    pub on_accent: sp.Color
+    /// Secondary labels, set off against the accent
+    pub secondary: sp.Color
+    /// What to press: the fill of primary buttons
+    pub primary: sp.Color
+    pub on_primary: sp.Color
+    pub text: sp.Color
+    pub muted: sp.Color
+    pub faint: sp.Color
+    pub good: sp.Color
+    pub warn: sp.Color
+    pub bad: sp.Color
+    /// A tile's bone face, and its lower edge where the light falls off
+    pub bone: sp.Color
+    pub bone_shade: sp.Color
+    /// The back of this tile set, the deep version of the accent
+    pub tile_back: sp.Color
+    /// Gold, for progress and what's done, in every theme as the game keeps it
+    pub gold: sp.Color
+    /// Dark ink on gold
+    pub on_gold: sp.Color
+    /// The kit's quieter text, for what isn't chosen
+    pub quiet: sp.Color
+    /// Dims the window under a dialog
+    pub scrim: sp.Color
+}
+
+/// How an accent is made, in OKLCH.
+@derive(Copy)
+priv struct Gem {
+    hue: f32
+    chroma: f32
+    /// Lightness on dark and on light backgrounds
+    on_dark: f32
+    on_light: f32
+    second_hue: f32
+    second_chroma: f32
+    /// The error color's hue, moved off the accent where they'd be confused
+    bad_hue: f32
+}
+
+priv fn gem(accent: Accent) -> Gem {
+    match accent {
+        .Gold => Gem { hue: 82.0, chroma: 0.105, on_dark: 0.83, on_light: 0.56, second_hue: 302.0, second_chroma: 0.15, bad_hue: 25.0 }
+        .Silver => Gem { hue: 250.0, chroma: 0.018, on_dark: 0.86, on_light: 0.47, second_hue: 235.0, second_chroma: 0.1, bad_hue: 25.0 }
+        .Ruby => Gem { hue: 8.0, chroma: 0.16, on_dark: 0.71, on_light: 0.52, second_hue: 82.0, second_chroma: 0.11, bad_hue: 48.0 }
+        .Amethyst => Gem { hue: 305.0, chroma: 0.14, on_dark: 0.75, on_light: 0.5, second_hue: 82.0, second_chroma: 0.11, bad_hue: 25.0 }
+        .Emerald => Gem { hue: 158.0, chroma: 0.13, on_dark: 0.79, on_light: 0.5, second_hue: 82.0, second_chroma: 0.11, bad_hue: 25.0 }
+        .Sapphire => Gem { hue: 258.0, chroma: 0.14, on_dark: 0.73, on_light: 0.5, second_hue: 82.0, second_chroma: 0.11, bad_hue: 25.0 }
+    }
+}
+
+/// How an accent looks on a dark or a light background, for swatches.
+pub fn accent_color(accent: Accent, dark: bool) -> sp.Color {
+    let gem = gem(accent)
+    if dark { lch(gem.on_dark, gem.chroma, gem.hue) } else { lch(gem.on_light, gem.chroma * 1.1, gem.hue) }
+}
+
+/// The back of an accent's tile set, and its lower edge. Real mahjong sets come with backs in colors like
+/// these: jade, sapphire, amber, slate.
+pub fn tile_back(accent: Accent, dark: bool) -> (sp.Color, sp.Color) {
+    let gem = gem(accent)
+    if dark { return (lch(0.5, gem.chroma * 0.9, gem.hue), lch(0.41, gem.chroma * 0.9, gem.hue)) }
+    (lch(0.6, gem.chroma, gem.hue), lch(0.52, gem.chroma, gem.hue))
+}
+
+/// `frosted` lets a background image show through the panels.
+pub fn Theme.new(dark: bool, accent: Accent, frosted: bool) -> Theme {
+    let gem = gem(accent)
+    // Neutrals lean a little towards the accent, warm under gold and cool under sapphire
+    let lean: f32 = if accent is .Silver { 0.6 } else { 1.0 }
+    let hue = gem.hue
+    let (back, _) = tile_back(accent, dark)
+    if dark {
+        let panel = lch(0.185, 0.013 * lean, hue).alpha(if frosted { 0.86 } else { 1.0 })
+        let ink = accent_color(accent, true)
+        return Theme {
+            dark
+            bg: lch(0.155, 0.012 * lean, hue)
+            panel
+            glass: sp.Color { a: 0.93, ..panel }
+            well: lch(0.13, 0.01 * lean, hue).alpha(if frosted { 0.7 } else { 1.0 })
+            line: lch(0.32, 0.03 * lean, hue)
+            accent: ink
+            accent_line: ink.alpha(0.42)
+            on_accent: lch(0.18, 0.02 * lean, hue)
+            secondary: lch(0.68, gem.second_chroma, gem.second_hue)
+            primary: lch(0.93, 0.03 * lean, hue)
+            on_primary: lch(0.2, 0.015 * lean, hue)
+            text: lch(0.94, 0.018 * lean, hue)
+            muted: lch(0.76, 0.025 * lean, hue)
+            faint: lch(0.58, 0.025 * lean, hue)
+            good: lch(0.82, 0.11, 200.0)
+            warn: lch(0.8, 0.13, 65.0)
+            bad: lch(0.68, 0.17, gem.bad_hue)
+            bone: lch(0.93, 0.012, 88.0)
+            bone_shade: lch(0.87, 0.016, 85.0)
+            tile_back: back
+            gold: lch(0.8, 0.12, 82.0)
+            on_gold: lch(0.25, 0.04, 70.0)
+            quiet: lch(0.72, 0.018 * lean, hue)
+            scrim: sp.BLACK.alpha(0.62)
+        }
+    }
+    let panel = lch(0.99, 0.006 * lean, hue).alpha(if frosted { 0.88 } else { 1.0 })
+    Theme {
+        dark
+        bg: lch(0.955, 0.012 * lean, hue)
+        panel
+        glass: sp.Color { a: 0.95, ..panel }
+        well: lch(0.935, 0.01 * lean, hue).alpha(if frosted { 0.75 } else { 1.0 })
+        line: lch(0.84, 0.025 * lean, hue)
+        accent: accent_color(accent, false)
+        accent_line: lch(gem.on_light, gem.chroma, hue).alpha(0.5)
+        on_accent: lch(0.99, 0.005 * lean, hue)
+        secondary: lch(0.54, gem.second_chroma * 1.1, gem.second_hue)
+        primary: lch(0.25, 0.03 * lean, hue)
+        on_primary: lch(0.97, 0.008 * lean, hue)
+        text: lch(0.22, 0.015 * lean, hue)
+        muted: lch(0.42, 0.02 * lean, hue)
+        faint: lch(0.55, 0.02 * lean, hue)
+        good: lch(0.55, 0.11, 210.0)
+        warn: lch(0.58, 0.14, 60.0)
+        bad: lch(0.55, 0.19, gem.bad_hue)
+        bone: lch(0.985, 0.008, 88.0)
+        bone_shade: lch(0.93, 0.014, 85.0)
+        tile_back: back
+        gold: lch(0.68, 0.13, 75.0)
+        on_gold: lch(0.25, 0.04, 70.0)
+        quiet: lch(0.536, 0.015 * lean, hue)
+        scrim: sp.BLACK.alpha(0.32)
+    }
+}
+
+/// Spectrin's theme for its own widgets.
+pub fn Theme.widgets(t: Theme) -> sp.Theme {
+    let base = if t.dark { sp.Theme.dark() } else { sp.Theme.light() }
+    sp.Theme {
+        bg: t.bg, panel: t.solid(), raised: t.text.alpha(0.08), hover: t.text.alpha(0.14), line: t.line, text: t.text, muted: t.muted, accent: t.accent, accent_text: t.on_accent
+        danger: t.bad, good: t.good, ring: t.accent, shade: t.scrim, control: 30.0, size: 13.5, spacing: 0.2, radius: 4.0, ..base
+    }
+}
+
+/// The panels' color, not see through.
+fn Theme.solid(t: Theme) -> sp.Color { sp.Color { a: 1.0, ..t.panel } }
+
+/// How a piece of text is set: its size, weight, line height and letter spacing, in points.
+@derive(Copy)
+pub struct Type {
+    pub size: f32
+    pub weight: u32
+    pub line: f32
+    pub spacing: f32 = 0.0
+    pub mono: bool = false
+    /// Digits all as wide as each other
+    pub tabular: bool = false
+}
+
+/// Text set like this, in a color.
+pub fn Type.ink(t: Type, color: sp.Color) -> sp.Style {
+    sp.Style {
+        size: t.size, spacing: t.spacing, line_height: t.line / t.size, fg: color
+        weight: if t.weight >= 600 { .Semibold } else if t.weight >= 500 { .Medium } else { .Regular }
+        font: if t.mono { sp.MONO } else { "" }, features: if t.tabular { "tnum" } else { "" }
+    }
+}
+
+/// Small capitals over a title, and labels on tabs and nodes
+pub const KICKER: Type = Type { size: 11.5, weight: 600, line: 14.0, spacing: 1.4 }
+pub const HEADLINE: Type = Type { size: 25.0, weight: 600, line: 30.0, spacing: 0.2 }
+/// Choices next to each other
+pub const CONTROL: Type = Type { size: 13.0, weight: 400, line: 13.0 }
+pub const TITLE: Type = Type { size: 16.0, weight: 600, line: 20.0, spacing: 0.3 }
+pub const BODY: Type = Type { size: 14.5, weight: 400, line: 20.0, spacing: 0.15 }
+pub const LABEL: Type = Type { size: 13.5, weight: 500, line: 18.0, spacing: 0.3 }
+pub const SMALL: Type = Type { size: 12.5, weight: 400, line: 17.0, spacing: 0.2 }
+pub const BUTTON: Type = Type { size: 14.0, weight: 600, line: 18.0, spacing: 0.6 }
+pub const NUMBER: Type = Type { size: 32.0, weight: 500, line: 36.0, tabular: true }
+/// The words on a plate's tag
+pub const TAG: Type = Type { size: 13.0, weight: 600, line: 16.0, spacing: 0.3 }
+/// A label over a group, in sentence case: quieter than a title, bolder than [[LABEL]]
+pub const GROUP: Type = Type { size: 13.0, weight: 600, line: 17.0, spacing: 0.2 }
+/// Smaller than the figures on the plate that leads
+pub const COUNTER: Type = Type { size: 26.0, weight: 500, line: 30.0, tabular: true }
+/// The kit's small print
+pub const TIP: Type = Type { size: 12.0, weight: 400, line: 16.0 }
+pub const KIT_SMALL: Type = Type { size: 11.0, weight: 500, line: 16.0 }
+/// The warp screen's: the pity, the figures on its card, the name over the art, a ticket's pity and its compact one, and
+/// counts
+pub const PITY: Type = Type { size: 88.0, weight: 600, line: 84.0, spacing: -1.5, tabular: true }
+pub const FIGURE: Type = Type { size: 26.0, weight: 600, line: 30.0, tabular: true }
+pub const NAME: Type = Type { size: 32.0, weight: 600, line: 36.0, spacing: 0.2 }
+pub const TICKET_FIGURE: Type = Type { size: 20.0, weight: 600, line: 22.0, tabular: true }
+pub const SMALL_FIGURE: Type = Type { size: 14.5, weight: 600, line: 18.0, spacing: 0.3 }
+pub const COUNT: Type = Type { size: 13.0, weight: 600, line: 16.0, tabular: true }
+/// What a select shows
+pub const PICKER: Type = Type { size: 13.0, weight: 500, line: 16.0 }
+pub const MONO: Type = Type { size: 11.5, weight: 400, line: 16.0, mono: true }

@@ -1,0 +1,88 @@
+/// Finds the game's UDP payload in an Ethernet frame.
+namespace rqa
+
+/// The UDP ports the game's servers listen on.
+pub const FIRST_GAME_PORT: u16 = 23301
+pub const LAST_GAME_PORT: u16 = 23302
+
+@derive(Copy, Eq, Show)
+pub enum Direction { Sent, Received }
+
+@derive(Copy, Eq, Show)
+pub enum FrameError {
+    /// A header is cut off, or claims more than the frame holds
+    Malformed,
+    /// Not IP, or a fragment: there's no UDP header to read
+    NoTransport,
+    NotUdp,
+    WrongPorts,
+}
+
+pub fn FrameError.text(e: FrameError) -> str {
+    match e {
+        .Malformed => "the network packet is malformed",
+        .NoTransport => "transport layer is not present on packet",
+        .NotUdp => "transport layer is not udp protocol",
+        .WrongPorts => "packet does not match the required ports",
+    }
+}
+
+/// Where the payload of a frame's UDP packet is, and which way it goes.
+@derive(Copy, Eq, Show)
+pub struct Datagram { pub direction: Direction, pub start: u64, pub end: u64 }
+
+priv fn be16(d: [u8], at: u64) -> u16 { (d[at].to_u16() << 8) | d[at + 1].to_u16() }
+
+pub fn be32(d: [u8], at: u64) -> u32 { (be16(d, at).to_u32() << 16) | be16(d, at + 2).to_u32() }
+
+const IPV4: u16 = 0x0800
+const IPV6: u16 = 0x86DD
+priv const VLAN: u16 = 0x8100
+priv const VLAN_OUTER: u16 = 0x88A8
+priv const UDP: u8 = 17
+
+pub fn find_datagram(d: [u8]) -> Datagram fails { FrameError } {
+    if d.len() < 14 { fail .Malformed }
+    let kind = be16(d, 12)
+    let ip: u64 = 14
+    while kind == VLAN || kind == VLAN_OUTER {
+        if d.len() < ip + 4 { fail .Malformed }
+        kind = be16(d, ip + 2)
+        ip += 4
+    }
+    if kind == IPV4 {
+        if d.len() < ip + 20 || d[ip] >> 4 != 4 { fail .Malformed }
+        let header = (d[ip] & 0x0F).to_u64() * 4
+        let total = be16(d, ip + 2).to_u64()
+        if header < 20 || total < header || ip + total > d.len() { fail .Malformed }
+        // More fragments to come, or not the first
+        if be16(d, ip + 6) & 0x3FFF != 0 { fail .NoTransport }
+        udp_payload(d, ip + header, ip + total, d[ip + 9])?
+    } else if kind == IPV6 {
+        if d.len() < ip + 40 || d[ip] >> 4 != 6 { fail .Malformed }
+        let end = ip + 40 + be16(d, ip + 4).to_u64()
+        if end > d.len() { fail .Malformed }
+        udp_payload(d, ip + 40, end, d[ip + 6])?
+    } else {
+        fail .NoTransport
+    }
+}
+
+priv fn udp_payload(d: [u8], udp: u64, end: u64, protocol: u8) -> Datagram fails { FrameError } {
+    if protocol != UDP { fail .NotUdp }
+    if end < udp + 8 { fail .Malformed }
+    // 0 is a length too large for the field: all that's there
+    let length = be16(d, udp + 4).to_u64()
+    if length != 0 && (length < 8 || udp + length > end) { fail .Malformed }
+    let stop = if length == 0 { end } else { udp + length }
+    let direction: Direction = if is_game_port(be16(d, udp)) {
+        .Received
+    } else if is_game_port(be16(d, udp + 2)) {
+        .Sent
+    } else {
+        fail .WrongPorts
+    }
+    Datagram { direction, start: udp + 8, end: stop }
+}
+
+priv fn is_game_port(port: u16) -> bool { port >= FIRST_GAME_PORT && port <= LAST_GAME_PORT }

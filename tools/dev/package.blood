@@ -1,0 +1,13 @@
+/// The archiver's window for agents and scripts, which `sp` drives: `blood build rqa.dev.main -o scratch/rqa-dev.exe`,
+/// then `RQA_SCENE=ready sp start scratch/rqa-dev.exe`. See spectrin/docs/agents.md.
+Package {
+    name: "rqa.dev"
+    src: "src"
+    deps: [
+        Dep { name: "rqa", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "spectrin", allow_ffi: true }
+        Dep { name: "spectrin.run", allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}

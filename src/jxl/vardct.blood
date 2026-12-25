@@ -1,0 +1,478 @@
+/// Lossy frames: blocks of 8 to 256 pixels a side, each stored as a transform's values, with the
+/// blocks' averages kept apart in a picture an eighth of the size.
+namespace rqa.jxl
+
+/// What tells blocks apart when picking the statistics their values are read with.
+priv struct BlockContexts {
+    /// Averages (of X, Y and B) and strengths above which the context changes
+    low: Vec<Vec<i32>>
+    strength: Vec<i32>
+    map: Vec<u8>
+    clusters: u64
+    low_count: u64
+}
+
+priv fn BlockContexts.read(mut b: Bits) -> BlockContexts fails { JxlError } {
+    if b.flag() {
+        return BlockContexts {
+            low: [[], [], []], strength: [], clusters: 15, low_count: 1,
+            map: [
+                0, 1, 2, 2, 3, 3, 4, 5, 6, 6, 6, 6, 6, 7, 8, 9, 9, 10, 11, 12, 13, 14, 14, 14,
+                14, 14, 7, 8, 9, 9, 10, 11, 12, 13, 14, 14, 14, 14, 14,
+            ],
+        }
+    }
+    let low: Vec<Vec<i32>> = []
+    let low_count: u64 = 1
+    for _ in 0..3 {
+        let own: Vec<i32> = []
+        for _ in 0..b.read(4) {
+            own.push(signed(b.pick([Way { base: 0, bits: 4 }, Way { base: 16, bits: 8 }, Way { base: 272, bits: 16 }, Way { base: 65808, bits: 32 }])))
+        }
+        low_count *= own.len() + 1
+        low.push(move own)
+    }
+    let strength: Vec<i32> = []
+    for _ in 0..b.read(4) {
+        strength.push(b.pick([Way { base: 0, bits: 2 }, Way { base: 4, bits: 3 }, Way { base: 12, bits: 5 }, Way { base: 44, bits: 8 }]).to_i32() + 1)
+    }
+    let n = low_count * (strength.len() + 1)
+    if n > 64 { fail .Broken("block contexts") }
+    b.check()?
+    let map = read_clusters(mut b, n * 39)?
+    let clusters: u64 = 0
+    for c in map { clusters = std.num.max(clusters, c.to_u64() + 1) }
+    if clusters > 16 { fail .Broken("block contexts") }
+    BlockContexts { low: move low, strength: move strength, map: move map, clusters, low_count }
+}
+
+/// No block has begun here yet
+priv const EMPTY: u8 = 255
+/// Inside a block that began up or left of here
+priv const INSIDE: u8 = 254
+
+/// A lossy frame's blocks, for the whole of it.
+pub struct Lossy {
+    /// In blocks of 8 pixels
+    w: u64
+    h: u64
+    priv scale: f32
+    priv low_scale: f32
+    priv low_steps: [f32; 3]
+    priv contexts: BlockContexts
+    /// How much of Y goes in X and B: one part in this many, for each step from the base
+    priv factor: f32
+    priv base: [f32; 2]
+    priv low_mix: [f32; 2]
+    /// Averages of X, then Y, then B
+    priv low: Vec<f32>
+    priv low_contexts: Vec<u8>
+    priv kinds: Vec<u8>
+    priv strengths: Vec<i32>
+    /// How strongly the filter that keeps edges smooths each block
+    sigma: Vec<f32>
+    /// How much of Y goes in X and in B, for every 64 pixels
+    priv mix_x: Vec<f32>
+    priv mix_b: Vec<f32>
+}
+
+/// For a frame that has no blocks.
+pub fn Lossy.none() -> Lossy {
+    Lossy {
+        w: 0, h: 0, scale: 1.0, low_scale: 1.0, low_steps: [1.0; 3], contexts: BlockContexts { low: [], strength: [], map: [], clusters: 0, low_count: 1 },
+        factor: 1.0, base: [0.0; 2], low_mix: [0.0; 2], low: [], low_contexts: [], kinds: [], strengths: [], sigma: [], mix_x: [], mix_b: [],
+    }
+}
+
+/// The steps averages are stored in.
+pub fn read_low_steps(mut b: Bits) -> [f32; 3] fails { JxlError } {
+    if b.flag() { return [0.03125, 0.25, 0.5] }
+    [b.half()?, b.half()?, b.half()?]
+}
+
+pub fn Lossy.read(mut b: Bits, f: FrameHeader, low_steps: [f32; 3]) -> Lossy fails { JxlError } {
+    let scale = b.pick([Way { base: 1, bits: 11 }, Way { base: 2049, bits: 11 }, Way { base: 4097, bits: 12 }, Way { base: 8193, bits: 16 }])
+    let low_scale = b.pick([Way { base: 16 }, Way { base: 1, bits: 5 }, Way { base: 1, bits: 8 }, Way { base: 1, bits: 16 }])
+    let contexts = BlockContexts.read(mut b)?
+    let factor: u32 = 84
+    let base: [f32; 2] = [0.0, 1.0]
+    let low_mix: [f32; 2] = [0.0, 0.0]
+    if !b.flag() {
+        factor = b.pick([Way { base: 84 }, Way { base: 256 }, Way { base: 2, bits: 8 }, Way { base: 258, bits: 16 }])
+        base = [b.half()?, b.half()?]
+        low_mix = [b.read(8).to_f32() - 128.0, b.read(8).to_f32() - 128.0]
+    }
+    b.check()?
+    let w = (f.w + 7) / 8
+    let h = (f.h + 7) / 8
+    let tiles = ((w + 7) / 8) * ((h + 7) / 8)
+    Lossy {
+        w, h, scale: scale.to_f32(), low_scale: low_scale.to_f32(), low_steps, contexts: move contexts, factor: factor.to_f32(), base, low_mix,
+        low: Vec.filled(w * h * 3, 0.0f32), low_contexts: Vec.filled(w * h, 0u8), kinds: Vec.filled(w * h, EMPTY),
+        strengths: Vec.filled(w * h, 1i32), sigma: Vec.filled(w * h, 0.0f32),
+        mix_x: Vec.filled(tiles, 0.0f32), mix_b: Vec.filled(tiles, 0.0f32),
+    }
+}
+
+/// A part of the frame up to 256 blocks a side: where it starts and its size, in blocks.
+@derive(Copy)
+priv struct Part { x: u64, y: u64, w: u64, h: u64 }
+
+priv fn Lossy.part(l: Lossy, f: FrameHeader, g: u64) -> Part {
+    let x = g % f.low_columns() * f.group_dim
+    let y = g / f.low_columns() * f.group_dim
+    Part { x, y, w: std.num.min(l.w - x, f.group_dim), h: std.num.min(l.h - y, f.group_dim) }
+}
+
+/// Reads the averages of one such part.
+pub fn Lossy.read_low(mut l: Lossy, mut b: Bits, f: FrameHeader, shared: Option<Tree>, g: u64, bits: u32) fails { JxlError } {
+    let p = l.part(f, g)
+    let finer = b.read(2)
+    let m = read_modular(mut b, [Channel.sized(p.w, p.h), Channel.sized(p.w, p.h), Channel.sized(p.w, p.h)], shared, 1 + g, 0xffffffff)?
+    m.finish(bits)?
+    let whole = l.w * l.h
+    // They come as Y, X, B
+    for c in 0..3u64 {
+        let from = match c { 0 => 1u64, 1 => 0, _ => 2 }
+        let step = l.low_steps[c] * (512u32 >> finer).to_f32() / l.scale / l.low_scale
+        for y in 0..p.h { for x in 0..p.w {
+            l.low[c * whole + (p.y + y) * l.w + p.x + x] = m.channels[from].px[y * p.w + x].to_f32() * step
+        } }
+    }
+    let mix_x = l.base[0] + l.low_mix[0] / l.factor
+    let mix_b = l.base[1] + l.low_mix[1] / l.factor
+    for y in 0..p.h { for x in 0..p.w {
+        let at = (p.y + y) * l.w + p.x + x
+        let luma = l.low[whole + at]
+        l.low[at] = l.low[at] + mix_x * luma
+        l.low[2 * whole + at] = l.low[2 * whole + at] + mix_b * luma
+        if l.contexts.low_count == 1 { continue }
+        let i = y * p.w + x
+        let which = above(l.contexts.low[0], m.channels[1].px[i])
+        which = which * (l.contexts.low[2].len() + 1) + above(l.contexts.low[2], m.channels[2].px[i])
+        which = which * (l.contexts.low[1].len() + 1) + above(l.contexts.low[1], m.channels[0].px[i])
+        l.low_contexts[at] = which.to_u8()
+    } }
+}
+
+/// How many of `steps` a value is above.
+priv fn above(steps: Vec<i32>, v: i32) -> u64 {
+    let n: u64 = 0
+    for s in steps { if v > s { n += 1 } }
+    n
+}
+
+/// Reads which blocks one such part is made of.
+pub fn Lossy.read_blocks(mut l: Lossy, mut b: Bits, f: FrameHeader, shared: Option<Tree>, g: u64, bits: u32) fails { JxlError } {
+    let p = l.part(f, g)
+    let count = b.read(bits_for(p.w * p.h)).to_u64() + 1
+    let (tw, th) = ((p.w + 7) / 8, (p.h + 7) / 8)
+    let m = read_modular(
+        mut b, [Channel.sized(tw, th), Channel.sized(tw, th), Channel.sized(count, 2), Channel.sized(p.w, p.h)], shared,
+        1 + 2 * f.low_groups() + g, 0xffffffff,
+    )?
+    m.finish(bits)?
+    let tiles = (l.w + 7) / 8
+    for y in 0..th { for x in 0..tw {
+        let to = (p.y / 8 + y) * tiles + p.x / 8 + x
+        l.mix_x[to] = l.base[0] + m.channels[0].px[y * tw + x].to_f32() / l.factor
+        l.mix_b[to] = l.base[1] + m.channels[1].px[y * tw + x].to_f32() / l.factor
+    } }
+    let smooth = f.edges.quant_mul * 65536.0 / l.scale
+    let next: u64 = 0
+    for y in 0..p.h { for x in 0..p.w {
+        let at = (p.y + y) * l.w + p.x + x
+        if l.kinds[at] != EMPTY { continue }
+        if next >= count { fail .Broken("blocks that don't fill it") }
+        let kind = m.channels[2].px[next]
+        let strength = std.num.min(m.channels[2].px[count + next], 0x7ffffffe) + 1
+        next += 1
+        if kind < 0 || kind > 26 || strength <= 0 { fail .Broken("a block") }
+        let k = kind.to_u64()
+        let (w, h) = (KIND_W[k].to_u64(), KIND_H[k].to_u64())
+        // Blocks stay inside their group of 256 pixels
+        if x % 32 + w > 32 || y % 32 + h > 32 || x + w > p.w || y + h > p.h { fail .Broken("a block over an edge") }
+        for dy in 0..h { for dx in 0..w {
+            let i = at + dy * l.w + dx
+            if l.kinds[i] != EMPTY { fail .Broken("blocks over each other") }
+            l.kinds[i] = INSIDE
+            let sharp = m.channels[3].px[(y + dy) * p.w + x + dx]
+            if f.edges.rounds > 0 {
+                if sharp < 0 || sharp > 7 { fail .Broken("a sharpness") }
+                l.sigma[i] = smooth / strength.to_f32() * f.edges.sharpness[sharp.to_u64()]
+            }
+        } }
+        l.kinds[at] = k.to_u8()
+        l.strengths[at] = strength
+    } }
+}
+
+/// Evens out the averages where they're within a step or so of their neighbors.
+pub fn Lossy.smooth_low(mut l: Lossy) {
+    let (w, h) = (l.w, l.h)
+    if w <= 2 || h <= 2 { return }
+    let n = w * h
+    let steps: [f32; 3] = [0.0; 3]
+    for c in 0..3u64 { steps[c] = 1.0 / (512.0 * l.low_steps[c] / l.scale / l.low_scale) }
+    let old = l.low.clone()
+    for y in 1..h - 1 { for x in 1..w - 1 {
+        let gap: f32 = 0.5
+        let mean: [f32; 3] = [0.0; 3]
+        for c in 0..3u64 {
+            let i = c * n + y * w + x
+            let side = old[i - 1] + old[i + 1] + old[i - w] + old[i + w]
+            let corner = old[i - w - 1] + old[i - w + 1] + old[i + w - 1] + old[i + w + 1]
+            mean[c] = old[i] * 0.052262735 + side * 0.2034514 + corner * 0.03348292
+            gap = std.num.max(gap, std.f32.abs(mean[c] - old[i]) * steps[c])
+        }
+        let much = std.num.max(3.0 - 4.0 * gap, 0.0)
+        for c in 0..3u64 {
+            let i = c * n + y * w + x
+            l.low[i] = (mean[c] - old[i]) * much + old[i]
+        }
+    } }
+}
+
+// ---- the values ---------------------------------------------------------------------------------
+
+/// The sizes the 13 orders are for, the longer side first.
+priv const ORDER_W: [u16; 13] = [8, 8, 16, 32, 16, 32, 32, 64, 64, 128, 128, 256, 256]
+priv const ORDER_H: [u16; 13] = [8, 8, 16, 32, 8, 8, 16, 64, 32, 128, 64, 256, 128]
+
+/// The order values are in when the file doesn't say: the averages' own, then along diagonals.
+priv fn usual_order(i: u64) -> Vec<u32> {
+    let w = ORDER_W[i].to_u64()
+    let h = ORDER_H[i].to_u64()
+    let flat = w / h
+    let (lw, lh) = (w / 8, h / 8)
+    let out = Vec.with_capacity<u32>(w * h)
+    for y in 0..lh { for x in 0..lw { out.push((y * w + x).to_u32()) } }
+    for far in 1..w * 2 {
+        let edge = if far > w { far - w } else { 0 }
+        for k in edge..far - edge {
+            let (x, y) = if far % 2 == 1 { (k, far - 1 - k) } else { (far - 1 - k, k) }
+            if x < lw && y < lw || y % flat != 0 { continue }
+            out.push((y / flat * w + x).to_u32())
+        }
+    }
+    move out
+}
+
+/// What the blocks' values are read with: weights, and for each pass orders and statistics.
+pub struct Fine {
+    priv tables: Weighings
+    priv presets: u64
+    /// Three (X, Y and B) for each of the 13 sizes, for each pass
+    priv orders: Vec<Vec<u32>>
+    priv codes: Vec<Code>
+}
+
+pub fn Lossy.read_fine(l: Lossy, mut b: Bits, f: FrameHeader, shared: Option<Tree>, bits: u32) -> Fine fails { JxlError } {
+    let tables = Weighings.read(mut b, shared, 1 + 3 * f.low_groups(), bits)?
+    let used = [false; 27]
+    for k in l.kinds {
+        if k == EMPTY { fail .Broken("blocks that don't fill it") }
+        if k != INSIDE { used[k.to_u64()] = true }
+    }
+    let sizes = [false; 13]
+    for k in 0..27u64 { if used[k] {
+        tables.want(k)?
+        sizes[KIND_ORDER[k].to_u64()] = true
+    } }
+    let presets = b.read(bits_for(f.groups())).to_u64() + 1
+    let fine = Fine { tables: move tables, presets, orders: [], codes: [] }
+    let usual: Vec<Vec<u32>> = []
+    for i in 0..13u64 { usual.push(if sizes[i] { usual_order(i) } else { [] }) }
+    for _ in 0..f.passes() {
+        let given = b.pick([Way { base: 0x5f }, Way { base: 0x13 }, Way { base: 0 }, Way { base: 0, bits: 13 }])
+        if given == 0 {
+            for i in 0..39u64 { fine.orders.push(usual[i / 3].clone()) }
+        } else {
+            let code = Code.read(mut b, 8)?
+            let s = code.begin(mut b)
+            for i in 0..39u64 {
+                if (given >> (i / 3).to_u32()) & 1 == 0 {
+                    fine.orders.push(usual[i / 3].clone())
+                    continue
+                }
+                let n = ORDER_W[i / 3].to_u64() * ORDER_H[i / 3].to_u64()
+                let moved = read_order(code, mut b, mut s, n, n / 64)?
+                b.check()?
+                let own: Vec<u32> = []
+                if sizes[i / 3] { for k in moved { own.push(usual[i / 3][k]) } }
+                fine.orders.push(move own)
+            }
+            code.finish(s)?
+        }
+        fine.codes.push(Code.read(mut b, 495 * presets * l.contexts.clusters)?)
+    }
+    move fine
+}
+
+priv const BY_PLACE: [u8; 64] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15, 16, 16, 17, 17, 18, 18, 19, 19,
+    20, 20, 21, 21, 22, 22, 23, 23, 23, 23, 24, 24, 24, 24, 25, 25, 25, 25, 26, 26, 26, 26, 27,
+    27, 27, 27, 28, 28, 28, 28, 29, 29, 29, 29, 30, 30, 30, 30, 30,
+]
+priv const BY_COUNT: [u8; 64] = [
+    0, 31, 62, 62, 93, 93, 93, 93, 123, 123, 123, 123, 152, 152, 152, 152, 152, 152, 152, 152,
+    180, 180, 180, 180, 180, 180, 180, 180, 180, 180, 180, 180, 206, 206, 206, 206, 206, 206,
+    206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206,
+    206, 206, 206, 206, 206, 206, 206, 206,
+]
+
+/// Where the reading of one pass of a group is.
+pub struct Pass {
+    priv bits: Bits
+    priv s: Stream
+    /// Where the contexts of the statistics it picked start
+    priv from: u64
+    priv shift: u32
+    /// How many values the blocks above have, for Y, X and B
+    priv above: Vec<u8>
+}
+
+pub fn Fine.begin(fine: Fine, l: Lossy, f: FrameHeader, pass: u64, move bits: Bits) -> Pass fails { JxlError } {
+    let preset = bits.read(bits_for(fine.presets)).to_u64()
+    if preset >= fine.presets { fail .Broken("a preset") }
+    let s = fine.codes[pass].begin(mut bits)
+    Pass { bits: move bits, s: move s, from: preset * 495 * l.contexts.clusters, shift: f.pass_shifts[pass], above: Vec.filled(96, 0u8) }
+}
+
+pub fn Pass.into_bits(move p: Pass) -> Bits {
+    let Pass { bits, s: _, from: _, shift: _, above: _ } = move p
+    move bits
+}
+
+/// Reads one block's values for one color, adding them to `to`. Gives how many weren't 0.
+@overflow(wrap)
+priv fn Pass.read_values(mut p: Pass, code: Code, order: Vec<u32>, mut to: Vec<i32>, log: u64, x: u64, top: bool, color: u64, wide: u64, context: u64, clusters: u64) -> u64 fails { JxlError } {
+    let i = color * 32 + x
+    let near: u64 = if top {
+        if x == 0 { 32 } else { p.above[i - 1].to_u64() }
+    } else if x == 0 {
+        p.above[i].to_u64()
+    } else {
+        (p.above[i].to_u64() + p.above[i - 1].to_u64() + 1) >> 1
+    }
+    let step = if near >= 8 { 4 + near / 2 } else { near }
+    let count = code.number(mut p.bits, mut p.s, p.from + context + step * clusters).to_u64()
+    if count > (63u64 << log) { fail .Broken("a block's values") }
+    let each = ((count + (1u64 << log) - 1) >> log).to_u8()
+    for k in 0..wide { p.above[i + k] = each }
+    if count == 0 { return 0 }
+    let contexts = code.clusters[p.from + context * 458 + 37 * clusters..p.from + context * 458 + 37 * clusters + 458]
+    let left = count
+    let before: u64 = if count <= (4u64 << log) { 1 } else { 0 }
+    let k = 1u64 << log
+    while left > 0 {
+        if k >= order.len() { fail .Broken("a block's values") }
+        let which = (BY_COUNT[(left - 1) >> log].to_u64() + BY_PLACE[(k >> log) - 1].to_u64()) * 2 + before
+        if which >= 458 { fail .Broken("a block's values") }
+        let v = code.next(mut p.bits, mut p.s, contexts[which].to_u64(), 0)
+        if v == 0 {
+            before = 0
+        } else {
+            let at = order[k].to_u64()
+            to[at] = to[at] + (signed(v) << p.shift.to_i32())
+            before = 1
+            left -= 1
+        }
+        k += 1
+    }
+    count
+}
+
+/// Room for one block at a time, for each thread.
+priv struct Desk { ints: Vec<i32>, x: Vec<f32>, y: Vec<f32>, b: Vec<f32>, scratch: Scratch }
+
+/// Reads a group of blocks and turns them into pixels: rows of X, then of Y, then of B, `w * 8`
+/// long. `x` and `y` are where the group starts, in blocks.
+pub fn Lossy.read_group(l: Lossy, fine: Fine, f: FrameHeader, o: Opsin, mut passes: Vec<Pass>, x: u64, y: u64, w: u64, h: u64) -> Vec<f32> fails { JxlError } {
+    let out = Vec.filled(w * h * 192, 0.0f32)
+    let plane = w * h * 64
+    let most: u64 = 64
+    for by in 0..h { for bx in 0..w {
+        let k = l.kinds[(y + by) * l.w + x + bx]
+        if k < INSIDE { most = std.num.max(most, KIND_W[k.to_u64()].to_u64() * KIND_H[k.to_u64()].to_u64() * 64) }
+    } }
+    let d = Desk { ints: Vec.filled(most, 0i32), x: Vec.filled(most, 0.0f32), y: Vec.filled(most, 0.0f32), b: Vec.filled(most, 0.0f32), scratch: Scratch.new() }
+    let whole = l.w * l.h
+    let scales: [f32; 3] = [std.f32.pow(0.8, f.x_scale.to_f32() - 2.0), 1.0, std.f32.pow(0.8, f.b_scale.to_f32() - 2.0)]
+    let clusters = l.contexts.clusters
+    let strengths = l.contexts.strength.len() + 1
+    for by in 0..h { for bx in 0..w {
+        let at = (y + by) * l.w + x + bx
+        if l.kinds[at] >= INSIDE { continue }
+        let kind = l.kinds[at].to_u64()
+        let wide = KIND_W[kind].to_u64()
+        let blocks = wide * KIND_H[kind].to_u64()
+        let log = bits_for(blocks)
+        let n = blocks * 64
+        let strength = above(l.contexts.strength, l.strengths[at])
+        let mul = 65536.0 / (l.scale * l.strengths[at].to_f32())
+        let tile = (y + by) / 8 * ((l.w + 7) / 8) + (x + bx) / 8
+        // Y first, the other two are what's left once their part of it is taken out
+        for c in 0..3u64 {
+            let any: u64 = 0
+            let plain = match c { 0 => 1u64, 1 => 0, _ => 2 }
+            let table = table_of(kind, plain)
+            let which = ((c * 13 + KIND_ORDER[kind].to_u64()) * strengths + strength) * l.contexts.low_count + l.low_contexts[at].to_u64()
+            let context = l.contexts.map[which].to_u64()
+            for i in 0..passes.len() {
+                any += passes[i].read_values(fine.codes[i], fine.orders[i * 39 + KIND_ORDER[kind].to_u64() * 3 + plain], mut d.ints, log, bx, by == 0, c, wide, context, clusters)?
+            }
+            if c == 0 {
+                weigh(mut d.ints, any, fine.tables.all[table], o.quant_bias[1], o.quant_bias_numerator, mul, mut d.y, n)
+            } else if c == 1 {
+                weigh(mut d.ints, any, fine.tables.all[table], o.quant_bias[0], o.quant_bias_numerator, mul * scales[0], mut d.x, n)
+                add_part(mut d.x, d.y, l.mix_x[tile], n)
+            } else {
+                weigh(mut d.ints, any, fine.tables.all[table], o.quant_bias[2], o.quant_bias_numerator, mul * scales[2], mut d.b, n)
+                add_part(mut d.b, d.y, l.mix_b[tile], n)
+            }
+        }
+        let to = by * w * 64 + bx * 8
+        averages_to_block(kind, l.low[0..whole], at, l.w, mut d.scratch, mut d.x)
+        block_to_pixels(kind, mut d.x, mut d.scratch, mut out, to, w * 8)
+        averages_to_block(kind, l.low[whole..2 * whole], at, l.w, mut d.scratch, mut d.y)
+        block_to_pixels(kind, mut d.y, mut d.scratch, mut out, plane + to, w * 8)
+        averages_to_block(kind, l.low[2 * whole..3 * whole], at, l.w, mut d.scratch, mut d.b)
+        block_to_pixels(kind, mut d.b, mut d.scratch, mut out, 2 * plane + to, w * 8)
+    } }
+    for i in 0..passes.len() {
+        fine.codes[i].finish(passes[i].s)?
+        passes[i].bits.check()?
+    }
+    move out
+}
+
+/// From whole numbers to values, nudged a little toward 0. Leaves the whole numbers 0 again.
+@overflow(wrap)
+priv fn weigh(mut ints: Vec<i32>, any: u64, table: [f32], bias: f32, less: f32, mul: f32, mut to: Vec<f32>, n: u64) {
+    let i: u64 = 0
+    if any == 0 {
+        while i < n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.splat(0.0), mut to, i)
+            i += 8
+        }
+        return
+    }
+    let one = std.simd.f32x8.splat(1.0)
+    while i < n {
+        let q = std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(ints, i))
+        let near = q * std.simd.f32x8.splat(bias)
+        let v = std.simd.f32x8.select(std.simd.f32x8.abs(q) <= one, near, q - std.simd.f32x8.splat(less) / q)
+        std.simd.f32x8.store_slice(v * std.simd.f32x8.load_slice(table, i) * std.simd.f32x8.splat(mul), mut to, i)
+        std.simd.i32x8.store_slice(std.simd.i32x8.splat(0), mut ints, i)
+        i += 8
+    }
+}
+
+priv fn add_part(mut to: Vec<f32>, from: Vec<f32>, much: f32, n: u64) {
+    let i: u64 = 0
+    while i < n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(to, i) + std.simd.f32x8.load_slice(from, i) * std.simd.f32x8.splat(much), mut to, i)
+        i += 8
+    }
+}

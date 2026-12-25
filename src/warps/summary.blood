@@ -1,0 +1,218 @@
+/// How an account's warps stand, as the warp screen shows it.
+namespace rqa.warps
+
+/// How an account's warps stand.
+pub struct Summary {
+    pub uid: u32
+    /// Every pool with pulls, and character, light cone and standard always
+    pub pools: Vec<PoolStats>
+    pub total: u64
+    /// Live pulls waiting for the history
+    pub unconfirmed: u64
+    /// Requests the kept pulls were made in
+    pub requests: u64
+    /// The account's warp request counter as of the latest pull seen live
+    pub request_counter: Option<u32>
+    pub key: Option<KeyState>
+    pub last_sync: Option<i64>
+    pub last_error: Option<str>
+    /// When the history is next looked at for the live pulls waiting
+    pub next_look: Option<i64>
+    /// Names of the items the summary mentions
+    pub names: Map<u32, str>
+    /// The banners each warp shows, its featured one first: see [[shown_banners]]
+    pub banners: Vec<PoolBanner>
+}
+
+/// A banner a warp shows: running now, or the last it ran.
+@derive(Eq)
+pub struct PoolBanner {
+    pub gacha_id: u32
+    pub pool: Pool
+    /// Its featured 5 and 4 stars
+    pub fives: Vec<u32>
+    pub fours: Vec<u32>
+    /// When it started and when it ends, or ended. None when it doesn't end
+    pub begin: i64
+    pub end: Option<i64>
+}
+
+pub fn PoolBanner.ended(b: PoolBanner, now: i64) -> bool { match b.end { .Some(end) => end <= now, .None => false } }
+
+/// Requests the account made that the history doesn't have, from the request counter. The counter numbers
+/// requests from 0, so the latest one seen is one less than the requests made.
+pub fn Summary.missing_requests(s: Summary) -> Option<u64> {
+    let .Some(counter) = s.request_counter else { return .None }
+    let made = counter.to_u64() + 1
+    .Some(if made > s.requests { made - s.requests } else { 0 })
+}
+
+pub fn Summary.pool(s: Summary, pool: Pool) -> Option<view PoolStats> from { s } {
+    for i in 0..s.pools.len() { if s.pools[i].pool == pool { return s.pools.get_view(i) } }
+    .None
+}
+
+/// The banners a pool shows, the featured one first.
+pub fn Summary.banners_of(s: Summary, pool: Pool) -> Vec<PoolBanner> { [b.clone() for b in s.banners if b.pool == pool] }
+
+pub fn Summary.name(s: Summary, item: u32) -> str { s.names.get_cloned(item) ?? "#$item" }
+
+/// The pulls seen live from `since` on, of those each pool keeps in [[PoolStats]].recent.
+pub fn Summary.session(s: Summary, since: i64) -> Vec<RecentPull> {
+    let session: Vec<RecentPull> = []
+    for stats in s.pools {
+        for r in stats.recent { if r.pull.sources & FROM_LIVE != 0 && r.pull.time >= since { session.push(r) } }
+    }
+    session
+}
+
+/// What the game's data calls an item, or its id when it doesn't know it.
+pub fn item_name(db: rqa.Database, item: u32) -> str { db.warp_item_name(item) ?? "#$item" }
+
+/// An account's kept authkey.
+@derive(Copy, Eq, Show)
+pub struct KeyState { pub origin: KeyOrigin, pub obtained_at: i64 }
+
+/// Authkeys stop working after about a day, there's no use asking with an older one.
+priv const KEY_LIFETIME: i64 = 24 * 3600
+
+/// Whether it's worth asking the history with.
+pub fn KeyState.is_usable(k: KeyState, now: i64) -> bool { now - k.obtained_at < KEY_LIFETIME }
+
+/// The banners each pool shows of those `begun`: the ones running at `now`, or when none is, the last it
+/// ran (companion banners begin together, the run is all of them). The collaborations' don't end: the game
+/// lists every one with an end in 2099, whatever end Star Rail Station gives.
+pub fn shown_banners(begun: [PoolBanner], now: i64) -> Vec<PoolBanner> {
+    let all: Vec<PoolBanner> = [b.clone() for b in begun]
+    for i in 0..all.len() { if all[i].pool.is_collab() { all[i].end = .None } }
+    let shown: Vec<PoolBanner> = [b.clone() for b in all if !b.ended(now)]
+    for pool in POOLS {
+        if shown.any({ b => b.pool == pool }) { continue }
+        let last: Option<i64> = .None
+        for b in all { if b.pool == pool && b.begin > (last ?? std.i64.MIN) { last = .Some(b.begin) } }
+        for b in all { if b.pool == pool && last == .Some(b.begin) { shown.push(b.clone()) } }
+    }
+    shown
+}
+
+/// The order running banners are shown in, each warp's featured one first. The game's own list doesn't say
+/// which that is. A version's headline banner runs the whole version while each half's reruns end with
+/// their half, and among those ending together it has the lowest id: so the one ending last, then the lowest
+/// id. Banners that don't end, the collaborations', by the newest collaboration, then the lowest id, as the
+/// game lists them.
+pub fn featured_first(a: PoolBanner, b: PoolBanner) -> std.Ordering {
+    match (a.end, b.end) {
+        (.Some(x), .Some(y)) => if x != y { y.cmp(x) } else { a.gacha_id.cmp(b.gacha_id) },
+        (.None, .None) => if a.begin != b.begin { b.begin.cmp(a.begin) } else { a.gacha_id.cmp(b.gacha_id) },
+        (.Some(_), .None) => .Less,
+        (.None, .Some(_)) => .Greater,
+    }
+}
+
+/// The game's history is filled in an hour at a time, the hour a pull's id names: its pulls show up once
+/// that hour is over and the batch that publishes it ran. This is how long after the hour that takes.
+priv const PUBLISH_DELAY: i64 = 45 * 60
+/// How often to look again for pulls that are later than that.
+priv const LATE_RECHECK: i64 = 10 * 60
+/// How long to keep looking that often, after that it's hourly.
+priv const LATE_FOR: i64 = 3 * 3600
+/// How long after it's made the history surely has a pull: published past its hour, and late for as long as
+/// it's looked for often. A live pull without an id by then is dropped.
+const STALE_AFTER: i64 = 3600 + PUBLISH_DELAY + LATE_FOR
+
+/// When to look in the history next for a live pull made at `pulled`.
+fn look_after(pulled: i64, now: i64) -> i64 {
+    let expected = hour_of(pulled) + 3600 + PUBLISH_DELAY
+    if now < expected { expected } else if now < expected + LATE_FOR { now + LATE_RECHECK } else { now + 3600 }
+}
+
+fn Store.key_state(mut s: Store, uid: u32) -> Option<KeyState> needs { std.sys.Fs } fails { StoreError } {
+    match s.authkey(uid)? {
+        .Some(key) => .Some(KeyState { origin: key.origin, obtained_at: key.obtained_at }),
+        .None => .None,
+    }
+}
+
+/// When to look for the account's live pulls next. None when none are waiting, or there's no key to look
+/// with.
+fn Store.next_look(mut s: Store, uid: u32, now: i64) -> Option<i64> needs { std.sys.Fs } fails { StoreError } {
+    let .Some(oldest) = s.oldest_unconfirmed(uid)? else { return .None }
+    let .Some(key) = s.key_state(uid)? else { return .None }
+    if key.is_usable(now) { .Some(look_after(oldest, now)) } else { .None }
+}
+
+/// The requests the account's pulls were made in: the history's, and the live ones still waiting.
+fn requests_kept(pulls: [Pull]) -> u64 {
+    let waiting: Vec<LiveKey> = [LiveKey.new(p.gacha_id, p.time, p.request_no) for p in pulls if p.id is .None]
+    group_requests(pulls).len() + group_live(waiting).len()
+}
+
+/// Whether the pulls reach back to the account's first warp: as many requests as its counter says it made.
+fn is_complete(account: AccountState, pulls: [Pull]) -> bool {
+    match account.request_counter {
+        .Some(counter) => requests_kept(pulls) > counter.to_u64(),
+        .None => false,
+    }
+}
+
+/// How the account stands at `now`.
+pub fn Store.summary(mut s: Store, db: rqa.Database, uid: u32, now: i64) -> Summary
+    needs { std.Log, std.sys.Fs } fails { StoreError } {
+    let pulls = s.pulls(uid)?
+    let rate_ups = s.rate_ups()?
+    let account = s.account(uid)?
+    let complete = is_complete(account, pulls)
+    let corrections = s.corrections(uid)?
+
+    let pools: Vec<PoolStats> = []
+    for pool in POOLS {
+        let always = pool == .Character || pool == .LightCone || pool == .Standard
+        if !always && !pulls.any({ p => p.pool == pool }) { continue }
+        let its: Map<(i64, Place), Correction> = corrections.get_cloned(pool) ?? Map.new()
+        pools.push(pool_stats(pool, pulls, rate_ups, its, complete, { item => db.warp_item_rarity(item) }))
+    }
+
+    let names: Map<u32, str> = Map.new()
+    for stats in pools {
+        for five in stats.fives { note_name(mut names, db, five.item_id) }
+        for r in stats.recent { note_name(mut names, db, r.pull.item_id) }
+    }
+
+    // The banners begun, the standard one aside: it features its whole pool
+    let begun: Vec<PoolBanner> = []
+    for b in s.begun_banners(now)? {
+        let .Some(pool) = Pool.from_gacha_id(b.gacha_id) else { continue }
+        if !pool.has_rate_up() { continue }
+        let fives: Vec<u32> = [i for i in b.rate_up if db.warp_item_rarity(i) == .Some(5)]
+        let fours: Vec<u32> = [i for i in b.rate_up if db.warp_item_rarity(i) == .Some(4)]
+        if fives.is_empty() { continue }
+        begun.push(PoolBanner { gacha_id: b.gacha_id, pool, fives, fours, begin: b.begin, end: b.end })
+    }
+    let banners = shown_banners(begun, now)
+    banners.sort_by({ a, b => featured_first(a, b) })
+    for b in banners {
+        for item in b.fives { note_name(mut names, db, item) }
+        for item in b.fours { note_name(mut names, db, item) }
+    }
+
+    let unconfirmed: u64 = 0
+    for p in pulls { if p.id is .None { unconfirmed += 1 } }
+    Summary {
+        uid,
+        total: pulls.len(),
+        unconfirmed,
+        requests: requests_kept(pulls),
+        request_counter: account.request_counter,
+        key: s.key_state(uid)?,
+        last_sync: account.last_sync,
+        last_error: account.last_error.clone(),
+        next_look: s.next_look(uid, now)?,
+        pools,
+        names,
+        banners,
+    }
+}
+
+priv fn note_name(mut names: Map<u32, str>, db: rqa.Database, item: u32) {
+    if !names.contains(item) { names.insert(item, item_name(db, item)) }
+}

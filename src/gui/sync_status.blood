@@ -1,0 +1,91 @@
+/// Where syncing warps stands, in words.
+namespace rqa.gui
+
+pub enum SyncStatus {
+    /// Warps can't be saved, for this reason
+    Unavailable(str)
+    /// Something's under way, in words
+    Busy(str)
+    LoggedOut
+    /// Pulls seen live wait for the game's history, which the authkey can fetch, `next` time
+    Pending { count: u64, next: Option<i64> }
+    /// Pulls seen live wait for the game's history, and it takes a new authkey to fetch it
+    PendingKey(u64)
+    /// The history was last fetched this long ago
+    Synced(str)
+    /// Nothing saved yet; new warps will be
+    Tracking
+    /// Pulls saved, and it takes a new authkey to fetch the history
+    Kept(u64)
+    /// The warps are still being read
+    Reading
+}
+
+pub fn SyncStatus.of(a: App) -> SyncStatus {
+    if a.warps.unavailable is .Some(error) { return .Unavailable(error.clone()) }
+    if a.warps.busy is .Some(busy) { return .Busy(busy.clone()) }
+    if a.warps_uid() is .None { return .LoggedOut }
+    let .Some(summary) = a.warps_summary() else { return .Reading }
+    let usable = summary.key is .Some(key) && key.is_usable(a.now)
+    if summary.unconfirmed > 0 {
+        if usable { return .Pending { count: summary.unconfirmed, next: summary.next_look } }
+        return .PendingKey(summary.unconfirmed)
+    }
+    if usable && summary.last_sync is .Some(at) { return .Synced(ago(a.now, at)) }
+    if summary.total == 0 { return .Tracking }
+    .Kept(summary.total)
+}
+
+/// In words.
+pub fn SyncStatus.long(s: SyncStatus) -> str needs { std.sys.Clock } {
+    match s {
+        .Unavailable(error) => "Can't save warps: $error"
+        .Busy(words) => words.clone()
+        .LoggedOut => "Log in, or add your UID on the warp screen"
+        .Pending { count, next } => if next is .Some(at) { "$count pulls pending · next check ${local(at, "%H:%M")}" } else { "$count pulls pending" }
+        .PendingKey(count) => "$count pulls pending · open Warp → View Details to sync"
+        .Synced(ago) => "Synced $ago"
+        .Tracking => "Tracking new warps"
+        .Kept(total) => "${grouped(total)} pulls · open Warp → View Details to sync"
+        .Reading => "Reading your warps…"
+    }
+}
+
+/// In a couple of words, for the warp screen's header.
+pub fn SyncStatus.short(s: SyncStatus) -> str needs { std.sys.Clock } {
+    match s {
+        .Pending { count, .. } => "$count waiting"
+        .PendingKey(count) => "$count waiting"
+        .LoggedOut => "Not logged in"
+        _ => {
+            let long = s.long()
+            let parts = std.text.split(long, " · ")
+            parts[0].clone()
+        }
+    }
+}
+
+/// Quiet when there's nothing to say, good when synced, warn when pulls wait, bad when warps can't be saved.
+pub fn SyncStatus.tone(s: SyncStatus) -> Tone {
+    match s {
+        .Unavailable(_) => .Bad
+        .Busy(_) => .Busy
+        .Pending { .. } => .Warn
+        .PendingKey(_) => .Warn
+        .Synced(_) => .Good
+        _ => .Quiet
+    }
+}
+
+test "statuses shorten" {
+    provide { std.sys.Clock.Live } {
+        assert(SyncStatus.Synced("2 min ago").long() == "Synced 2 min ago")
+        assert(SyncStatus.Synced("2 min ago").short() == "Synced 2 min ago")
+        let pending: SyncStatus = .Pending { count: 4, next: .None }
+        assert(pending.long() == "4 pulls pending" && pending.short() == "4 waiting")
+        assert(SyncStatus.PendingKey(4).long() == "4 pulls pending · open Warp → View Details to sync")
+        assert(SyncStatus.LoggedOut.short() == "Not logged in")
+        assert(SyncStatus.Kept(1582).long() == "1,582 pulls · open Warp → View Details to sync")
+        assert(SyncStatus.Kept(1582).short() == "1,582 pulls")
+    }
+}

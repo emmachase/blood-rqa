@@ -1,0 +1,138 @@
+/// The program's log: on the console, and the latest lines kept for the window's log view and the crash log.
+namespace rqa
+
+/// Lines are dropped from the front once there are more than this.
+priv const MOST_LINES: u64 = 100000
+/// How many of the latest lines are left then.
+priv const LINES_LEFT: u64 = 10000
+
+/// What the log calls the program, which rules in `RUST_LOG` can name.
+priv const TARGET: str = "reliquary_archiver"
+
+priv struct LogState {
+    lines: Vec<str>
+    /// How many lines were dropped from the front
+    dropped: u64
+    /// Which levels are logged
+    rules: log.Filter.Spec
+}
+
+/// The latest log lines, and which levels get there. Has to be released.
+pub struct LogBuffer { priv state: std.sync.Mutex<LogState> }
+
+/// What the console logs, from `-v`, unless `RUST_LOG` says.
+pub fn console_rules(verbose: u64, rust_log: Option<str>) -> log.Filter.Spec {
+    if rust_log is .Some(rules) && !rules.is_empty() { return log.Filter.Spec.parse(rules) }
+    log.Filter.Spec.level(if verbose >= 2 { .Trace } else if verbose == 1 { .Debug } else { .Info })
+}
+
+pub fn LogBuffer.new(rules: log.Filter.Spec) -> LogBuffer {
+    LogBuffer { state: std.sync.Mutex.new(LogState { lines: [], dropped: 0, rules: rules.clone() }) }
+}
+
+pub fn LogBuffer.release(move b: LogBuffer) {
+    let LogBuffer { state } = move b
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+/// Changes which levels are logged.
+pub fn LogBuffer.set_level(b: LogBuffer, level: std.log.Level) {
+    b.state.with { mut s => s.rules = log.Filter.Spec.level(level) }
+}
+
+/// The lines logged after the first `seen`, and how many there have been in all. Those already dropped are
+/// left out.
+pub fn LogBuffer.since(b: LogBuffer, seen: u64) -> (Vec<str>, u64) {
+    b.state.with { s =>
+        let from = if seen > s.dropped { seen - s.dropped } else { 0 }
+        let new: Vec<str> = [s.lines[i].clone() for i in std.num.min(from, s.lines.len())..s.lines.len()]
+        (new, s.dropped + s.lines.len())
+    }
+}
+
+fn LogBuffer.logs(b: LogBuffer, level: std.log.Level) -> bool { b.state.with { s => s.rules.matches(level, TARGET) } }
+
+fn LogBuffer.push(b: LogBuffer, line: str) {
+    b.state.with { mut s =>
+        for part in std.text.lines(line) { s.lines.push(part.clone()) }
+        if s.lines.len() > MOST_LINES {
+            let gone = s.lines.len() - LINES_LEFT
+            let left: Vec<str> = [s.lines[i].clone() for i in gone..s.lines.len()]
+            s.lines = move left
+            s.dropped += gone
+        }
+    }
+}
+
+priv fn level_name(level: std.log.Level) -> str {
+    match level {
+        .Trace => "TRACE",
+        .Debug => "DEBUG",
+        .Info => " INFO",
+        .Warn => " WARN",
+        .Error => "ERROR",
+    }
+}
+
+fn log_line(at: std.time.Timestamp, level: std.log.Level, text: str, fields: [std.log.Field]) -> str {
+    let micros = std.i64.div_floor(at.ns, 1000) - std.i64.div_floor(at.ns, 1_000_000_000) * 1_000_000
+    // Seven digits with a one in front, for the zeros
+    let digits = "${1_000_000 + micros}"
+    let line = "${std.time.format_civil(std.time.utc(at), "%Y-%m-%dT%H:%M:%S")}.${digits[1..7]}Z ${level_name(level)} $TARGET: $text"
+    for f in fields {
+        line.push(" ${f.key()}=")
+        match f {
+            .Str(_, v) => line.push(v),
+            .Int(_, v) => line.push("$v"),
+            .Uint(_, v) => line.push("$v"),
+            .Float(_, v) => line.push("$v"),
+            .Bool(_, v) => line.push("$v"),
+        }
+    }
+    line
+}
+
+/// Logs to the console and the buffer what the buffer's levels let through, and everything to the log
+/// below.
+pub layer Console(buffer: LogBuffer): std.Log needs { Shell, std.Log, std.sys.Clock, std.sys.Stdio } {
+    fn enabled(level: std.log.Level, target: str) -> bool { buffer.logs(level) || std.Log.enabled(level, target) }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        if buffer.logs(level) {
+            let line = log_line(std.sys.Clock.wall(), level, msg, fields)
+            buffer.push(line)
+            let written = "$line\n"
+            Shell.crash_note(std.bytes.of_str(written))
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(written))
+        }
+        std.Log.emit(level, target, ctx, msg, fields)
+    }
+    ..
+}
+
+test "the log keeps the latest lines and says which are new" {
+    let b = LogBuffer.new(console_rules(0, .None))
+    defer { b.release() }
+    b.push("one\ntwo")
+    let (first, seen) = b.since(0)
+    assert first == ["one", "two"] && seen == 2
+    b.push("three")
+    let (next, now) = b.since(seen)
+    assert next == ["three"] && now == 3
+    for i in 0..MOST_LINES { b.push("$i") }
+    let (left, all) = b.since(now)
+    assert all == 3 + MOST_LINES && left.len() < MOST_LINES && left.len() >= LINES_LEFT
+    assert left[left.len() - 1] == "${MOST_LINES - 1}"
+}
+
+test "levels follow -v and RUST_LOG" {
+    let quiet = console_rules(0, .None)
+    assert quiet.matches(.Info, TARGET) && !quiet.matches(.Debug, TARGET)
+    assert console_rules(1, .Some("")).matches(.Debug, TARGET) && console_rules(3, .None).matches(.Trace, TARGET)
+    let ruled = console_rules(2, .Some("warn,reliquary_archiver=debug"))
+    assert ruled.matches(.Debug, TARGET) && !ruled.matches(.Trace, TARGET)
+}
+
+test "a log line has its time, level and fields" {
+    let line = log_line(std.time.Timestamp { ns: 1_700_000_000_000_042_000 }, .Warn, "kept a warp", [.Uint("uid", 7u64), .Str("name", "x")])
+    assert line == "2023-11-14T22:13:20.000042Z  WARN reliquary_archiver: kept a warp uid=7 name=x"
+}

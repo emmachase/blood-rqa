@@ -1,0 +1,211 @@
+/// Npcap, the driver that lets a program see the network's packets.
+///
+/// Its library is loaded while the program runs rather than linked, so that reading recordings
+/// works without it.
+namespace rqa
+
+shareable extern service Library {
+    fn load(@ptr path: [u8], reserved: u64, flags: u32) -> u64 = "LoadLibraryExA"
+    fn find(library: u64, @ptr name: [u8]) -> u64 = "GetProcAddress"
+}
+
+/// The shapes of the library's functions. Each takes the address of the function first.
+shareable extern service Wpcap {
+    @indirect fn find_devices(f: u64, mut list: u64, @ptr mut error: [u8]) -> i32
+    @indirect fn create(f: u64, @ptr device: [u8], @ptr mut error: [u8]) -> u64
+    @indirect fn set(f: u64, capture: u64, value: i32) -> i32
+    @indirect fn set_nonblock(f: u64, capture: u64, value: i32, @ptr mut error: [u8]) -> i32
+    @indirect fn get(f: u64, capture: u64) -> i32
+    @indirect fn compile(f: u64, capture: u64, mut program: Program, @ptr filter: [u8], optimize: i32, mask: u32) -> i32
+    @indirect fn set_filter(f: u64, capture: u64, mut program: Program) -> i32
+    @indirect fn free_program(f: u64, mut program: Program)
+    @indirect fn next(f: u64, capture: u64, mut header: u64, mut data: u64) -> i32
+    @indirect fn error_text(f: u64, capture: u64) -> u64
+    @indirect fn free(f: u64, what: u64)
+}
+
+/// A compiled packet filter, `struct bpf_program`.
+@derive(Copy)
+@repr(C)
+struct Program { length: u32, instructions: u64 }
+
+pub struct Npcap {
+    priv find_devices: u64
+    priv free_devices: u64
+    priv create: u64
+    priv set_promiscuous: u64
+    priv set_immediate: u64
+    priv set_timeout: u64
+    priv set_buffer: u64
+    priv activate: u64
+    priv set_nonblock: u64
+    priv link: u64
+    priv compile: u64
+    priv set_filter: u64
+    priv free_program: u64
+    priv next: u64
+    priv error_text: u64
+    priv close: u64
+}
+
+pub struct Device {
+    pub name: str
+    pub description: str
+}
+
+/// An open device. Has to be closed with [[Npcap.close]].
+@derive(Copy)
+pub struct Capture {
+    priv handle: u64
+    pub link: u32
+}
+
+pub enum Next {
+    Packet(Vec<u8>),
+    /// None right now
+    Nothing,
+    Failed(str),
+}
+
+
+/// Finds the libraries a library needs next to it, instead of next to the program.
+priv const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 8
+
+priv const LOOPBACK: u32 = 1
+priv const CONNECTION: u32 = 0x30
+priv const CONNECTED: u32 = 0x10
+
+priv const FILTER: str = "udp portrange 23301-23302"
+priv const NO_MASK: u32 = 0xFFFF_FFFF
+/// Milliseconds, only a fallback in immediate mode.
+priv const READ_TIMEOUT: i32 = 1000
+priv const BUFFER_BYTES: i32 = 16_777_216
+
+/// C text: with a zero at the end.
+priv fn c_text(s: str) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_bytes(s)
+    v.push(0)
+    v
+}
+
+priv fn from_c(buffer: [u8]) -> str {
+    let end: u64 = 0
+    while end < buffer.len() && buffer[end] != 0 { end += 1 }
+    std.bytes.Bytes.from_vec(buffer[0..end].to_vec()).into_str_lossy()
+}
+
+/// The text at an address the library gave, empty for null.
+priv fn text_at(address: u64) -> str needs { std.Unsafe } {
+    if address == 0 { return "" }
+    let p = std.ffi.Ptr.from_raw<u8>(address)
+    let bytes: Vec<u8> = []
+    while bytes.len() < 4096 {
+        let b = p.read_at(bytes.len())
+        if b == 0 { break }
+        bytes.push(b)
+    }
+    std.bytes.Bytes.from_vec(move bytes).into_str_lossy()
+}
+
+/// Loads Npcap's library from its own folder, or the one WinPcap used to be in.
+pub fn Npcap.load(windows: str) -> Npcap needs { Library } fails { CaptureError } {
+    let library = Library.load(c_text("$windows\\System32\\Npcap\\wpcap.dll"), 0, LOAD_WITH_ALTERED_SEARCH_PATH)
+    if library == 0 {
+        library = Library.load(c_text("$windows\\System32\\wpcap.dll"), 0, LOAD_WITH_ALTERED_SEARCH_PATH)
+    }
+    if library == 0 { fail CaptureError { text: "Npcap isn't installed" } }
+    Npcap {
+        find_devices: find(library, "pcap_findalldevs")?,
+        free_devices: find(library, "pcap_freealldevs")?,
+        create: find(library, "pcap_create")?,
+        set_promiscuous: find(library, "pcap_set_promisc")?,
+        set_immediate: find(library, "pcap_set_immediate_mode")?,
+        set_timeout: find(library, "pcap_set_timeout")?,
+        set_buffer: find(library, "pcap_set_buffer_size")?,
+        activate: find(library, "pcap_activate")?,
+        set_nonblock: find(library, "pcap_setnonblock")?,
+        link: find(library, "pcap_datalink")?,
+        compile: find(library, "pcap_compile")?,
+        set_filter: find(library, "pcap_setfilter")?,
+        free_program: find(library, "pcap_freecode")?,
+        next: find(library, "pcap_next_ex")?,
+        error_text: find(library, "pcap_geterr")?,
+        close: find(library, "pcap_close")?,
+    }
+}
+
+priv fn find(library: u64, name: str) -> u64 needs { Library } fails { CaptureError } {
+    let address = Library.find(library, c_text(name))
+    if address == 0 { fail CaptureError { text: "this version of Npcap is too old, it has no $name" } }
+    address
+}
+
+/// The devices that are connected to a network.
+pub fn Npcap.devices(n: Npcap) -> Vec<Device> needs { Wpcap, std.Unsafe } fails { CaptureError } {
+    let error = [0u8; 256]
+    let first: u64 = 0
+    if Wpcap.find_devices(n.find_devices, mut first, mut error) != 0 {
+        fail CaptureError { text: from_c(error) }
+    }
+    let devices: Vec<Device> = []
+    let at = first
+    while at != 0 {
+        // struct pcap_if: next, name, description, addresses, flags
+        let fields = std.ffi.Ptr.from_raw<u64>(at)
+        let flags = std.ffi.Ptr.from_raw<u32>(at + 32).read()
+        if flags & LOOPBACK == 0 && flags & CONNECTION == CONNECTED && fields.read_at(3) != 0 {
+            devices.push(Device { name: text_at(fields.read_at(1)), description: text_at(fields.read_at(2)) })
+        }
+        at = fields.read()
+    }
+    if first != 0 { Wpcap.free(n.free_devices, first) }
+    devices
+}
+
+/// Starts capturing the game's traffic on a device.
+pub fn Npcap.open(n: Npcap, device: str) -> Capture needs { Wpcap, std.Unsafe } fails { CaptureError } {
+    let error = [0u8; 256]
+    let handle = Wpcap.create(n.create, c_text(device), mut error)
+    if handle == 0 { fail CaptureError { text: from_c(error) } }
+    let _ = Wpcap.set(n.set_promiscuous, handle, 1)
+    let _ = Wpcap.set(n.set_immediate, handle, 1)
+    let _ = Wpcap.set(n.set_timeout, handle, READ_TIMEOUT)
+    let _ = Wpcap.set(n.set_buffer, handle, BUFFER_BYTES)
+
+    // Above 0 are warnings
+    let works = Wpcap.get(n.activate, handle) >= 0
+    if works && Wpcap.set_nonblock(n.set_nonblock, handle, 1, mut error) != 0 {
+        Wpcap.free(n.close, handle)
+        fail CaptureError { text: from_c(error) }
+    }
+    let program = Program { length: 0, instructions: 0 }
+    if works && Wpcap.compile(n.compile, handle, mut program, c_text(FILTER), 1, NO_MASK) == 0 {
+        works = Wpcap.set_filter(n.set_filter, handle, mut program) == 0
+        Wpcap.free_program(n.free_program, mut program)
+    } else {
+        works = false
+    }
+    if !works {
+        let why = text_at(Wpcap.error_text(n.error_text, handle))
+        Wpcap.free(n.close, handle)
+        fail CaptureError { text: why }
+    }
+    Capture { handle, link: Wpcap.get(n.link, handle).to_u32() }
+}
+
+/// The next packet that has arrived, without waiting for one.
+pub fn Npcap.next(n: Npcap, c: Capture) -> Next needs { Wpcap, std.Unsafe } {
+    let header: u64 = 0
+    let data: u64 = 0
+    let got = Wpcap.next(n.next, c.handle, mut header, mut data)
+    if got == 0 { return .Nothing }
+    if got < 0 { return .Failed(text_at(Wpcap.error_text(n.error_text, c.handle))) }
+    // struct pcap_pkthdr: seconds, microseconds, captured length, length, 4 bytes each
+    let length = std.ffi.Ptr.from_raw<u32>(header).read_at(2).to_u64()
+    let from = std.ffi.Ptr.from_raw<u8>(data)
+    .Packet([from.read_at(i) for i in 0..length])
+}
+
+pub fn Npcap.close(n: Npcap, c: Capture) needs { Wpcap } { Wpcap.free(n.close, c.handle)
+}

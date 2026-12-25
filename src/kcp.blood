@@ -1,0 +1,138 @@
+/// The receiving half of KCP, which the game sends its commands over: puts segments back in order
+/// and joins the ones a command was split into.
+///
+/// It only watches, so a segment the capture missed can't be asked for again: everything after it
+/// waits, until the game itself sends it again.
+namespace rqa
+
+/// Conversation, token (the game's own addition), command, fragment, window, time, number,
+/// unacknowledged, length.
+priv const SEGMENT_HEADER: u64 = 28
+/// KCP's own header, without the token. A packet has to be longer than this.
+pub const KCP_OVERHEAD: u64 = 24
+/// How far ahead of the next expected segment one is kept, in segments.
+priv const WINDOW: u32 = 1024
+
+priv const PUSH: u8 = 81
+/// Acknowledgements and window sizes, which carry no data.
+priv const LAST_COMMAND: u8 = 84
+
+@derive(Copy, Eq, Show)
+pub enum KcpError {
+    HeaderTooShort,
+    SegmentCutOff,
+    WrongConversation,
+    UnknownCommand(u8),
+}
+
+pub fn KcpError.text(e: KcpError) -> str {
+    match e {
+        .HeaderTooShort => "the kcp header is cut off",
+        .SegmentCutOff => "a kcp segment is cut off",
+        .WrongConversation => "the kcp packet belongs to another conversation",
+        .UnknownCommand(c) => "unknown kcp command $c",
+    }
+}
+
+priv struct Segment {
+    number: u32
+    /// How many more segments the message has after this one
+    left: u8
+    data: Vec<u8>
+}
+
+pub struct Kcp {
+    conv: u32
+    priv next: u32 = 0
+    /// Arrived before the ones they follow. The next in line is last
+    priv early: Vec<Segment> = []
+    /// Up to the next message's end, once it's all here
+    priv ready: Vec<Segment> = []
+}
+
+/// How far `a` is after `b`, negative when it's before. Segment numbers wrap around.
+@overflow(wrap)
+priv fn distance(a: u32, b: u32) -> i32 { (a - b).to_i32() }
+
+@overflow(wrap)
+priv fn after(n: u32) -> u32 { n + 1 }
+
+priv fn le32(d: [u8], at: u64) -> u32 { be32(d, at).swap_bytes() }
+
+/// The conversation a KCP packet belongs to.
+pub fn conversation_of(d: [u8]) -> u32 fails { KcpError } {
+    if d.len() <= KCP_OVERHEAD { fail .HeaderTooShort }
+    le32(d, 0)
+}
+
+/// Takes in a packet and returns the messages it completes, each sent once.
+pub fn Kcp.receive(mut k: Kcp, d: [u8]) -> Vec<Vec<u8>> fails { KcpError } {
+    // A packet that's damaged anywhere isn't used at all
+    let at: u64 = 0
+    while at < d.len() {
+        if d.len() - at < SEGMENT_HEADER { fail .SegmentCutOff }
+        let length = le32(d, at + 24).to_u64()
+        if d.len() - at - SEGMENT_HEADER < length { fail .SegmentCutOff }
+        at += SEGMENT_HEADER + length
+    }
+
+    at = 0
+    while at < d.len() {
+        let length = le32(d, at + 24).to_u64()
+        let data = at + SEGMENT_HEADER
+        if le32(d, at) != k.conv { fail .WrongConversation }
+        let command = d[at + 8]
+        if command < PUSH || command > LAST_COMMAND { fail .UnknownCommand(command) }
+        if command == PUSH {
+            k.take_in(le32(d, at + 16), d[at + 9], d[data..data + length])
+        }
+        at = data + length
+    }
+    k.messages()
+}
+
+priv fn Kcp.take_in(mut k: Kcp, number: u32, left: u8, data: [u8]) {
+    let ahead = distance(number, k.next)
+    if ahead < 0 || ahead >= WINDOW.to_i32() { return }
+    let place: u64 = 0
+    while place < k.early.len() {
+        let gap = distance(number, k.early[place].number)
+        if gap == 0 { return }
+        if gap > 0 { break }
+        place += 1
+    }
+    k.early.insert(place, Segment { number, left, data: data.to_vec() }) catch { std.NotFound => return }
+    k.advance()
+}
+
+/// Moves the segments that are next in line to the ready ones.
+priv fn Kcp.advance(mut k: Kcp) {
+    while k.ready.len() < WINDOW.to_u64() && !k.early.is_empty() && k.early[k.early.len() - 1].number == k.next {
+        let .Some(segment) = k.early.try_pop() else { break }
+        k.ready.push(move segment)
+        k.next = after(k.next)
+    }
+}
+
+/// The complete messages at the front of the ready segments.
+priv fn Kcp.messages(mut k: Kcp) -> Vec<Vec<u8>> {
+    let messages: Vec<Vec<u8>> = []
+    let used: u64 = 0
+    while used < k.ready.len() {
+        let count = k.ready[used].left.to_u64() + 1
+        if k.ready.len() - used < count { break }
+        let message: Vec<u8> = []
+        while used < k.ready.len() {
+            let last = k.ready[used].left == 0
+            message.append_copy(k.ready[used].data)
+            used += 1
+            if last { break }
+        }
+        messages.push(move message)
+    }
+    if used > 0 {
+        k.ready.drop_front(used)
+        k.advance()
+    }
+    messages
+}

@@ -1,0 +1,197 @@
+/// Warp history: every pull an account made, kept in a local database and brought up to date from
+/// three sources.
+///
+/// - Live: the capture sees each pull as it happens. The packets don't carry the pull's id, so a live
+///   pull is kept by the account's warp request counter until the game's history has it.
+/// - The game's history (api.blood): what the in-game warp history shows, fetched with the authkey the
+///   game asks for when that page opens. It lags behind by up to an hour and only reaches back about
+///   six months, but it has the ids, which reconcile.blood hands to the live pulls they belong to.
+/// - Star Rail Station backups (srs.blood): for history older than the game keeps.
+///
+/// store.blood holds it all, stats.blood works out pity and 50/50s, and service.blood runs it off the
+/// threads that capture and draw.
+///
+/// A pull's id is 19 digits: the UTC hour it was made in (Unix seconds plus 600, so it reads as
+/// HH:10:00), a 7 digit sequence shared with the other players on the server that starts over every
+/// hour, and the last two digits of the account's uid. The sequence makes ids sort in the order the
+/// pulls were made, and the pulls of one request are consecutive ([[ID_STEP]] apart).
+///
+/// Times are in Unix seconds throughout.
+namespace rqa.warps
+
+/// The warp types the game keeps separate pity for.
+@derive(Copy, Eq, Hash, Show)
+pub enum Pool { Standard, Departure, Character, LightCone, CollabCharacter, CollabLightCone }
+
+/// In the order the window lists them.
+pub const POOLS: [Pool; 6] = [
+    Pool.Character, Pool.LightCone, Pool.Standard, Pool.CollabCharacter, Pool.CollabLightCone, Pool.Departure,
+]
+
+/// Numbered as the game's history numbers them.
+pub fn Pool.from_gacha_type(gacha_type: u32) -> Option<Pool> {
+    match gacha_type {
+        1 => .Some(.Standard),
+        2 => .Some(.Departure),
+        11 => .Some(.Character),
+        12 => .Some(.LightCone),
+        21 => .Some(.CollabCharacter),
+        22 => .Some(.CollabLightCone),
+        _ => .None,
+    }
+}
+
+pub fn Pool.gacha_type(p: Pool) -> u32 {
+    match p {
+        .Standard => 1,
+        .Departure => 2,
+        .Character => 11,
+        .LightCone => 12,
+        .CollabCharacter => 21,
+        .CollabLightCone => 22,
+    }
+}
+
+/// Which pool a banner belongs to. Banner ids count up from a different thousand for each.
+pub fn Pool.from_gacha_id(gacha_id: u32) -> Option<Pool> {
+    if gacha_id == 1001 { return .Some(.Standard) }
+    if gacha_id == 4001 { return .Some(.Departure) }
+    match gacha_id / 1000 {
+        2 => .Some(.Character),
+        3 => .Some(.LightCone),
+        5 => .Some(.CollabCharacter),
+        6 => .Some(.CollabLightCone),
+        _ => .None,
+    }
+}
+
+pub fn Pool.label(p: Pool) -> str {
+    match p {
+        .Standard => "Stellar Warp",
+        .Departure => "Departure Warp",
+        .Character => "Character",
+        .LightCone => "Light Cone",
+        .CollabCharacter => "Collab Character",
+        .CollabLightCone => "Collab Light Cone",
+    }
+}
+
+/// The pull a 5 star is guaranteed by.
+pub fn Pool.hard_pity(p: Pool) -> u32 {
+    match p {
+        .LightCone | .CollabLightCone => 80,
+        .Departure => 50,
+        _ => 90,
+    }
+}
+
+/// The most warps an account ever gets on it. The Departure Warp goes away after its 50th.
+pub fn Pool.limit(p: Pool) -> Option<u32> { if p == .Departure { .Some(50) } else { .None } }
+
+/// Whether a 5 star can be the featured one or not.
+pub fn Pool.has_rate_up(p: Pool) -> bool { p != .Standard && p != .Departure }
+
+/// Collab warps are listed by a history of their own.
+pub fn Pool.is_collab(p: Pool) -> bool { p == .CollabCharacter || p == .CollabLightCone }
+
+/// Whether the pool's 5 stars are light cones rather than characters.
+pub fn Pool.is_light_cone(p: Pool) -> bool { p == .LightCone || p == .CollabLightCone }
+
+/// How many copies of a 5 star count: up to S5 for a light cone, E6 for a character.
+pub fn Pool.max_copies(p: Pool) -> u32 { if p.is_light_cone() { 5 } else { 7 } }
+
+/// What having `copies` of a 5 star (at least 1) is called: S1 for a light cone, E0 for a character.
+pub fn Pool.copy_level(p: Pool, copies: u32) -> str {
+    if p.is_light_cone() { return "S$copies" }
+    "E${if copies == 0 { 0 } else { copies - 1 }}"
+}
+
+/// The pass a warp on it costs.
+pub fn Pool.pass(p: Pool) -> u32 { if p.has_rate_up() { SPECIAL_PASS } else { PASS } }
+
+/// The pull a 4 star is guaranteed by, in every pool.
+pub const FOUR_STAR_PITY: u32 = 10
+
+/// Star Rail Pass, for the standard and departure warps.
+pub const PASS: u32 = 101
+/// Star Rail Special Pass, for the event warps.
+pub const SPECIAL_PASS: u32 = 102
+pub const STELLAR_JADE: u32 = 1
+/// Converts 1:1 to Stellar Jade.
+pub const ONEIRIC_SHARD: u32 = 3
+/// 20 buys a pass in the Starlight shop.
+pub const UNDYING_STARLIGHT: u32 = 252
+
+/// Where a pull is known from, as bits. A pull seen live and then in the history is both.
+/// The game's warp history.
+pub const FROM_API: u32 = 1
+/// A Star Rail Station backup.
+pub const FROM_SRS: u32 = 2
+/// The capture.
+pub const FROM_LIVE: u32 = 4
+/// A CSV the user imported.
+pub const FROM_CSV: u32 = 8
+
+/// One pull.
+@derive(Copy, Eq, Show)
+pub struct Pull {
+    /// The game's id for the pull, once known. A live pull gets it once the history has caught up
+    pub id: Option<i64>
+    pub uid: u32
+    pub pool: Pool
+    pub gacha_id: u32
+    pub item_id: u32
+    pub rarity: u32
+    /// When it was pulled
+    pub time: i64
+    /// The account's warp request counter, for pulls seen live. The game's history doesn't have it
+    pub request_no: Option<u32>
+    /// Where it came in its request, 0 for a single pull
+    pub batch_index: u32
+    pub sources: u32
+    /// Its row in the database, which stays the same once the history gives a live pull its id.
+    /// Corrections to the pity are pinned to it. None for a pull that isn't kept yet
+    pub row: Option<i64>
+}
+
+/// Whether `a` was pulled before `b`. Known ids sort among themselves, pulls without one by when they
+/// were seen, after any pull with an id from the same second.
+pub fn Pull.is_before(a: Pull, b: Pull) -> bool {
+    if a.time != b.time { return a.time < b.time }
+    let ids = (a.id ?? std.i64.MAX, b.id ?? std.i64.MAX)
+    if ids.0 != ids.1 { return ids.0 < ids.1 }
+    let requests = (a.request_no ?? std.u32.MAX, b.request_no ?? std.u32.MAX)
+    if requests.0 != requests.1 { return requests.0 < requests.1 }
+    a.batch_index < b.batch_index
+}
+
+/// The pulls of a pool in the order they were made, as indices.
+pub fn in_order(pulls: [Pull], pool: Pool) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..pulls.len() if pulls[i].pool == pool]
+    order.sort_by({ a, b =>
+        if pulls[a].is_before(pulls[b]) { .Less } else if pulls[b].is_before(pulls[a]) { .Greater } else { .Equal }
+    })
+    order
+}
+
+/// How far apart consecutive pull ids are: the sequence sits above the uid's two digits.
+pub const ID_STEP: i64 = 100
+
+/// The part of a pull id that tells whose it is: the last two digits, the account uid's last two.
+pub fn id_suffix(id: i64) -> i64 {
+    let r = id % ID_STEP
+    if r < 0 { r + ID_STEP } else { r }
+}
+
+/// Mainland China accounts start with 1, 2 or 5 and use their own servers.
+pub fn is_mainland(uid: u32) -> bool {
+    let first = uid
+    while first >= 10 { first = first / 10 }
+    first == 1 || first == 2 || first == 5
+}
+
+/// Whether the pull id can be the account's.
+pub fn owns(uid: u32, id: i64) -> bool { id_suffix(id) == uid.to_i64() % ID_STEP }
+
+/// The start of the UTC hour `time` is in.
+pub fn hour_of(time: i64) -> i64 { std.i64.div_floor(time, 3600) * 3600 }

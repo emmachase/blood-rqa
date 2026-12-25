@@ -1,0 +1,591 @@
+/// The entropy coder everything in a JPEG XL file goes through: ANS or prefix codes, with
+/// numbers split into a coded token and plain bits, and optionally copies of earlier numbers.
+namespace rqa.jxl
+
+/// How a token becomes a number: tokens under `split` are it, the others say how many plain bits
+/// follow and hold the number's top and bottom bits themselves.
+@derive(Copy)
+priv struct IntConfig { split_exp: u32, msb: u32, lsb: u32 }
+
+priv fn IntConfig.read(mut b: Bits, log_alphabet: u32) -> IntConfig fails { JxlError } {
+    let split_exp = b.read(bits_for(log_alphabet.to_u64() + 1))
+    if split_exp == log_alphabet { return IntConfig { split_exp, msb: 0, lsb: 0 } }
+    if split_exp > log_alphabet { fail .Broken("a number's layout") }
+    let msb = b.read(bits_for(split_exp.to_u64() + 1))
+    if msb > split_exp { fail .Broken("a number's layout") }
+    let lsb = b.read(bits_for((split_exp - msb).to_u64() + 1))
+    if msb + lsb > split_exp { fail .Broken("a number's layout") }
+    IntConfig { split_exp, msb, lsb }
+}
+
+/// A set of distributions, and which one each context uses. It doesn't change while reading, so
+/// sections read at the same time share it; what does is in `Stream`.
+pub struct Code {
+    /// Which distribution a context has. With copies, the last is for their distances
+    clusters: Vec<u8>
+    priv configs: Vec<IntConfig>
+    priv prefix: bool
+    /// ANS: `1 << log_alphabet` buckets for each distribution
+    priv log_alphabet: u32
+    priv buckets: Vec<u64>
+    /// Prefix codes: each one's table, where it starts, and how many bits index it
+    priv codes: Vec<u32>
+    priv starts: Vec<u64>
+    priv widths: Vec<u64>
+    /// The only symbol a distribution has, or -1
+    priv only: Vec<i32>
+    priv copies: bool
+    priv min_symbol: u32
+    priv min_length: u32
+    priv length_config: IntConfig
+}
+
+/// Where the reading of one section is.
+pub struct Stream {
+    priv state: u32 = 0
+    /// The numbers read so far, the last 2^20 of them, when copies are on
+    priv window: Vec<u32> = []
+    priv left: u32 = 0
+    priv from: u64 = 0
+    priv done: u64 = 0
+}
+
+priv const WINDOW: u64 = 0x100000
+/// What an ANS state ends up as when nothing went wrong
+priv const ANS_END: u32 = 0x130000
+
+pub fn Code.read(mut b: Bits, contexts: u64) -> Code fails { JxlError } {
+    read_code(mut b, contexts, true)?
+}
+
+priv fn read_code(mut b: Bits, contexts: u64, may_copy: bool) -> Code fails { JxlError } {
+    let copies = b.flag()
+    if copies && !may_copy { fail .Broken("copies where there can't be any") }
+    let min_symbol: u32 = 0
+    let min_length: u32 = 0
+    let length_config = IntConfig { split_exp: 0, msb: 0, lsb: 0 }
+    if copies {
+        min_symbol = b.pick([Way { base: 224 }, Way { base: 512 }, Way { base: 4096 }, Way { base: 8, bits: 15 }])
+        min_length = b.pick([Way { base: 3 }, Way { base: 4 }, Way { base: 5, bits: 2 }, Way { base: 9, bits: 8 }])
+        length_config = IntConfig.read(mut b, 8)?
+    }
+    let clusters = read_clusters(mut b, if copies { contexts + 1 } else { contexts })?
+    let count: u64 = 0
+    for c in clusters { count = std.num.max(count, c.to_u64() + 1) }
+
+    let prefix = b.flag()
+    let log_alphabet = if prefix { 15u32 } else { b.read(2) + 5 }
+    let configs: Vec<IntConfig> = []
+    for _ in 0..count { configs.push(IntConfig.read(mut b, log_alphabet)?) }
+
+    let code = Code {
+        clusters: move clusters, configs: move configs, prefix, log_alphabet,
+        buckets: [], codes: [], starts: [], widths: [], only: [],
+        copies, min_symbol, min_length, length_config,
+    }
+    if prefix {
+        let sizes: Vec<u64> = []
+        for _ in 0..count {
+            let size: u64 = 1
+            if b.flag() {
+                let n = b.read(4).to_u64()
+                size = 1 + (1u64 << n) + b.read(n).to_u64()
+            }
+            if size > 0x8000 { fail .Broken("an alphabet") }
+            sizes.push(size)
+        }
+        for size in sizes { code.add_prefix(mut b, size)? }
+    } else {
+        for _ in 0..count { code.add_ans(mut b)? }
+    }
+    b.check()?
+    move code
+}
+
+/// Which distribution each of `n` contexts uses.
+pub fn read_clusters(mut b: Bits, n: u64) -> Vec<u8> fails { JxlError } {
+    if n == 1 { return [0u8] }
+    let out = Vec.with_capacity<u8>(n)
+    if b.flag() {
+        let bits = b.read(2).to_u64()
+        for _ in 0..n { out.push(b.read(bits).to_u8()) }
+    } else {
+        let to_front = b.flag()
+        let code = read_code(mut b, 1, n > 2)?
+        let s = code.begin(mut b)
+        for _ in 0..n {
+            let v = code.number(mut b, mut s, 0)
+            if v > 255 { fail .Broken("a distribution's number") }
+            out.push(v.to_u8())
+        }
+        code.finish(s)?
+        if to_front {
+            let recent: Vec<u8> = []
+            for i in 0..256u64 { recent.push(i.to_u8()) }
+            for i in 0..n {
+                let at = out[i].to_u64()
+                let v = recent[at]
+                let k = at
+                while k > 0 {
+                    recent[k] = recent[k - 1]
+                    k -= 1
+                }
+                recent[0] = v
+                out[i] = v
+            }
+        }
+    }
+    b.check()?
+    let seen = Vec.filled(256, false)
+    let top: u64 = 0
+    for c in out {
+        seen[c.to_u64()] = true
+        top = std.num.max(top, c.to_u64())
+    }
+    for i in 0..top + 1 { if !seen[i] { fail .Broken("a distribution nothing uses") } }
+    move out
+}
+
+// ---- ANS ----------------------------------------------------------------------------------------
+
+/// A number up to 255.
+priv fn short(mut b: Bits) -> u64 {
+    if !b.flag() { return 0 }
+    let n = b.read(3).to_u64()
+    (1u64 << n) + b.read(n).to_u64()
+}
+
+/// How many bits a symbol's frequency has, 13 for a run of the one before.
+priv fn log_count(mut b: Bits) -> u64 {
+    match b.read(3) {
+        0 => 10,
+        1 => {
+            if b.flag() { return 4 }
+            if b.flag() { return 0 }
+            if b.flag() { return 11 }
+            if b.flag() { return 13 }
+            12
+        }
+        2 => 7,
+        3 => if b.flag() { 1 } else { 3 },
+        4 => 6,
+        5 => 8,
+        6 => 9,
+        _ => if b.flag() { 2 } else { 5 },
+    }
+}
+
+/// The symbols' frequencies, which add up to 4096.
+priv fn read_frequencies(mut b: Bits, table: u64) -> Vec<u32> fails { JxlError } {
+    let freq = Vec.filled(table, 0u32)
+    if b.flag() {
+        if b.flag() {
+            let v0 = short(mut b)
+            let v1 = short(mut b)
+            if v0 == v1 || std.num.max(v0, v1) >= table { fail .Broken("a distribution") }
+            let p = b.read(12)
+            freq[v0] = p
+            freq[v1] = 4096 - p
+        } else {
+            let v = short(mut b)
+            if v >= table { fail .Broken("a distribution") }
+            freq[v] = 4096
+        }
+        return move freq
+    }
+    if b.flag() {
+        let n = short(mut b) + 1
+        if n > table { fail .Broken("a distribution") }
+        for i in 0..n { freq[i] = (4096 / n).to_u32() + (if i < 4096 % n { 1u32 } else { 0u32 }) }
+        return move freq
+    }
+
+    let len: u64 = 0
+    while len < 3 && b.flag() { len += 1 }
+    let shift = b.read(len).to_i32() + (1i32 << len.to_i32()) - 1
+    if shift > 13 { fail .Broken("a distribution") }
+    let n = short(mut b) + 3
+    if n > table { fail .Broken("a distribution") }
+    // For each symbol its bits, or -1 where it repeats the one before
+    let logs = Vec.filled(n, 0i32)
+    let omit: u64 = std.u64.MAX
+    let most: i32 = -1
+    let i: u64 = 0
+    while i < n {
+        let log = log_count(mut b).to_i32()
+        if log == 13 {
+            let count = short(mut b) + 4
+            if i + count > n { fail .Broken("a distribution") }
+            for k in i..i + count { logs[k] = -1 }
+            i += count
+            continue
+        }
+        logs[i] = log
+        if log > most {
+            most = log
+            omit = i
+        }
+        i += 1
+    }
+    if omit == std.u64.MAX { fail .Broken("a distribution") }
+    if omit + 1 < n && logs[omit + 1] == -1 { fail .Broken("a distribution") }
+    let total: u32 = 0
+    let before: u32 = 0
+    for k in 0..n {
+        let log = logs[k]
+        if log == -1 {
+            freq[k] = before
+        } else if log == 0 || k == omit {
+            before = 0
+            continue
+        } else {
+            let zeros = log - 1
+            let v: u32 = 1
+            if zeros > 0 {
+                let bits = std.num.clamp(shift - ((12 - zeros) >> 1), 0, zeros)
+                v = (1u32 << zeros.to_u32()) + (b.read(bits.to_u64()) << (zeros - bits).to_u32())
+            }
+            freq[k] = v
+            before = v
+        }
+        total += freq[k]
+        if total > 4096 { fail .Broken("a distribution") }
+    }
+    freq[omit] = 4096 - total
+    move freq
+}
+
+/// Adds a distribution as an alias table. A bucket holds, from the lowest bit: the other symbol
+/// it's shared with (8), where that one's part starts (8), its own symbol's frequency (16), what
+/// to add to the offset in the other's part (16), and the two frequencies' difference (16).
+priv fn Code.add_ans(mut c: Code, mut b: Bits) fails { JxlError } {
+    let table = 1u64 << c.log_alphabet.to_u64()
+    let size = 4096u64 / table
+    let freq = read_frequencies(mut b, table)?
+    for i in 0..table {
+        if freq[i] == 4096 {
+            for k in 0..table {
+                let f = freq[k].to_u64()
+                c.buckets.push(i | (f << 16) | ((size * k) << 32) | ((f ^ 4096) << 48))
+            }
+            c.only.push(i.to_i32())
+            return
+        }
+    }
+    let cut: Vec<u64> = []
+    let other: Vec<u64> = []
+    let offset = Vec.filled(table, 0u64)
+    let under: Vec<u64> = []
+    let over: Vec<u64> = []
+    for i in 0..table {
+        let f = freq[i].to_u64()
+        cut.push(f)
+        other.push(i)
+        if f < size { under.push(i) } else if f > size { over.push(i) }
+    }
+    while over.len() > 0 && under.len() > 0 {
+        let o = over[over.len() - 1]
+        let u = under[under.len() - 1]
+        over.truncate(over.len() - 1)
+        under.truncate(under.len() - 1)
+        cut[o] = cut[o] - (size - cut[u])
+        other[u] = o
+        offset[u] = cut[o]
+        if cut[o] < size { under.push(o) } else if cut[o] > size { over.push(o) }
+    }
+    for i in 0..table {
+        let f = freq[i].to_u64()
+        if cut[i] == size {
+            c.buckets.push(i | (f << 16))
+        } else {
+            let o = other[i]
+            c.buckets.push(o | (cut[i] << 8) | (f << 16) | ((offset[i] - cut[i]) << 32) | ((f ^ freq[o].to_u64()) << 48))
+        }
+    }
+    c.only.push(-1)
+}
+
+// ---- prefix codes -------------------------------------------------------------------------------
+
+/// A prefix code's table: for every way the next bits can go, the symbol and its length.
+priv struct Prefix { table: Vec<u32>, width: u64, only: i32 = -1 }
+
+priv fn reverse(v: u64, bits: u64) -> u64 {
+    let out: u64 = 0
+    let rest = v
+    for _ in 0..bits {
+        out = (out << 1) | (rest & 1)
+        rest = rest >> 1
+    }
+    out
+}
+
+priv fn Prefix.of_lengths(lengths: [u8]) -> Prefix fails { JxlError } {
+    let width: u64 = 0
+    for l in lengths { width = std.num.max(width, l.to_u64()) }
+    let table = Vec.filled(1u64 << width, 0u32)
+    let code: u64 = 0
+    for len in 1..width + 1 {
+        for sym in 0..lengths.len() {
+            if lengths[sym].to_u64() != len { continue }
+            if code >= (1u64 << len) { fail .Broken("a prefix code") }
+            let at = reverse(code, len)
+            while at < table.len() {
+                table[at] = (sym.to_u32() << 8) | len.to_u32()
+                at += 1u64 << len
+            }
+            code += 1
+        }
+        if len < width { code = code << 1 }
+    }
+    if code != 1u64 << width { fail .Broken("a prefix code") }
+    Prefix { table: move table, width }
+}
+
+priv fn Prefix.single(sym: u64) -> Prefix {
+    Prefix { table: [sym.to_u32() << 8], width: 0, only: sym.to_i32() }
+}
+
+@inline
+priv fn Prefix.symbol(p: Prefix, mut b: Bits) -> u32 {
+    b.fill()
+    let e = p.table[b.peek(p.width)]
+    b.skip((e & 255).to_u64())
+    e >> 8
+}
+
+priv const LENGTH_ORDER: [u64; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+priv fn read_prefix(mut b: Bits, alphabet: u64) -> Prefix fails { JxlError } {
+    if alphabet == 1 { return Prefix.single(0) }
+    let skip = b.read(2).to_u64()
+    if skip == 1 {
+        // Up to four symbols, listed
+        let bits = bits_for(alphabet)
+        let n = b.read(2).to_u64() + 1
+        let syms: Vec<u64> = []
+        for _ in 0..n {
+            let s = b.read(bits).to_u64()
+            if s >= alphabet { fail .Broken("a prefix code") }
+            syms.push(s)
+        }
+        if n == 1 { return Prefix.single(syms[0]) }
+        let shape: [u8; 4] = if n == 2 { [1, 1, 0, 0] } else if n == 3 { [1, 2, 2, 0] } else if b.flag() { [1, 2, 3, 3] } else { [2, 2, 2, 2] }
+        let lengths = Vec.filled(alphabet, 0u8)
+        for i in 0..n { lengths[syms[i]] = shape[i] }
+        return Prefix.of_lengths(lengths)?
+    }
+
+    let code_lengths = Vec.filled(18, 0u8)
+    let space: u64 = 0
+    let used: u64 = 0
+    let last: u64 = 0
+    for i in skip..18 {
+        let len: u32 = match b.read(2) {
+            0 => 0,
+            1 => 4,
+            2 => 3,
+            _ => if !b.flag() { 2 } else if b.flag() { 5 } else { 1 },
+        }
+        if len == 0 { continue }
+        code_lengths[LENGTH_ORDER[i]] = len.to_u8()
+        used += 1
+        last = LENGTH_ORDER[i]
+        space += 32u64 >> len.to_u64()
+        if space >= 32 { break }
+    }
+    if used != 1 && space != 32 { fail .Broken("a prefix code") }
+    let meta = if used == 1 { Prefix.single(last) } else { Prefix.of_lengths(code_lengths)? }
+
+    let lengths = Vec.filled(alphabet, 0u8)
+    let room: u64 = 0
+    let previous: u32 = 8
+    let nonzero: u8 = 8
+    let run: u64 = 0
+    let i: u64 = 0
+    while i < alphabet && room < 0x8000 {
+        let sym = meta.symbol(mut b)
+        if sym < 16 {
+            lengths[i] = sym.to_u8()
+            i += 1
+            if sym != 0 {
+                nonzero = sym.to_u8()
+                room += 0x8000u64 >> sym.to_u64()
+            }
+        } else {
+            // A run of the last length, or of zeros. Another right after makes it longer
+            let bits: u64 = if sym == 16 { 2 } else { 3 }
+            let count = b.read(bits).to_u64() + 3
+            if previous == sym {
+                count += (run - 2) * (1u64 << bits) - run
+                run += count
+            } else {
+                run = count
+            }
+            if i + count > alphabet { fail .Broken("a prefix code") }
+            if sym == 16 {
+                for k in i..i + count { lengths[k] = nonzero }
+                room += count * (0x8000u64 >> nonzero.to_u64())
+            }
+            i += count
+        }
+        previous = sym
+    }
+    if room != 0x8000 { fail .Broken("a prefix code") }
+    Prefix.of_lengths(lengths)?
+}
+
+priv fn Code.add_prefix(mut c: Code, mut b: Bits, alphabet: u64) fails { JxlError } {
+    let p = read_prefix(mut b, alphabet)?
+    c.starts.push(c.codes.len())
+    c.widths.push(p.width)
+    c.only.push(p.only)
+    for e in p.table { c.codes.push(e) }
+}
+
+// ---- reading ------------------------------------------------------------------------------------
+
+/// Starts a section.
+pub fn Code.begin(c: Code, mut b: Bits) -> Stream {
+    let s = Stream {}
+    if !c.prefix { s.state = b.read(32) }
+    move s
+}
+
+/// Ends it, with a check that it was read right.
+pub fn Code.finish(c: Code, s: Stream) fails { JxlError } {
+    if !c.prefix && s.state != ANS_END { fail .Broken("the end of a section") }
+}
+
+/// The next symbol. At least 32 of the bits it leaves ready are unread.
+@inline(always) @overflow(wrap)
+priv fn Code.symbol(c: Code, mut b: Bits, mut s: Stream, cluster: u64) -> u32 {
+    b.fill()
+    if c.prefix {
+        let e = c.codes[c.starts[cluster] + b.peek(c.widths[cluster])]
+        b.skip((e & 255).to_u64())
+        return e >> 8
+    }
+    let log_size = 12 - c.log_alphabet.to_u64()
+    let at = (s.state & 0xfff).to_u64()
+    let i = at >> log_size
+    let pos = at & ((1u64 << log_size) - 1)
+    let bucket = c.buckets[(cluster << c.log_alphabet.to_u64()) + i]
+    let aliased = pos >= ((bucket >> 8) & 255)
+    let more = if aliased { bucket } else { 0u64 }
+    let freq = ((bucket >> 16) & 0xffff) ^ (more >> 48)
+    let next = (s.state >> 12).to_u64() * freq + ((more >> 32) & 0xffff) + pos
+    if next < 0x10000 {
+        s.state = ((next << 16) | b.peek(16)).to_u32()
+        b.skip(16)
+    } else {
+        s.state = next.to_u32()
+    }
+    if aliased { (bucket & 255).to_u32() } else { i.to_u32() }
+}
+
+/// The number a token stands for.
+@inline(always) @overflow(wrap)
+priv fn IntConfig.number(f: IntConfig, mut b: Bits, token: u32) -> u32 {
+    let split = 1u32 << f.split_exp
+    if token < split { return token }
+    let inner = f.msb + f.lsb
+    let n = ((f.split_exp - inner + ((token - split) >> inner)) & 31).to_u64()
+    let rest = b.peek(n)
+    b.skip(n)
+    let low = (token & ((1u32 << f.lsb) - 1)).to_u64()
+    let high = (((token >> f.lsb) & ((1u32 << f.msb) - 1)) | (1u32 << f.msb)).to_u64()
+    ((((high << n) | rest) << f.lsb.to_u64()) | low).to_u32()
+}
+
+/// The next number for a context.
+pub fn Code.number(c: Code, mut b: Bits, mut s: Stream, context: u64) -> u32 {
+    c.next(mut b, mut s, c.clusters[context].to_u64(), 0)
+}
+
+/// The next number from a distribution. `row` is how wide the picture being read is, for the
+/// copies' distances, or 0 when it isn't one.
+@inline(always)
+pub fn Code.next(c: Code, mut b: Bits, mut s: Stream, cluster: u64, row: u64) -> u32 {
+    if c.copies { return c.next_or_copy(mut b, mut s, cluster, row) }
+    let token = c.symbol(mut b, mut s, cluster)
+    c.configs[cluster].number(mut b, token)
+}
+
+/// The one value a distribution always gives without reading anything, or -1.
+pub fn Code.constant(c: Code, cluster: u64) -> i32 {
+    if c.copies { return -1 }
+    let v = c.only[cluster]
+    if v >= 0 && v.to_u32() < (1u32 << c.configs[cluster].split_exp) { v } else { -1 }
+}
+
+@overflow(wrap)
+priv fn Code.next_or_copy(c: Code, mut b: Bits, mut s: Stream, cluster: u64, row: u64) -> u32 {
+    let v: u32 = 0
+    if s.left == 0 {
+        let token = c.symbol(mut b, mut s, cluster)
+        if token < c.min_symbol {
+            v = c.configs[cluster].number(mut b, token)
+        } else {
+            s.left = c.length_config.number(mut b, token - c.min_symbol) + c.min_length
+            let distances = c.clusters[c.clusters.len() - 1].to_u64()
+            let far = c.symbol(mut b, mut s, distances)
+            let d = c.configs[distances].number(mut b, far).to_u64()
+            if row != 0 {
+                if d < 120 {
+                    let near = NEAR[d * 2].to_i64() + row.to_i64() * NEAR[d * 2 + 1].to_i64()
+                    d = std.num.max(near - 1, 0).to_u64()
+                } else {
+                    d -= 120
+                }
+            }
+            s.from = s.done - std.num.min(std.num.min(d, WINDOW - 1) + 1, s.done)
+        }
+    }
+    if s.left > 0 {
+        // Copying from before the start gives zeros
+        let at = s.from & (WINDOW - 1)
+        v = if at < s.window.len() { s.window[at] } else { 0 }
+        s.from += 1
+        s.left -= 1
+    }
+    let to = s.done & (WINDOW - 1)
+    if to < s.window.len() { s.window[to] = v } else { s.window.push(v) }
+    s.done += 1
+    v
+}
+
+/// The first 120 copy distances, as steps across and rows up.
+priv const NEAR: [i8; 240] = [
+    0, 1, 1, 0, 1, 1, -1, 1, 0, 2, 2, 0, 1, 2, -1, 2, 2, 1, -2, 1,
+    2, 2, -2, 2, 0, 3, 3, 0, 1, 3, -1, 3, 3, 1, -3, 1, 2, 3, -2, 3,
+    3, 2, -3, 2, 0, 4, 4, 0, 1, 4, -1, 4, 4, 1, -4, 1, 3, 3, -3, 3,
+    2, 4, -2, 4, 4, 2, -4, 2, 0, 5, 3, 4, -3, 4, 4, 3, -4, 3, 5, 0,
+    1, 5, -1, 5, 5, 1, -5, 1, 2, 5, -2, 5, 5, 2, -5, 2, 4, 4, -4, 4,
+    3, 5, -3, 5, 5, 3, -5, 3, 0, 6, 6, 0, 1, 6, -1, 6, 6, 1, -6, 1,
+    2, 6, -2, 6, 6, 2, -6, 2, 4, 5, -4, 5, 5, 4, -5, 4, 3, 6, -3, 6,
+    6, 3, -6, 3, 0, 7, 7, 0, 1, 7, -1, 7, 5, 5, -5, 5, 7, 1, -7, 1,
+    4, 6, -4, 6, 6, 4, -6, 4, 2, 7, -2, 7, 7, 2, -7, 2, 3, 7, -3, 7,
+    7, 3, -7, 3, 5, 6, -5, 6, 6, 5, -6, 5, 8, 0, 4, 7, -4, 7, 7, 4,
+    -7, 4, 8, 1, 8, 2, 6, 6, -6, 6, 8, 3, 5, 7, -5, 7, 7, 5, -7, 5,
+    8, 4, 6, 7, -6, 7, 7, 6, -7, 6, 8, 5, 7, 7, -7, 7, 8, 6, 8, 7,
+]
+
+/// An order of `size` things, whose first `skip` stay put.
+pub fn read_order(c: Code, mut b: Bits, mut s: Stream, size: u64, skip: u64) -> Vec<u64> fails { JxlError } {
+    let end = c.number(mut b, mut s, order_context(size)).to_u64()
+    if end > size - skip { fail .Broken("an order") }
+    let rest: Vec<u64> = []
+    for i in skip..size { rest.push(i) }
+    let out: Vec<u64> = []
+    for i in 0..skip { out.push(i) }
+    let before: u64 = 0
+    for _ in 0..end {
+        before = c.number(mut b, mut s, order_context(before)).to_u64()
+        if rest.try_remove(before) is .Some(v) { out.push(v) } else { fail .Broken("an order") }
+    }
+    for v in rest { out.push(v) }
+    move out
+}
+
+priv fn order_context(x: u64) -> u64 { std.num.min(bits_for(x + 1), 7) }

@@ -1,0 +1,198 @@
+/// Writes what the archiver exports and sends as JSON.
+namespace rqa
+
+/// Writes JSON the way serde_json does: its pretty printer, or without any spaces.
+struct Json {
+    out: std.bytes.Bytes
+    pretty: bool
+    depth: u64
+    /// Nothing has been written in the innermost list or object
+    fresh: bool
+}
+
+fn Json.new(pretty: bool) -> Json { Json { out: std.bytes.Bytes.new(), pretty, depth: 0, fresh: true } }
+
+priv fn Json.line(mut j: Json) {
+    if !j.pretty { return }
+    j.out.push_byte('\n')
+    for _ in 0..j.depth { j.out.push_str("  ") }
+}
+
+fn Json.open(mut j: Json, bracket: u8) {
+    j.out.push_byte(bracket)
+    j.depth += 1
+    j.fresh = true
+}
+
+fn Json.close(mut j: Json, bracket: u8) {
+    j.depth -= 1
+    if !j.fresh { j.line() }
+    j.out.push_byte(bracket)
+    j.fresh = false
+}
+
+/// Starts the next value of a list.
+fn Json.item(mut j: Json) {
+    if !j.fresh { j.out.push_byte(',') }
+    j.fresh = false
+    j.line()
+}
+
+fn Json.key(mut j: Json, key: str) {
+    j.item()
+    std.json.push_str(mut j.out, key)
+    j.out.push_str(if j.pretty { ": " } else { ":" })
+}
+
+fn Json.str(mut j: Json, key: str, value: str) {
+    j.key(key)
+    std.json.push_str(mut j.out, value)
+}
+
+fn Json.number(mut j: Json, key: str, value: u32) {
+    j.key(key)
+    j.out.push_str("$value")
+}
+
+/// Ids are strings in this format.
+fn Json.id(mut j: Json, key: str, value: u32) { j.str(key, "$value") }
+
+/// Who has an item, empty for nobody.
+fn Json.location(mut j: Json, value: u32) { j.str("location", if value == 0 { "" } else { "$value" }) }
+
+fn Json.bool(mut j: Json, key: str, value: bool) {
+    j.key(key)
+    j.out.push_str(if value { "true" } else { "false" })
+}
+
+fn Json.numbers(mut j: Json, key: str, values: [u32]) {
+    j.key(key)
+    j.open('[')
+    for v in values {
+        j.item()
+        j.out.push_str("$v")
+    }
+    j.close(']')
+}
+
+/// Ids in a list are strings too.
+fn Json.ids(mut j: Json, key: str, values: [u32]) {
+    j.key(key)
+    j.id_list(values)
+}
+
+fn Json.id_list(mut j: Json, values: [u32]) {
+    j.open('[')
+    for v in values {
+        j.item()
+        std.json.push_str(mut j.out, "$v")
+    }
+    j.close(']')
+}
+
+fn Json.funds(mut j: Json, funds: Funds) {
+    j.open('{')
+    j.number("stellar_jade", funds.stellar_jade)
+    j.number("oneric_shards", funds.oneiric_shards)
+    j.close('}')
+}
+
+fn Json.substats(mut j: Json, key: str, substats: [Substat]) {
+    j.key(key)
+    j.open('[')
+    for s in substats {
+        j.item()
+        j.open('{')
+        j.str("key", s.key)
+        j.key("value")
+        let value = [0u8; 40]
+        let end: u64 = 0
+        std.json.put_f32(mut value, mut end, s.value)
+        j.out.push_bytes(value[0..end])
+        j.number("count", s.count)
+        j.number("step", s.step)
+        j.close('}')
+    }
+    j.close(']')
+}
+
+fn Json.relic(mut j: Json, r: Relic) {
+    j.item()
+    j.open('{')
+    j.id("set_id", r.set_id)
+    j.str("name", r.name)
+    j.str("slot", r.slot)
+    j.number("rarity", r.rarity)
+    j.number("level", r.level)
+    j.str("mainstat", r.mainstat)
+    j.substats("substats", r.substats)
+    if r.reroll_substats is .Some(s) { j.substats("reroll_substats", s) }
+    if r.preview_substats is .Some(s) { j.substats("preview_substats", s) }
+    j.location(r.location)
+    j.bool("lock", r.lock)
+    j.bool("discard", r.discard)
+    j.id("_uid", r.uid)
+    j.close('}')
+}
+
+fn Json.light_cone(mut j: Json, l: LightCone) {
+    j.item()
+    j.open('{')
+    j.id("id", l.id)
+    j.str("name", l.name)
+    j.number("level", l.level)
+    j.number("ascension", l.ascension)
+    j.number("superimposition", l.superimposition)
+    j.location(l.location)
+    j.bool("lock", l.lock)
+    j.id("_uid", l.uid)
+    j.close('}')
+}
+
+fn Json.material(mut j: Json, m: Material) {
+    j.item()
+    j.open('{')
+    j.id("id", m.id)
+    j.str("name", m.name)
+    j.number("count", m.count)
+    j.close('}')
+}
+
+fn Json.character(mut j: Json, c: Character) {
+    j.item()
+    j.open('{')
+    j.id("id", c.id)
+    j.str("name", c.name)
+    j.str("path", c.path)
+    j.number("level", c.level)
+    j.number("ascension", c.ascension)
+    j.number("eidolon", c.eidolon)
+
+    j.key("skills")
+    j.open('{')
+    j.number("basic", c.skills.basic)
+    j.number("skill", c.skills.skill)
+    j.number("ult", c.skills.ult)
+    j.number("talent", c.skills.talent)
+    if c.skills.elation is .Some(level) { j.number("elation", level) }
+    j.close('}')
+
+    j.key("traces")
+    j.open('{')
+    for i in 0..c.traces.ability.len() { j.bool("ability_${i + 1}", c.traces.ability[i]) }
+    for i in 0..c.traces.stat.len() { j.bool("stat_${i + 1}", c.traces.stat[i]) }
+    j.bool("special", c.traces.special)
+    if c.traces.elation_debt { j.bool("elation_debt", true) }
+    j.close('}')
+
+    if c.memosprite.skill != 0 || c.memosprite.talent != 0 {
+        j.key("memosprite")
+        j.open('{')
+        j.number("skill", c.memosprite.skill)
+        j.number("talent", c.memosprite.talent)
+        j.close('}')
+    }
+    if c.affinitive_eidolons is .Some(ranks) { j.numbers("affinitive_eidolons", ranks) }
+    j.number("ability_version", c.ability_version)
+    j.close('}')
+}

@@ -1,0 +1,137 @@
+/// What the exporter makes of the game's items and characters.
+namespace rqa
+
+priv const MARCH_7TH: u32 = 1001
+/// March 7th on another path, whose level is March 7th's.
+priv const MARCH_7TH_HUNT: u32 = 1224
+
+priv fn relic(uid: u32) -> rqa.wire.Relic {
+    rqa.wire.Relic {
+        tid: 31011, main_affix_id: 1, level: 6, unique_id: uid,
+        sub_affix_list: [rqa.wire.RelicAffix { affix_id: 1, cnt: 2, step: 1 }],
+    }
+}
+
+priv fn on_path(id: u32) -> rqa.wire.AvatarPathData {
+    rqa.wire.AvatarPathData { avatar_id: id, rank: 2, skilltree_version: 1 }
+}
+
+test "a relic is converted" {
+    provide { std.Log.Null } {
+        let db = Database.load()
+        let converted = db.relic(relic(7))
+        assert converted is .Some(_)
+        if converted is .Some(r) {
+            assert r.uid == 7 && r.set_id == 101 && r.rarity == 2 && r.slot == "Head" && r.mainstat == "HP"
+            assert r.substats.len() == 1 && r.substats[0].key == "HP" && r.substats[0].count == 2
+            let base: f32 = 13.548016
+            let step: f32 = 1.693502
+            assert r.substats[0].value == 2.0 * base + step
+            assert r.reroll_substats is .None
+        }
+    }
+}
+
+test "an unknown main affix skips the relic, an unknown substat only itself" {
+    provide { std.Log.Null } {
+        let db = Database.load()
+        let odd = relic(1)
+        odd.main_affix_id = 98
+        assert db.relic(odd) is .None
+        let partly = relic(1)
+        partly.sub_affix_list[0].affix_id = 99
+        assert db.relic(partly) is .Some(r) && r.substats.is_empty()
+    }
+}
+
+test "every string in the game data has a name in the export" {
+    provide { std.Log.Null } {
+        let db = Database.load()
+        for line in rqa.data.RELICS.lines() {
+            let columns = std.text.split(line, "\t")
+            for affix in rqa.data.MAIN_AFFIXES.lines() {
+                let a = std.text.split(affix, "\t")
+                if a[0] != columns[3] { continue }
+                let r = rqa.wire.Relic {
+                    tid: std.text.parse_u64(columns[0])?.to_u32(), main_affix_id: std.text.parse_u64(a[1])?.to_u32(),
+                }
+                assert db.relic(r) is .Some(_)
+            }
+        }
+        for line in rqa.data.AVATARS.lines() {
+            assert db.character(on_path(std.text.parse_u64(std.text.split(line, "\t")[0])?.to_u32())) is .Some(_)
+        }
+    }
+}
+
+test "a character gets its level once its base avatar is known" {
+    provide { std.Log.Null } {
+        let db = Database.load()
+        let e = Exporter.new()
+        let _ = e.take_characters(db, [], [on_path(MARCH_7TH_HUNT)])
+        assert e.export() is .Some(before) && text(before).contains("\"level\": 0")
+        let _ = e.take_characters(db, [rqa.wire.Avatar { base_avatar_id: MARCH_7TH, level: 80, promotion: 6 }], [])
+        assert e.export() is .Some(after) && text(after).contains("\"level\": 80,\n      \"ascension\": 6,\n      \"eidolon\": 2")
+    }
+}
+
+test "a sync updates and deletes relics" {
+    provide { std.Log.Null } {
+        let db = Database.load()
+        let e = Exporter.new()
+        let events: Vec<Event> = []
+        e.sync(db, rqa.wire.PlayerSyncScNotify { relic_list: [relic(1), relic(2)] }, mut events)
+        let upgraded = relic(1)
+        upgraded.level = 9
+        e.sync(db, rqa.wire.PlayerSyncScNotify { relic_list: [move upgraded], del_relic_list: [2] }, mut events)
+        assert events.len() == 3 && events[2].message() is .Some(gone) && text(gone) == "{\"event\":\"DeleteRelics\",\"data\":[\"2\"]}"
+        assert e.export() is .Some(out) && text(out).contains("\"level\": 9") && !text(out).contains("\"_uid\": \"2\"")
+    }
+}
+
+test "the export has the shape the optimizer reads" {
+    provide { std.Log.Null } {
+        let e = Exporter.new()
+        assert e.export() is .None
+        e.uid = .Some(600000001)
+        assert e.export() is .Some(out) && text(out) == EMPTY_ACCOUNT
+    }
+}
+
+priv const EMPTY_ACCOUNT: str = r#"{
+  "source": "reliquary_archiver",
+  "build": "0.21.0",
+  "version": 4,
+  "metadata": {
+    "uid": 600000001,
+    "trailblazer": null
+  },
+  "gacha": {
+    "stellar_jade": 0,
+    "oneric_shards": 0
+  },
+  "materials": [],
+  "light_cones": [],
+  "relics": [],
+  "characters": [],
+  "recon_relics": []
+}"#
+
+priv fn text(bytes: [u8]) -> str { std.bytes.Bytes.from_vec(bytes.to_vec()).into_str_lossy() }
+
+test "an account that logs in again replaces its old connection" {
+    provide { std.Log.Null } {
+        let a = Accounts.new()
+        for (conv, uid) in [(1u32, 10u32), (2, 20), (3, 10)] {
+            let e = Exporter.new()
+            e.uid = .Some(uid)
+            a.exporters.insert(conv, move e)
+            a.logged_in(conv, uid)
+        }
+        assert !a.exporters.contains(1) && a.exporters.contains(2) && a.exporters.contains(3)
+        assert a.export() is .Some(out) && text(out).contains("\"uid\": 10,")
+        // Another account on the same connection takes it over
+        a.logged_in(3, 30)
+        assert a.connections.get_cloned(10) is .None && a.connections.get_cloned(30) == .Some(3)
+    }
+}

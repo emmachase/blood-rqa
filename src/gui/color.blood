@@ -1,0 +1,26 @@
+/// Colors, made in OKLCH like the rest of the look, and their codes.
+namespace rqa.gui
+
+/// A color by its lightness (0 to 1), chroma and hue in degrees.
+pub fn lch(l: f32, c: f32, degrees: f32) -> sp.Color { sp.oklch(l, c, degrees / 360.0) }
+
+/// `#rrggbb` as a color. None when it's anything else.
+pub fn from_hex(text: str) -> Option<sp.Color> {
+    if text.len() != 7 || text.byte(0) != '#' { return .None }
+    let all: u32 = 0
+    for i in 1..7u64 {
+        let c = text.byte(i)
+        let digit: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        all = all * 16 + digit.to_u32()
+    }
+    .Some(sp.rgb(all))
+}
+
+/// The color's code, without how opaque it is.
+pub fn hex(color: sp.Color) -> str { sp.color_hex(color, false) }
+
+test "color codes read back" {
+    let .Some(violet) = from_hex("#2a1f4d") else { assert false }
+    assert(hex(violet) == "#2a1f4d")
+    assert(from_hex("2a1f4d") is .None && from_hex("#2a1f4g") is .None && from_hex("") is .None)
+}

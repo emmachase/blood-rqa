@@ -1,0 +1,244 @@
+/// The settings' preview of where the background sits: the window drawn small, with the image placed in it, and
+/// what pressing and dragging on it does to the placement.
+namespace rqa.gui
+
+/// How far an arrow key moves the image, as a share of the window
+priv const POINT_STEP: f32 = 0.05
+/// How much of the image the preview shows past the window's edges, as a share of the window's longer side
+priv const MARGIN: f32 = 0.15
+/// The shortest and tallest the preview stands
+priv const SHORTEST: f32 = 200.0
+priv const TALLEST: f32 = 300.0
+/// How near a press has to be to the pin or the frame's corner to take it, in points
+priv const REACH: f32 = 14.0
+
+/// The preview of where the image sits: the window drawn small, with the image placed in it and what fills around
+/// it, and the rest of the image dim past its edges.
+@derive(Copy)
+pub struct Trial {
+    pub size: sp.Vec2
+    /// Preview points to a window point
+    pub k: f32
+    /// The window's own size
+    real: sp.Vec2
+    /// The image's own size, in points
+    own: sp.Vec2
+}
+
+/// A preview `room` wide of a window `real` large, for an image `own` large.
+pub fn Trial.new(room: f32, real: sp.Vec2, own: sp.Vec2) -> Trial {
+    let margin = std.f32.max(real.x, real.y) * MARGIN
+    let (wide, high) = (real.x + 2.0 * margin, real.y + 2.0 * margin)
+    let height = std.f32.clamp(room * high / wide, SHORTEST, TALLEST)
+    Trial { size: sp.vec2(room, height), k: std.f32.min(room / wide, height / high), real, own }
+}
+
+/// The window the preview shows: the one tried, else the window's own.
+pub fn Trial.window(p: Trial, a: App) -> sp.Vec2 { a.background.trial ?? p.real }
+
+/// Where the image goes in that window, in its points.
+pub fn Trial.rect(p: Trial, a: App) -> sp.Rect {
+    let s = a.settings
+    place(s.image_fit, s.background_zoom, p.own, p.window(a), s.background_anchor, s.background_target)
+}
+
+/// Where the pin is, 0 to 1 across and down the window.
+pub fn Trial.pin(_p: Trial, a: App) -> sp.Vec2 { a.settings.background_target ?? a.settings.background_anchor }
+
+/// Where a window has its top left drawn: in the middle of the preview, so a size tried grows and shrinks about
+/// it.
+pub fn Trial.origin(p: Trial, window: sp.Vec2) -> sp.Vec2 { sp.vec2((p.size.x - window.x * p.k) / 2.0, (p.size.y - window.y * p.k) / 2.0) }
+
+/// A point on the preview, in a window's points.
+priv fn Trial.in_window(p: Trial, window: sp.Vec2, at: sp.Vec2) -> sp.Vec2 {
+    let from = p.origin(window)
+    sp.vec2((at.x - from.x) / p.k, (at.y - from.y) / p.k)
+}
+
+/// A point in a window, on the preview.
+priv fn Trial.on_stage(p: Trial, window: sp.Vec2, at: sp.Vec2) -> sp.Vec2 {
+    let from = p.origin(window)
+    sp.vec2(from.x + at.x * p.k, from.y + at.y * p.k)
+}
+
+priv fn Trial.near(p: Trial, window: sp.Vec2, point: sp.Vec2, at: sp.Vec2) -> bool {
+    let on = p.on_stage(window, point)
+    std.f32.hypot(on.x - at.x, on.y - at.y) <= REACH
+}
+
+/// What a press at `at` on the preview takes: the pin, the frame's corner, else the image.
+pub fn Trial.grab_at(p: Trial, a: App, at: sp.Vec2) -> Grab {
+    let window = p.window(a)
+    let pin = p.pin(a)
+    let r = p.rect(a)
+    if p.near(window, sp.vec2(pin.x * window.x, pin.y * window.y), at) { return .Pin { from: sp.vec2(r.x, r.y), out: .None } }
+    if p.near(window, window, at) { return .Resize }
+    .Pan(sp.vec2(r.x, r.y))
+}
+
+/// Where the pointer is in a drag on the preview.
+@derive(Copy)
+pub struct Pull { pub at: sp.Vec2, pub from: sp.Vec2, pub over: bool }
+
+/// A drag on the preview moves what the press took, and once it's over lets go of it.
+pub fn Trial.pull(p: Trial, mut a: App, d: Pull) {
+    if a.background.grab is .None { a.background.grab = .Some(p.grab_at(a, d.from)) }
+    match a.background.grab {
+        .Some(.Pan(from)) => p.pan(mut a, sp.vec2(from.x + (d.at.x - d.from.x) / p.k, from.y + (d.at.y - d.from.y) / p.k))
+        .Some(.Pin { from, .. }) => {
+            let out = p.repin(mut a, from, d.at, d.over)
+            a.background.grab = .Some(.Pin { from, out })
+        }
+        .Some(.Resize) => p.resize(mut a, d.at)
+        .None => {}
+    }
+    if d.over { a.background.grab = .None }
+}
+
+/// Moves the image a step (-1, 0 or 1 across and down), as an arrow key does.
+pub fn Trial.nudge(p: Trial, mut a: App, by: sp.Vec2) {
+    let window = p.window(a)
+    let r = p.rect(a)
+    p.pan(mut a, sp.vec2(r.x + by.x * POINT_STEP * window.x, r.y + by.y * POINT_STEP * window.y))
+}
+
+/// Puts the image `to` from the window's top left, as near as it goes. With the pin where its point is in the
+/// image, the point moves; with a pin of its own, the pin moves with the image.
+priv fn Trial.pan(p: Trial, mut a: App, to: sp.Vec2) {
+    let window = p.window(a)
+    let r = p.rect(a)
+    let anchor = a.settings.background_anchor
+    if a.settings.background_target is .Some(_) {
+        a.set_background_target(.Some(sp.vec2(std.f32.clamp((to.x + anchor.x * r.w) / window.x, 0.0, 1.0), std.f32.clamp((to.y + anchor.y * r.h) / window.y, 0.0, 1.0))))
+    } else {
+        a.set_background_anchor(follow(anchor, to, window, sp.vec2(r.w, r.h)))
+    }
+}
+
+/// Along one side: where a pin let go at `at` goes in the window, and its point on the image, both 0 to 1.
+priv fn pinned_along(at: f32, from: f32, size: f32, window: f32, inside: bool) -> (f32, f32) {
+    let to = std.f32.round(std.f32.clamp(at, 0.0, window) / window * 100.0) / 100.0
+    if !inside { return (to, std.f32.clamp((at - from) / size, 0.0, 1.0)) }
+    // Rounded to where the image still has a point
+    let on = std.f32.clamp(to * window, std.f32.max(from, 0.0), std.f32.min(from + size, window))
+    (on / window, std.f32.clamp((on - from) / size, 0.0, 1.0))
+}
+
+/// Pins the image, `from` the window's top left, at its point under the preview's point `at`, as near as the
+/// image has one.
+///
+/// Over the window the image stays exactly where it is: the pin goes to a whole percent of the window, as it's
+/// kept, and its point on the image is worked out from that, unrounded, rather than from where the image is now,
+/// so nothing drifts as it moves. Past the window's edges the pin waits there, as handed back, until `released`;
+/// then it goes to the nearest place in the window, and the image moves to keep the point under it.
+fn Trial.repin(p: Trial, mut a: App, from: sp.Vec2, at: sp.Vec2, released: bool) -> Option<sp.Vec2> {
+    let window = p.window(a)
+    let r = p.rect(a)
+    let (w, h) = (std.f32.max(r.w, 1.0), std.f32.max(r.h, 1.0))
+    // Over the image, and the part of it the preview shows
+    let (least, most) = (p.in_window(window, sp.vec2(0.0, 0.0)), p.in_window(window, p.size))
+    let at = p.in_window(window, at)
+    let at = sp.vec2(
+        std.f32.clamp(at.x, std.f32.max(from.x, least.x), std.f32.min(from.x + w, most.x)),
+        std.f32.clamp(at.y, std.f32.max(from.y, least.y), std.f32.min(from.y + h, most.y)),
+    )
+    let inside = at.x >= 0.0 && at.x <= window.x && at.y >= 0.0 && at.y <= window.y
+    if !inside && !released { return .Some(at) }
+    let (tx, ax) = pinned_along(at.x, from.x, w, window.x, inside)
+    let (ty, ay) = pinned_along(at.y, from.y, h, window.y, inside)
+    a.set_background_pin(sp.vec2(ax, ay), .Some(sp.vec2(tx, ty)))
+    .None
+}
+
+/// Puts the pin back where its point is in the image, the image staying where it is.
+pub fn Trial.unpin(p: Trial, mut a: App) {
+    let r = p.rect(a)
+    a.set_background_pin(follow(a.settings.background_anchor, sp.vec2(r.x, r.y), p.window(a), sp.vec2(r.w, r.h)), .None)
+}
+
+/// Tries the window at the size, about the preview's middle, with a corner at its point `at`.
+fn Trial.resize(p: Trial, mut a: App, at: sp.Vec2) {
+    a.background.trial = .Some(sp.vec2(tried(at.x, p.size.x, p.real.x, p.k), tried(at.y, p.size.y, p.real.y, p.k)))
+}
+
+priv fn tried(at: f32, room: f32, real: f32, k: f32) -> f32 {
+    std.f32.clamp(2.0 * std.f32.abs(at - room / 2.0) / k, real * 0.35, std.f32.max((room - 8.0) / k, real))
+}
+
+/// The point of an image `size` large that puts it `to` from the window's top left when it goes to the same place
+/// in the window, as CSS's `object-position` has it. Along a side as long as the window's, where it goes doesn't
+/// matter, so that stays as `anchor` has it.
+priv fn follow(anchor: sp.Vec2, to: sp.Vec2, window: sp.Vec2, size: sp.Vec2) -> sp.Vec2 {
+    let (x, y) = (window.x - size.x, window.y - size.y)
+    sp.vec2(
+        if std.f32.abs(x) < 0.5 { anchor.x } else { std.f32.clamp(to.x / x, 0.0, 1.0) },
+        if std.f32.abs(y) < 0.5 { anchor.y } else { std.f32.clamp(to.y / y, 0.0, 1.0) },
+    )
+}
+
+/// A 1200 × 800 window with a 1920 × 1080 image covering it, zoomed in a little.
+priv fn staged() -> (App, Trial) {
+    let a = App.new(Settings {}, 0, 0)
+    a.settings.image_fit = .Cover
+    a.settings.background_zoom = 1.3
+    a.settings.background_anchor = sp.vec2(0.37, 0.61)
+    a.settings.background_target = .None
+    (move a, Trial.new(600.0, sp.vec2(1200.0, 800.0), sp.vec2(1920.0, 1080.0)))
+}
+
+priv fn is_near(a: sp.Rect, b: sp.Rect) -> bool {
+    std.f32.abs(a.x - b.x) < 0.01 && std.f32.abs(a.y - b.y) < 0.01 && std.f32.abs(a.w - b.w) < 0.01 && std.f32.abs(a.h - b.h) < 0.01
+}
+
+test "moving the pin leaves the image where it is" {
+    let (a, stage) = staged()
+    let before = stage.rect(a)
+    // Wandering over the window and past its edges, a fraction of a point at a time
+    for i in 0..400u64 {
+        let i = i.to_f32()
+        let at = stage.on_stage(stage.window(a), sp.vec2(i * 3.7 - 50.0, 900.0 - i * 2.3))
+        let _ = stage.repin(mut a, sp.vec2(before.x, before.y), at, false)
+        assert(is_near(before, stage.rect(a)))
+    }
+    assert(a.settings.background_target is .Some(_))
+}
+
+test "a pin let go past the window goes to its edge with its point" {
+    let (a, stage) = staged()
+    // Contained and zoomed in, the image reaches past the window's left edge, with more of it the preview shows there
+    a.settings.image_fit = .Contain
+    a.settings.background_zoom = 1.2
+    a.settings.background_anchor = sp.vec2(0.5, 0.5)
+    a.settings.background_target = .Some(sp.vec2(0.5, 0.5))
+    let before = stage.rect(a)
+    let from = sp.vec2(before.x, before.y)
+    let at = stage.on_stage(stage.window(a), sp.vec2(-40.0, 300.0))
+    let .Some(out) = stage.repin(mut a, from, at, false) else { assert false }
+    assert(std.f32.abs(out.x + 40.0) < 0.01 && std.f32.abs(out.y - 300.0) < 0.01)
+    assert(is_near(before, stage.rect(a)))
+    assert(stage.repin(mut a, from, at, true) is .None)
+    let .Some(target) = a.settings.background_target else { assert false }
+    assert(target.x == 0.0)
+    assert(std.f32.abs(a.settings.background_anchor.x - (-40.0 - from.x) / before.w) < 0.001)
+    // The point the pin was on is at the window's left edge, as near as the image goes
+    assert(stage.rect(a).x > from.x)
+}
+
+test "unpinning leaves the image where it is" {
+    let (a, stage) = staged()
+    let before = stage.rect(a)
+    let _ = stage.repin(mut a, sp.vec2(before.x, before.y), stage.on_stage(stage.window(a), sp.vec2(300.0, 200.0)), true)
+    stage.unpin(mut a)
+    assert(a.settings.background_target is .None && is_near(before, stage.rect(a)))
+}
+
+test "a size tried stays in the middle" {
+    let (a, stage) = staged()
+    let (x, y) = (stage.size.x / 2.0, stage.size.y / 2.0)
+    stage.resize(mut a, sp.vec2(x + 100.0, y + 50.0))
+    let window = stage.window(a)
+    let from = stage.origin(window)
+    let corner = stage.on_stage(window, window)
+    assert(std.f32.abs(from.x + corner.x - stage.size.x) < 0.01 && std.f32.abs(from.y + corner.y - stage.size.y) < 0.01)
+    assert(std.f32.abs(corner.x - x - 100.0) < 0.01)
+}

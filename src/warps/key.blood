@@ -1,0 +1,21 @@
+namespace rqa.warps
+
+/// What a request to the history needs besides the pool and page.
+@derive(Eq)
+pub struct HistoryKey {
+    /// From the game, valid for about a day. It reads the account's warp history, so it's kept out of
+    /// logs and messages: there's no way to show one
+    pub authkey: str
+    /// Whose history it is: mainland China's server's, or everyone else's
+    pub mainland: bool
+}
+
+/// The server the history is on. Only ever one of the two: the authkey goes nowhere else.
+pub fn HistoryKey.host(k: HistoryKey) -> str {
+    if k.mainland { "public-operation-hkrpg.mihoyo.com" } else { "public-operation-hkrpg-sg.hoyoverse.com" }
+}
+
+pub fn HistoryKey.game_biz(k: HistoryKey) -> str { if k.mainland { "hkrpg_cn" } else { "hkrpg_global" } }
+
+/// The key for the server an account's history is on.
+pub fn HistoryKey.for_account(uid: u32, move authkey: str) -> HistoryKey { HistoryKey { authkey: move authkey, mainland: is_mainland(uid) } }

@@ -1,0 +1,123 @@
+/// Looks up the game's own names and numbers, from the tables in gen/game_data.blood.
+namespace rqa
+
+priv struct AvatarRow { name: str, path: str, stars: u32 }
+priv struct LightConeRow { name: str, stars: u32 }
+@derive(Copy)
+priv struct AffixId { group: u32, id: u32 }
+priv struct RelicRow { set: u32, slot: str, main_group: u32, max_level: u32 }
+priv struct SubAffixRow { property: str, base: f32, step: f32 }
+
+pub struct Database {
+    priv avatars: Map<u32, AvatarRow>
+    priv light_cones: Map<u32, LightConeRow>
+    priv items: Map<u32, str>
+    priv relic_sets: Map<u32, str>
+    priv relics: Map<u32, RelicRow>
+    priv main_affixes: Map<u64, str>
+    priv sub_affixes: Map<u64, SubAffixRow>
+    priv base_avatars: Map<u32, u32>
+    priv affinitive: Map<u32, bool>
+}
+
+/// Trailblazers' ids start here, one for each path and gender.
+priv const FIRST_TRAILBLAZER: u32 = 8000
+
+pub fn is_trailblazer(avatar: u32) -> bool { avatar >= FIRST_TRAILBLAZER }
+
+/// The tables are generated, so a number that isn't one is a mistake in the generator.
+priv fn number(s: str) -> u32 {
+    let n = std.text.parse_u64(s) catch { _ => { assert false; 0u64 } }
+    n.to_u32()
+}
+
+priv fn decimal(s: str) -> f32 {
+    let n = std.num.parse_f64(s) catch { _ => { assert false; 0.0f64 } }
+    n.to_f32()
+}
+
+priv fn rows(table: str) -> Vec<Vec<str>> { [std.text.split(line, "\t") for line in table.lines()] }
+
+/// An affix's id only means something within its group.
+priv fn affix_key(group: u32, id: u32) -> u64 { group.to_u64() << 32 | id.to_u64() }
+
+priv fn names(table: str) -> Map<u32, str> {
+    let m: Map<u32, str> = Map.new()
+    for r in rows(table) {
+        if r.len() > 1 { m.insert(number(r[0]), r[1].clone()) }
+    }
+    m
+}
+
+pub fn Database.load() -> Database {
+    let avatars: Map<u32, AvatarRow> = Map.new()
+    for r in rows(rqa.data.AVATARS) {
+        avatars.insert(number(r[0]), AvatarRow { name: r[1].clone(), path: r[2].clone(), stars: number(r[3]) })
+    }
+    let light_cones: Map<u32, LightConeRow> = Map.new()
+    for r in rows(rqa.data.LIGHT_CONES) {
+        light_cones.insert(number(r[0]), LightConeRow { name: r[1].clone(), stars: number(r[2]) })
+    }
+    let relics: Map<u32, RelicRow> = Map.new()
+    for r in rows(rqa.data.RELICS) {
+        relics.insert(number(r[0]), RelicRow {
+            set: number(r[1]), slot: r[2].clone(), main_group: number(r[3]), max_level: number(r[4]),
+        })
+    }
+    let main_affixes: Map<u64, str> = Map.new()
+    for r in rows(rqa.data.MAIN_AFFIXES) {
+        main_affixes.insert(affix_key(number(r[0]), number(r[1])), r[2].clone())
+    }
+    let sub_affixes: Map<u64, SubAffixRow> = Map.new()
+    for r in rows(rqa.data.SUB_AFFIXES) {
+        sub_affixes.insert(affix_key(number(r[0]), number(r[1])), SubAffixRow {
+            property: r[2].clone(), base: decimal(r[3]), step: decimal(r[4]),
+        })
+    }
+    let base_avatars: Map<u32, u32> = Map.new()
+    for r in rows(rqa.data.BASE_AVATARS) { base_avatars.insert(number(r[0]), number(r[1])) }
+    let affinitive: Map<u32, bool> = Map.new()
+    for r in rows(rqa.data.AFFINITIVE_AVATARS) { affinitive.insert(number(r[0]), true) }
+
+    Database {
+        avatars, light_cones, relics, main_affixes, sub_affixes, base_avatars, affinitive,
+        items: names(rqa.data.ITEMS),
+        relic_sets: names(rqa.data.RELIC_SETS),
+    }
+}
+
+pub fn Database.avatar_name(db: Database, id: u32) -> Option<str> {
+    if id == 0 { return .None }
+    if is_trailblazer(id) { return .Some("Trailblazer") }
+    if db.avatars.get_view(id) is .Some(a) { .Some(a.name.clone()) } else { .None }
+}
+
+/// The avatar a character's level is kept under: its own, unless it has several paths.
+pub fn Database.base_avatar(db: Database, id: u32) -> u32 { db.base_avatars.get_cloned(id) ?? id }
+
+pub fn Database.light_cone_name(db: Database, id: u32) -> Option<str> {
+    if db.light_cones.get_view(id) is .Some(l) { .Some(l.name.clone()) } else { .None }
+}
+
+/// Whether the item is a light cone rather than a character.
+pub fn Database.is_light_cone(db: Database, item: u32) -> bool { db.light_cones.contains(item) }
+
+/// The stars of a character or light cone that can be pulled from a warp.
+pub fn Database.warp_item_rarity(db: Database, item: u32) -> Option<u32> {
+    let stars: u32 = 0
+    if db.light_cones.get_view(item) is .Some(l) { stars = l.stars } else if db.avatars.get_view(item) is .Some(a) { stars = a.stars }
+    if stars == 0 { .None } else { .Some(stars) }
+}
+
+/// The English name of a character or light cone that can be pulled from a warp. Names carry the
+/// game's markup, like "Silver Wolf LV.<unbreak>999</unbreak>", which is left out.
+pub fn Database.warp_item_name(db: Database, item: u32) -> Option<str> {
+    let light_cone = db.light_cone_name(item)
+    let .Some(name) = (if light_cone is .Some(_) { move light_cone } else { db.avatar_name(item) }) else { return .None }
+    let plain = std.bytes.Bytes.new()
+    let tag = false
+    for b in std.bytes.of_str(name) {
+        if b == '<' { tag = true } else if b == '>' && tag { tag = false } else if !tag { plain.push_byte(b) }
+    }
+    .Some(plain.into_str_lossy())
+}

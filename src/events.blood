@@ -1,0 +1,241 @@
+/// What the capture learns about an account, and which of it the optimizer is sent.
+///
+/// The exporter reports every fact, whoever wants it. `Event.message` is the optimizer's websocket
+/// protocol: what it returns nothing for never leaves the archiver.
+namespace rqa
+
+/// The web app the game asks an authkey for when it opens the warp history.
+priv const WARP_HISTORY_APP: str = "webview_gacha"
+/// The standard banner, which every account has and which features its whole pool.
+priv const STANDARD_BANNER: u32 = 1001
+/// Banners that stay open (the collaborations') end in 2099 by the game's account: 4082590800. An
+/// end past this one means the banner doesn't end.
+priv const NEVER_ENDS: i64 = 4_000_000_000
+
+@derive(Copy, Eq, Show)
+pub enum BannerType { Character, LightCone, Standard }
+
+fn BannerType.text(t: BannerType) -> str {
+    match t { .Character => "Character", .LightCone => "LightCone", .Standard => "Standard" }
+}
+
+/// What a banner features, and what kind it is.
+pub struct BannerInfo { pub rate_up: Vec<u32>, pub kind: BannerType }
+
+/// A banner that's up. Times are Unix seconds.
+@derive(Eq)
+pub struct Banner {
+    pub gacha_id: u32
+    pub begin: i64
+    /// `.None` when the banner doesn't end
+    pub end: Option<i64>
+    /// The items with a raised rate, 5 and 4 stars, sorted. The standard banner's is its whole pool
+    pub rate_up: Vec<u32>
+}
+
+pub fn Banner.read(b: rqa.wire.GachaInfo) -> Banner {
+    let rate_up = b.prize_item_list.clone()
+    rate_up.sort()
+    rate_up.dedup()
+    Banner {
+        gacha_id: b.gacha_id, begin: b.begin_time, rate_up,
+        end: if b.end_time == 0 || b.end_time >= NEVER_ENDS { .None } else { .Some(b.end_time) },
+    }
+}
+
+fn Banner.kind(b: Banner, db: Database) -> BannerType {
+    if b.gacha_id == STANDARD_BANNER { return .Standard }
+    if b.rate_up.any({ item => db.is_light_cone(item) }) { .LightCone } else { .Character }
+}
+
+/// An item of a pull, with its stars when the game data knows it.
+@derive(Copy, Eq)
+pub struct PulledItem { pub item: u32, pub rarity: Option<u32> }
+
+/// One warp request: a single pull or a ten-pull.
+pub struct Pull {
+    pub gacha_id: u32
+    /// The account's warp request counter, sent with the request
+    pub request_no: Option<u32>
+    /// When the capture saw it, on this computer's clock, in Unix nanoseconds
+    pub captured_at: i64
+    /// What's known of the banner, when the capture saw it
+    pub banner: Option<BannerInfo>
+    /// In the order the game listed them
+    pub items: Vec<PulledItem>
+}
+
+pub enum RelicBoxEvent {
+    /// A relic was chosen
+    Confirmed,
+    /// A box offers a relic to choose
+    Open(BoxRelic),
+    /// A box gave a relic, as each event's first few do
+    Add(u32),
+}
+
+pub enum Event {
+    /// The account logged in, on a connection of its own or one another account used
+    LoggedIn,
+    /// Everything the export needs has arrived: the whole export, once per login
+    Initialized(Vec<u8>),
+    Pulled(Pull),
+    FundsChanged(Funds),
+    MaterialsChanged(Vec<Material>),
+    LightConesChanged(Vec<LightCone>),
+    RelicsChanged(Vec<Relic>),
+    CharactersChanged(Vec<Character>),
+    /// Relics gone, by unique id
+    RelicsDeleted(Vec<u32>),
+    LightConesDeleted(Vec<u32>),
+    RelicBox(RelicBoxEvent),
+    /// The banners that are up, sent when the warp screen opens
+    Banners(Vec<Banner>),
+    /// The authkey the warp history opens with. It reads the account's history for about a day, so
+    /// it's never logged or sent to anyone but the game's own server
+    WarpAuthkey(str),
+}
+
+/// How a pull moves a pity counter.
+@derive(Copy)
+priv struct Pity { amount: u32 = 0, reset: Option<bool> = .None }
+
+priv fn Json.pity(mut j: Json, key: str, p: Pity) {
+    j.key(key)
+    j.open('{')
+    j.str("kind", if p.reset is .Some(_) { "ResetPity" } else { "AddPity" })
+    j.number("amount", p.amount)
+    if p.reset is .Some(guarantee) { j.bool("set_guarantee", guarantee) }
+    j.close('}')
+}
+
+/// Nothing without the banner or every item's stars: a wrong pity is worse than none.
+priv fn Json.pull(mut j: Json, p: Pull) -> bool {
+    let .Some(banner) = p.banner else { return false }
+    let four = Pity {}
+    let five = Pity {}
+    for i in p.items {
+        let .Some(stars) = i.rarity else { return false }
+        let guarantee = !banner.rate_up.contains(i.item)
+        if stars == 5 { five = Pity { reset: .Some(guarantee) } } else { five.amount += 1 }
+        if stars == 4 { four = Pity { reset: .Some(guarantee) } } else { four.amount += 1 }
+    }
+    j.open('{')
+    j.id("banner_id", p.gacha_id)
+    j.str("banner_type", banner.kind.text())
+    j.pity("pity_4", four)
+    j.pity("pity_5", five)
+    let pulled = [i.item for i in p.items]
+    j.ids("pull_results", pulled)
+    j.close('}')
+    true
+}
+
+priv fn Json.relic_box(mut j: Json, b: RelicBoxEvent) {
+    j.open('{')
+    match b {
+        .Confirmed => j.str("kind", "Confirmed"),
+        .Add(id) => {
+            j.str("kind", "Add")
+            j.id("relic_id", id)
+        },
+        .Open(r) => {
+            j.str("kind", "Open")
+            j.key("relic")
+            j.open('{')
+            j.id("set_id", r.set_id)
+            j.str("name", r.name)
+            j.str("slot", r.slot)
+            j.number("rarity", r.rarity)
+            j.number("level", r.level)
+            j.str("mainstat", r.mainstat)
+            j.substats("substats", r.substats)
+            j.close('}')
+        },
+    }
+    j.close('}')
+}
+
+/// Starts a message of the optimizer's protocol, up to its data.
+priv fn start(event: str) -> Json {
+    let j = Json.new(false)
+    j.open('{')
+    j.str("event", event)
+    j.key("data")
+    j.fresh = true
+    j
+}
+
+priv fn Json.end(move j: Json) -> Option<Vec<u8>> {
+    j.close('}')
+    .Some(j.out.into_vec())
+}
+
+/// The whole export as the message a client starts from.
+pub fn initial_scan(export: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"event\":\"InitialScan\",\"data\":")
+    out.push_bytes(export)
+    out.push_byte('}')
+    out.into_vec()
+}
+
+/// The message the optimizer is sent of this, if any.
+pub fn Event.message(e: Event) -> Option<Vec<u8>> {
+    match e {
+        .LoggedIn | .Banners(_) | .WarpAuthkey(_) => .None,
+        .Initialized(export) => .Some(initial_scan(export)),
+        .Pulled(p) => {
+            let j = start("GachaResult")
+            if j.pull(p) { j.end() } else { .None }
+        },
+        .FundsChanged(f) => {
+            let j = start("UpdateGachaFunds")
+            j.funds(f)
+            j.end()
+        },
+        .MaterialsChanged(list) => {
+            let j = start("UpdateMaterials")
+            j.open('[')
+            for m in list { j.material(m) }
+            j.close(']')
+            j.end()
+        },
+        .LightConesChanged(list) => {
+            let j = start("UpdateLightCones")
+            j.open('[')
+            for l in list { j.light_cone(l) }
+            j.close(']')
+            j.end()
+        },
+        .RelicsChanged(list) => {
+            let j = start("UpdateRelics")
+            j.open('[')
+            for r in list { j.relic(r) }
+            j.close(']')
+            j.end()
+        },
+        .CharactersChanged(list) => {
+            let j = start("UpdateCharacters")
+            j.open('[')
+            for c in list { j.character(c) }
+            j.close(']')
+            j.end()
+        },
+        .RelicsDeleted(ids) => {
+            let j = start("DeleteRelics")
+            j.id_list(ids)
+            j.end()
+        },
+        .LightConesDeleted(ids) => {
+            let j = start("DeleteLightCones")
+            j.id_list(ids)
+            j.end()
+        },
+        .RelicBox(b) => {
+            let j = start("RelicBox")
+            j.relic_box(b)
+            j.end()
+        },
+    }
+}

@@ -1,0 +1,379 @@
+/// The background image: getting it ready to draw, where it goes, and what the window keeps of it.
+///
+/// It's decoded off the window's thread, scaled down to what a window can show, and kept in the cache folder
+/// at that size. Later launches read the small copy and skip the large decode altogether.
+namespace rqa.gui
+
+/// Images are scaled down until they just cover this many pixels
+priv const COVER_W: f32 = 2560.0
+priv const COVER_H: f32 = 1600.0
+/// Where the scaled copies are kept, inside the cache folder
+priv const COPIES: str = "backgrounds"
+/// How wide or tall the copy colors are picked from is at most: far finer than a pointer picks
+priv const SAMPLE: f32 = 512.0
+/// How deep a strip along each edge [[Prepared]]'s edges average, as a share of the image
+priv const EDGE_STRIP: f32 = 0.02
+/// How far the background image zooms from its fit, smallest and largest
+pub const LEAST_ZOOM: f32 = 0.5
+pub const MOST_ZOOM: f32 = 4.0
+
+/// An image ready to draw.
+pub struct Prepared {
+    pub path: str
+    pub pixels: Pixels
+    /// The average color along each edge: top, right, bottom, left. None for vector images
+    pub edges: Option<[sp.Color; 4]>
+    /// A small copy, to pick colors from with the eyedropper. None for vector images
+    pub sample: Option<Pixels>
+}
+
+/// The image as it's shown.
+pub struct Shown {
+    pub image: sp.ImageId
+    /// In pixels
+    pub size: sp.Vec2
+    pub edges: Option<[sp.Color; 4]>
+    pub sample: Option<Pixels>
+}
+
+/// The background image as the window has it, and what the settings' preview of it is doing
+pub struct Background {
+    pub shown: Option<Shown>
+    /// Its color all in all
+    pub mean: sp.Color
+    /// The path being loaded
+    pub loading: Option<str>
+    /// Why the image couldn't be read
+    pub error: Option<str>
+    /// The eyedropper is on: pressing on the image picks the color around it
+    pub dropper: bool
+    /// What a drag on the settings' preview is doing, picked where it was pressed
+    pub grab: Option<Grab>
+    /// The window size the settings' preview tries in place of the window's own, to see how the image holds
+    /// up when the window resizes
+    pub trial: Option<sp.Vec2>
+}
+
+/// What a drag on the settings' background preview does, picked by where it was pressed
+@derive(Copy, Eq)
+pub enum Grab {
+    /// Moves the image, which was this far from the window's top left when pressed
+    Pan(sp.Vec2)
+    /// Moves the point that holds still as the window resizes, leaving the image where it is: `from` the
+    /// window's top left, as it was when pressed. Dragged past the window's edges, the pin is `out` there, in
+    /// the window's points, until it's let go
+    Pin { from: sp.Vec2, out: Option<sp.Vec2> }
+    /// Tries another window size
+    Resize
+}
+
+pub fn Background.new() -> Background {
+    Background { shown: .None, mean: sp.BLACK, loading: .None, error: .None, dropper: false, grab: .None, trial: .None }
+}
+
+pub fn Background.is_shown(b: Background) -> bool { b.shown is .Some(_) }
+
+/// Shows an image that was got ready.
+pub fn Background.show(mut b: Background, mut images: sp.Images, move image: Prepared) {
+    b.clear(mut images)
+    let Prepared { pixels, edges, sample, .. } = move image
+    b.mean = if sample is .Some(p) { sp.Color { a: 1.0, ..average(p, 0, p.w.to_u64(), 0, p.h.to_u64()) } } else { sp.BLACK }
+    let Pixels { w, h, rgba } = move pixels
+    b.shown = .Some(Shown { image: images.add(w, h, move rgba), size: sp.vec2(w.to_f32(), h.to_f32()), edges, sample: move sample })
+}
+
+/// Forgets the image and everything taken from it
+pub fn Background.clear(mut b: Background, mut images: sp.Images) {
+    if b.shown is .Some(s) { images.drop(s.image) }
+    b.shown = .None
+    b.loading = .None
+    b.error = .None
+    b.dropper = false
+}
+
+/// The image's darkest edge color
+pub fn Background.darkest_edge(b: Background) -> Option<sp.Color> {
+    let .Some(image) = b.shown else { return .None }
+    let .Some(edges) = image.edges else { return .None }
+    let darkest = edges[0]
+    for ink in edges { if ink.luminance() < darkest.luminance() { darkest = ink } }
+    .Some(darkest)
+}
+
+/// The color around `at` (0 to 1 across and down) of the image, averaged over the pixels around it so a
+/// single speck of noise doesn't decide it
+pub fn Background.color_at(b: Background, at: sp.Vec2) -> Option<sp.Color> {
+    let .Some(image) = b.shown else { return .None }
+    let .Some(p) = image.sample else { return .None }
+    if p.w == 0 || p.h == 0 { return .None }
+    let (w, h) = (p.w.to_i64(), p.h.to_i64())
+    let x = std.num.min((std.f32.clamp(at.x, 0.0, 1.0) * w.to_f32()).to_i64(), w - 1)
+    let y = std.num.min((std.f32.clamp(at.y, 0.0, 1.0) * h.to_f32()).to_i64(), h - 1)
+    let sum: [u32; 3] = [0, 0, 0]
+    let n: u32 = 0
+    for dy in -1i64..2 {
+        for dx in -1i64..2 {
+            if x + dx < 0 || x + dx >= w || y + dy < 0 || y + dy >= h { continue }
+            let i = (((y + dy) * w + x + dx) * 4).to_u64()
+            for c in 0..3u64 { sum[c] += p.rgba[i + c].to_u32() }
+            n += 1
+        }
+    }
+    .Some(sp.Color { r: share(sum[0], n), g: share(sum[1], n), b: share(sum[2], n), a: 1.0 })
+}
+
+priv fn share(sum: u32, n: u32) -> f32 { ((sum + n / 2) / n).to_f32() / 255.0 }
+
+/// Whether the image at a path is pixels, rather than drawn at the size it's shown at
+pub fn is_raster(path: str) -> bool {
+    let name = std.text.ascii_lower_str(path)
+    !(name.ends_with(".svg") || name.ends_with(".svgz"))
+}
+
+/// Something about the image couldn't be read.
+@derive(Eq)
+pub struct BadImage { pub text: str }
+
+/// Reads the image at a path, from the scaled copy kept earlier if there is one
+pub fn prepare(path: str, cache: Option<str>) -> Prepared
+    needs { std.Log, std.sys.Fs, std.tasks.Tasks } fails { BadImage }
+{
+    if !is_raster(path) {
+        let data = std.sys.Fs.read(path) catch { e => fail bad(path, e.kind.message()) }
+        let .Some(pixels) = drawn(data) else { fail bad(path, "it isn't an image that can be drawn") }
+        return Prepared { path: path.clone(), pixels: move pixels, edges: .None, sample: .None }
+    }
+    let kept = scaled_copy(path, cache)
+    if kept is .Some(at) && (try std.sys.Fs.read(at)) is .Ok(data) && decode_picture(data) is .Some(pixels) {
+        rqa.mark_used(at)
+        return ready(path, move pixels)
+    }
+    let data = std.sys.Fs.read(path) catch { e => fail bad(path, e.kind.message()) }
+    let .Some(whole) = decode_picture(data) else { fail bad(path, "it isn't an image that can be read") }
+    let upright = turned(move whole, orientation(data))
+    let scale = std.f32.max(COVER_W / upright.w.to_f32(), COVER_H / upright.h.to_f32())
+    let pixels = if scale >= 1.0 { move upright } else { shrunk(upright, scale) }
+    if kept is .Some(at) { keep(at, pixels) }
+    ready(path, move pixels)
+}
+
+priv fn bad(path: str, why: str) -> BadImage { BadImage { text: "$path: $why" } }
+
+/// The pixels of a png, jpeg, webp, gif, bmp or qoi image.
+pub fn decode_picture(data: [u8]) -> Option<Pixels> {
+    let decoded = try image.decode(data, image.Caps { max_pixels: 268435456 })
+    match move decoded {
+        .Ok(i) => .Some(Pixels { w: i.w, h: i.h, rgba: move i.pixels }),
+        .Err(_) => .None,
+    }
+}
+
+/// How large vector images are drawn at least, in pixels
+priv const VECTOR_SIZE: f32 = 2048.0
+
+/// A vector image's pixels.
+priv fn drawn(data: [u8]) -> Option<Pixels> {
+    let (w, h) = natural_size(data)
+    let scale = VECTOR_SIZE / std.f32.max(w, h)
+    let done = try svg.render(data, std.f32.round(w * scale).to_u64(), std.f32.round(h * scale).to_u64())
+    match move done {
+        .Ok(s) => .Some(Pixels { w: s.width.to_u32(), h: s.height.to_u32(), rgba: move s.pixels }),
+        .Err(_) => .None,
+    }
+}
+
+/// The width and height an svg gives itself, by its `viewBox`. A square without one.
+priv fn natural_size(data: [u8]) -> (f32, f32) {
+    let text = std.text.from_utf8_lossy(data[0..std.num.min(data.len, 4096)])
+    let parts = std.text.split(text, "viewBox=\"")
+    if parts.len() < 2 { return (100.0, 100.0) }
+    let numbers: Vec<f32> = []
+    let token = ""
+    for i in 0..parts[1].len() {
+        let c = parts[1].byte(i)
+        if (c >= '0' && c <= '9') || c == '.' || c == '-' {
+            token.push_byte(c)
+            continue
+        }
+        if !token.is_empty() {
+            if (try std.num.parse_f64(token)) is .Ok(n) { numbers.push(n.to_f32()) }
+            token = ""
+        }
+        if c == '"' { break }
+    }
+    if numbers.len() < 4 || numbers[2] <= 0.0 || numbers[3] <= 0.0 { return (100.0, 100.0) }
+    (numbers[2], numbers[3])
+}
+
+/// How a photo is turned, 1 to 8 as EXIF numbers them.
+priv fn orientation(d: [u8]) -> u32 {
+    if d.len < 12 || d[0] != 0xFF || d[1] != 0xD8 { return 1 }
+    let at: u64 = 2
+    while at + 10 < d.len && d[at] == 0xFF {
+        let size = d[at + 2].to_u64() * 256 + d[at + 3].to_u64()
+        if d[at + 1] == 0xE1 && at + 2 + size <= d.len && size > 16 && d[at + 4] == 'E' && d[at + 5] == 'x' {
+            return exif_orientation(d[at + 10..at + 2 + size])
+        }
+        if d[at + 1] == 0xDA { return 1 }
+        at += 2 + size
+    }
+    1
+}
+
+priv fn exif_orientation(t: [u8]) -> u32 {
+    let little = t[0] == 'I'
+    let first = number_at(t, 4, 4, little).to_u64()
+    let count = number_at(t, first, 2, little).to_u64()
+    for i in 0..count {
+        let entry = first + 2 + i * 12
+        if number_at(t, entry, 2, little) == 0x112 { return number_at(t, entry + 8, 2, little) }
+    }
+    1
+}
+
+priv fn number_at(t: [u8], at: u64, n: u64, little: bool) -> u32 {
+    if at + n > t.len { return 0 }
+    let v: u32 = 0
+    for i in 0..n { v = v * 256 + t[if little { at + n - 1 - i } else { at + i }].to_u32() }
+    v
+}
+
+/// The picture turned upright.
+priv fn turned(move p: Pixels, how: u32) -> Pixels {
+    if how < 2 || how > 8 { return p }
+    let (w, h) = (p.w.to_u64(), p.h.to_u64())
+    let across = how >= 5
+    let (nw, nh) = if across { (h, w) } else { (w, h) }
+    let out = Vec.filled<u8>(p.rgba.len(), 0)
+    for y in 0..nh {
+        for x in 0..nw {
+            let (sx, sy) = match how {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (y, h - 1 - x),
+                7 => (w - 1 - y, h - 1 - x),
+                _ => (w - 1 - y, x),
+            }
+            for c in 0..4u64 { out[(y * nw + x) * 4 + c] = p.rgba[(sy * w + sx) * 4 + c] }
+        }
+    }
+    Pixels { w: nw.to_u32(), h: nh.to_u32(), rgba: move out }
+}
+
+/// The picture `scale` times as large.
+priv fn shrunk(p: Pixels, scale: f32) -> Pixels needs { std.tasks.Tasks } {
+    let w = std.f32.max(std.f32.round(p.w.to_f32() * scale), 1.0).to_u32()
+    let h = std.f32.max(std.f32.round(p.h.to_f32() * scale), 1.0).to_u32()
+    resample(p, 0.0, 0.0, p.w.to_f32(), p.h.to_f32(), w, h, .Extend)
+}
+
+priv fn ready(path: str, move pixels: Pixels) -> Prepared needs { std.tasks.Tasks } {
+    let scale = SAMPLE / std.num.max(pixels.w, pixels.h).to_f32()
+    let sample = if scale >= 1.0 { Pixels { w: pixels.w, h: pixels.h, rgba: pixels.rgba.clone() } } else { shrunk(pixels, scale) }
+    Prepared { path: path.clone(), edges: .Some(edge_colors(pixels)), sample: .Some(move sample), pixels: move pixels }
+}
+
+/// The average color of a strip along each edge (top, right, bottom, left), averaged in linear light, as the
+/// eye mixes them
+priv fn edge_colors(p: Pixels) -> [sp.Color; 4] {
+    let (w, h) = (p.w.to_u64(), p.h.to_u64())
+    let across = std.num.clamp(std.f32.ceil(w.to_f32() * EDGE_STRIP).to_u64(), 1, w)
+    let down = std.num.clamp(std.f32.ceil(h.to_f32() * EDGE_STRIP).to_u64(), 1, h)
+    [average(p, 0, w, 0, down), average(p, w - across, w, 0, h), average(p, 0, w, h - down, h), average(p, 0, across, 0, h)]
+}
+
+priv fn average(p: Pixels, x0: u64, x1: u64, y0: u64, y1: u64) -> sp.Color {
+    let light: Vec<f32> = [sp.srgb_to_linear(v.to_f32() / 255.0) for v in 0..256u64]
+    let (r, g, b, a): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = (y * p.w.to_u64() + x) * 4
+            let alpha = p.rgba[i + 3].to_f64() / 255.0
+            r += light[p.rgba[i].to_u64()].to_f64() * alpha
+            g += light[p.rgba[i + 1].to_u64()].to_f64() * alpha
+            b += light[p.rgba[i + 2].to_u64()].to_f64() * alpha
+            a += alpha
+        }
+    }
+    if a <= 0.0 { return sp.CLEAR }
+    let n = ((x1 - x0) * (y1 - y0)).to_f64()
+    sp.Color { r: sp.linear_to_srgb((r / a).to_f32()), g: sp.linear_to_srgb((g / a).to_f32()), b: sp.linear_to_srgb((b / a).to_f32()), a: (a / n).to_f32() }
+}
+
+/// Where the scaled copy of an image is kept: by the file's path, size and modification time, so an edited or
+/// replaced image is read again
+priv fn scaled_copy(path: str, cache: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let .Some(dir) = cache else { return .None }
+    let .Ok(stat) = (try std.sys.Fs.stat(path)) else { return .None }
+    let name = std.crypto.sha256(std.bytes.of_str("$path\n${stat.len}\n${stat.modified.ns}\n2560x1600"))
+    let hex = ""
+    let digits = std.bytes.of_str("0123456789abcdef")
+    for i in 0..8u64 {
+        hex.push_byte(digits[(name[i] / 16).to_u64()])
+        hex.push_byte(digits[(name[i] % 16).to_u64()])
+    }
+    .Some("$dir\\$COPIES\\$hex.qoi")
+}
+
+/// Keeps the scaled copy, in place of any copy of an earlier background
+priv fn keep(at: str, p: Pixels) needs { std.Log, std.sys.Fs } {
+    if (try std.path.parent_in(.Windows, at)) is .Ok(dir) && (try std.sys.Fs.list(dir)) is .Ok(entries) {
+        for entry in entries { let _ = try std.sys.Fs.remove("$dir\\${entry.name}") }
+    }
+    if (try rqa.write_whole(at, qoi(p))) is .Err(e) { std.Log.warn("couldn't keep a scaled copy of the background: ${e.kind.message()}") }
+}
+
+/// Where the background image goes in a window: in points from its top left. `own` is its own size in
+/// points, which `fit` scales, and then `zoom` (1 for as it fits). Then in each direction the image's
+/// `anchor` point (0 to 1 across and down it) goes to the window's `target` point, as near as the image
+/// allows: one larger than the window never pulls away from its edges, one smaller never slides out of it.
+/// Without a target, the anchor goes to the same place in the window as it is in the image, as CSS's
+/// `object-position` puts it
+pub fn place(fit: ImageFit, zoom: f32, own: sp.Vec2, window: sp.Vec2, anchor: sp.Vec2, target: Option<sp.Vec2>) -> sp.Rect {
+    if own.x <= 0.0 || own.y <= 0.0 { return sp.Rect { x: 0.0, y: 0.0, w: window.x, h: window.y } }
+    let contain = std.f32.min(window.x / own.x, window.y / own.y)
+    let cover = std.f32.max(window.x / own.x, window.y / own.y)
+    let fitted = match fit {
+        .Fill => window,
+        .Contain => sp.vec2(own.x * contain, own.y * contain),
+        .Cover => sp.vec2(own.x * cover, own.y * cover),
+        .None => own,
+        .ScaleDown => if own.x > window.x || own.y > window.y { sp.vec2(own.x * contain, own.y * contain) } else { own },
+    }
+    let zoom = std.f32.clamp(zoom, LEAST_ZOOM, MOST_ZOOM)
+    let (w, h) = (fitted.x * zoom, fitted.y * zoom)
+    let to = target ?? anchor
+    sp.Rect { x: place_along(window.x, w, anchor.x, to.x), y: place_along(window.y, h, anchor.y, to.y), w, h }
+}
+
+priv fn place_along(window: f32, size: f32, anchor: f32, target: f32) -> f32 {
+    let slack = window - size
+    std.f32.clamp(target * window - anchor * size, std.f32.min(slack, 0.0), std.f32.max(slack, 0.0))
+}
+
+test "centered it sits where it always has" {
+    let middle = sp.vec2(0.5, 0.5)
+    let window = sp.vec2(800.0, 600.0)
+    assert(place(.Cover, 1.0, sp.vec2(1600.0, 600.0), window, middle, .Some(middle)) == sp.Rect { x: -400.0, y: 0.0, w: 1600.0, h: 600.0 })
+    assert(place(.Contain, 1.0, sp.vec2(1600.0, 600.0), window, middle, .Some(middle)) == sp.Rect { x: 0.0, y: 150.0, w: 800.0, h: 300.0 })
+    assert(place(.Fill, 1.0, sp.vec2(1600.0, 600.0), window, sp.vec2(0.0, 0.0), .None) == sp.Rect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 })
+}
+
+test "the anchor goes to the target as near as the image allows" {
+    let window = sp.vec2(800.0, 600.0)
+    let a = place(.Cover, 1.0, sp.vec2(1600.0, 600.0), window, sp.vec2(0.6, 0.5), .Some(sp.vec2(1.0 / 3.0, 0.5)))
+    assert(std.f32.abs(a.x - (800.0 / 3.0 - 960.0)) < 0.01)
+    // At the window's left edge it would pull the image's right edge in: it stops there
+    assert(place(.Cover, 1.0, sp.vec2(1600.0, 600.0), window, sp.vec2(0.9, 0.5), .Some(sp.vec2(0.0, 0.5))).x == -800.0)
+    // A smaller image doesn't slide out of the window
+    assert(place(.Contain, 1.0, sp.vec2(1600.0, 600.0), window, sp.vec2(0.5, 0.0), .Some(sp.vec2(0.5, 1.0))).y == 300.0)
+}
+
+test "a kept copy reads back as it was" {
+    let p = Pixels { w: 40, h: 3, rgba: [] }
+    for i in 0..120u64 { for c in 0..4u64 { p.rgba.push((i * (7 + c) / 3 % 256).to_u8()) } }
+    let .Some(back) = decode_picture(qoi(p)) else { assert false }
+    assert(back.w == 40 && back.h == 3 && back.rgba == p.rgba)
+}

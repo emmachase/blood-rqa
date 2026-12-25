@@ -1,0 +1,41 @@
+/// Reads Star Rail's traffic and exports the account for the optimizer: reliquary-archiver in Blood.
+Package {
+    name: "rqa"
+    version: "0.21.0"
+    entry: "rqa.main"
+    src: "src"
+    deps: [
+        Dep { name: "proto", source: .Blood }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "svg", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "spectrin" }
+        Dep { name: "spectrin.run", allow_ffi: true }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+    ]
+    grants: [
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+    ]
+    // Npcap and the packet monitor are loaded at run time and called through @indirect
+    ffi: Ffi {
+        symbols: [
+            "LoadLibraryExA", "LoadLibraryExW", "FreeLibrary", "GetProcAddress", "@indirect", "VirtualAlloc",
+            "VirtualFree", "RtlMoveMemory", "GetLastError", "FormatMessageW", "CloseHandle", "WaitForSingleObject",
+            "CreateThread", "AcquireSRWLockExclusive", "ReleaseSRWLockExclusive", "SleepConditionVariableSRW",
+            "WakeAllConditionVariable", "TdhGetProperty", "ProcessTrace", "OpenTraceW", "CloseTrace", "StartTraceW",
+            "ControlTraceW", "EnableTraceEx2", "IsUserAnAdmin", "GetFullPathNameW", "ShellExecuteExW",
+            "SetEnvironmentVariableW", "CreateProcessW", "GetSaveFileNameW", "GetConsoleWindow", "AttachConsole",
+            "AllocConsole", "FreeConsole", "GetWindow", "GetStdHandle", "SetStdHandle", "GetFileType",
+            "CreateFileW", "RegGetValueW", "RegSetKeyValueW", "RegDeleteKeyValueW",
+            "rqa_*",
+        ]
+        windows: Link {
+            c_sources: ["native/crash.c"]
+            c_flags: ["-std=c23"]
+            libs: ["advapi32", "comdlg32", "shell32", "tdh", "user32"]
+        }
+    }
+}

@@ -1,0 +1,148 @@
+/// Where capturing stands: the steps as a node track, what to do next while waiting, what's in the way when
+/// something is, and what the account holds once it's in.
+namespace rqa.gui
+
+/// Something that keeps the data from coming in
+@derive(Copy, Eq)
+priv enum Problem { NeedsAdmin, CantCapture, Unsupported, Stalled }
+
+/// The most pressing one.
+priv fn App.problem(a: App) -> Option<Problem> {
+    if a.needs_admin { return .Some(.NeedsAdmin) }
+    if a.capture.error is .Some(_) { return .Some(.CantCapture) }
+    if a.capture.unsupported { return .Some(.Unsupported) }
+    if a.capture.stalled { .Some(.Stalled) } else { .None }
+}
+
+fn status_plate(mut a: App, mut ui: sp.Ui, t: Theme) {
+    let stage = a.stage()
+    plate(mut ui, t, .{ key: "status", tag: if stage is .Ready { .. } { "Archive" } else { "Capture" }, tint: t.accent, lead: true }) { ui =>
+        ui.col(w: .Fill, pad_x: 22.0, pad_t: 12.0, pad_b: 20.0, gap: 16.0) { ui =>
+            account_picker(mut a, mut ui, t)
+            if stage is .Ready { uid, inventory } { archive(a, mut ui, t, uid, inventory) } else { pending(mut a, mut ui, t, stage) }
+        }
+    }
+}
+
+priv fn pending(mut a: App, mut ui: sp.Ui, t: Theme, stage: Stage) {
+    let problem = a.problem()
+    let capturing: Node = if a.needs_admin || a.capture.error is .Some(_) { .Blocked } else { .Done }
+    let waiting = stage is .Waiting
+    let (login, data): (Node, Node) = if capturing != .Done { (.Todo, .Todo) }
+        else if waiting && a.capture.unsupported { (.Blocked, .Todo) }
+        else if waiting { (.Active, .Todo) }
+        else if a.capture.stalled || a.capture.unsupported { (.Done, .Blocked) }
+        else { (.Done, .Active) }
+    let (title, detail, sign): (str, str, str) = match problem {
+        .Some(.NeedsAdmin) => ("Administrator rights needed", "", SHIELD)
+        // What went wrong is left to the log: it names a DLL, which tells most people nothing
+        .Some(.CantCapture) => ("The archiver can't see the game yet", "", ALERT)
+        .Some(.Unsupported) => ("This game version isn't supported yet", "Wait for an archiver update.", ALERT)
+        .Some(.Stalled) => ("Capture interrupted", "Log out to the title screen and back in.", ALERT)
+        .None => if stage is .Reading(uid) { ("Reading UID $uid…", "", "") } else { ("Log in to the game", "Already in? Log out to the title screen and back in.", "") }
+    }
+    ui.col(key: "pending", w: .Fill, gap: 14.0) { ui =>
+        node_track(mut ui, t, [("Capture", capturing), ("Log in", login), ("Load account", data)])
+        rule(mut ui, t)
+        ui.col(w: .Fill, gap: 6.0) { ui =>
+            ui.row(w: .Fill, gap: 10.0, align: .Center) { ui =>
+                if !sign.is_empty() { glyph(mut ui, sign, 22.0, t.bad) }
+                ui.text(title, .{ key: "headline", w: .Fill, min_w: 0.0, role: .Heading, ..HEADLINE.ink(t.text) })
+            }
+            if !detail.is_empty() { ui.text(detail, .{ key: "detail", ..BODY.ink(t.muted) }) }
+        }
+        match problem {
+            .Some(.NeedsAdmin) => ui.row(gap: 8.0) { ui =>
+                if pill(mut ui, t, "Restart as administrator", kind: .Primary) { a.order(.RestartAsAdmin) }
+                if pill(mut ui, t, "No-admin version", kind: .Quiet) { a.order(.OpenUrl(RELEASES_URL.clone())) }
+            }
+            .Some(.CantCapture) => ways_to_capture(mut a, mut ui, t)
+            .Some(.Unsupported) => ui.row(gap: 8.0) { ui =>
+                if a.updates_supported {
+                    let checking = a.update is .Checking || a.update is .Installing
+                    if pill(mut ui, t, "Check for updates", kind: .Primary, off: checking) { a.check_for_update() }
+                }
+                if pill(mut ui, t, "Ask on Discord", kind: .Quiet) { a.order(.OpenUrl(DISCORD_URL.clone())) }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What to do when capturing doesn't work, which is nearly always Npcap missing.
+///
+/// There are two ways out, and neither is the better one: Npcap has to be installed, but only once, and
+/// administrator rights have to be given on every start. So they're shown alike, each led by what it asks of
+/// the user
+priv fn ways_to_capture(mut a: App, mut ui: sp.Ui, t: Theme) {
+    ui.row(key: "ways", w: .Fill, gap: 18.0, align: .Stretch) { ui =>
+        // Npcap is looked for once, so a new install takes a restart
+        let opened = a.capture.npcap_opened
+        let (title, detail, button) = if opened { ("Installed Npcap?", "Restart the archiver to start capturing.", "Restart") } else { ("Set up once", "With Npcap, the archiver doesn't need admin.", "Install Npcap") }
+        if way(mut ui, t, "npcap", title, detail, button) {
+            if opened { a.order(.Relaunch) } else {
+                a.order(.OpenUrl(NPCAP_URL.clone()))
+                a.capture.npcap_opened = true
+            }
+        }
+        ui.block(w: .Px(1.0), bg: t.line)
+        if way(mut ui, t, "admin", "Nothing to install", "Windows asks for permission each time you start the archiver.", "Restart as admin") { a.order(.RestartAsAdmin) }
+    }
+}
+
+/// One of the ways to capture: what it asks of the user, and the button that does it, which lines up with the
+/// one next to it.
+priv fn way(mut ui: sp.Ui, t: Theme, key: str, title: str, detail: str, button: str) -> bool {
+    let pressed = false
+    ui.col(key: key.clone(), w: .Share(1.0), min_w: 0.0, gap: 4.0) { ui =>
+        ui.text(title, TITLE.ink(t.text))
+        ui.text(detail, BODY.ink(t.muted))
+        ui.block(h: .Fill, min_h: 8.0)
+        pressed = pill(mut ui, t, button, kind: .Primary, wide: true)
+    }
+    pressed
+}
+
+priv fn archive(a: App, mut ui: sp.Ui, t: Theme, uid: u32, inventory: Inventory) {
+    // An interrupted capture still has the data from before, but the user has to relog to catch up
+    let stalled = a.capture.stalled
+    let (title, note, note_ink) = if stalled {
+        ("Missing recent changes", "Log out to the title screen and back in to catch up.", t.text)
+    } else {
+        ("Archive ready", "Updates live as you play.", t.faint)
+    }
+    ui.col(key: "ready", w: .Fill, gap: 16.0) { ui =>
+        ui.col(gap: 4.0) { ui =>
+            // With more than one account the picker above shows whose this is
+            if a.accounts.len() < 2 { ui.text("UID $uid", .{ key: "uid", selectable: true, ..GROUP.ink(t.muted) }) }
+            ui.row(gap: 10.0, align: .Center) { ui =>
+                if stalled { glyph(mut ui, ALERT, 22.0, t.warn) }
+                ui.text(title, .{ key: "headline", role: .Heading, ..HEADLINE.ink(t.text) })
+            }
+        }
+        rule(mut ui, t)
+        ui.row(key: "inventory", w: .Fill, pad_y: 4.0, align: .Center) { ui =>
+            let held: [(str, u64); 4] = [("Relics", inventory.relics), ("Light cones", inventory.light_cones), ("Characters", inventory.characters), ("Materials", inventory.materials)]
+            for i in 0..4u64 {
+                if i > 0 { divider(mut ui, t, 40.0) }
+                ui.col(key: held[i].0.clone(), w: .Share(1.0), min_w: 0.0, gap: 2.0, align: .Center) { ui =>
+                    ui.text(grouped(held[i].1), NUMBER.ink(t.accent))
+                    ui.text(held[i].0, .{ nowrap: true, ..GROUP.ink(t.muted) })
+                }
+            }
+        }
+        ui.text(note, .{ key: "note", ..SMALL.ink(note_ink) })
+    }
+}
+
+/// Picks the account to export when more than one logged in.
+priv fn account_picker(mut a: App, mut ui: sp.Ui, t: Theme) {
+    if a.accounts.len() < 2 { return }
+    let names: Vec<str> = ["UID ${it.uid}" for it in a.accounts]
+    let chosen: u64 = 0
+    for i in 0..a.accounts.len() { if a.selected is .Some(uid) && a.accounts[i].uid == uid { chosen = i } }
+    ui.row(w: .Fill, gap: 10.0, align: .Center) { ui =>
+        ui.text("Account", GROUP.ink(t.muted))
+        if segments(mut ui, t, "Accounts", chosen, names) is .Some(i) { a.select(a.accounts[i].uid) }
+    }
+}

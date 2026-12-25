@@ -1,0 +1,54 @@
+/// The logs sheet, for when something goes wrong: the latest lines, how much detail to log, and the whole log to
+/// copy or save for a bug report.
+namespace rqa.gui
+
+priv const LEVELS: [std.log.Level; 3] = [std.log.Level.Info, std.log.Level.Debug, std.log.Level.Trace]
+
+fn logs_sheet(mut a: App, mut ui: sp.Ui, t: Theme) {
+    let was = a.panel == .Some(Panel.Logs)
+    let open = sheet(mut ui, t, "Logs", was, 680.0) { ui =>
+        ui.col(w: .Fill, pad_x: 22.0, pad_t: 16.0, pad_b: 22.0, gap: 12.0) { ui =>
+            ui.row(w: .Fill, gap: 8.0, align: .Center, wrap: true) { ui =>
+                ui.text("Detail", GROUP.ink(t.muted))
+                let level: u64 = match a.log_level { .Debug => 1, .Trace => 2, _ => 0 }
+                if segments(mut ui, t, "Detail", level, ["Info", "Debug", "Trace"]) is .Some(i) {
+                    a.log_level = LEVELS[i]
+                    a.order(.SetLogLevel(LEVELS[i]))
+                }
+                ui.block(w: .Fill)
+                if pill(mut ui, t, "Copy all") { a.order(.CopyLogs) }
+                if pill(mut ui, t, "Save…") { a.order(.Ask(.Logs)) }
+            }
+            ui.list("log-lines", a.log_tail.len(), 16.0, vary: true, stick_end: true, first: a.log_first.to_i64(), row: .{ pad_b: 3.0 }, style: .{ w: .Fill, h: .Px(340.0), pad: 12.0, bg: t.well, border: 1.0, border_color: t.line }) { ui, i =>
+                log_line(mut ui, a.log_tail[i], t)
+            }
+            ui.text("Last $LOG_TAIL lines. Copy or save the full log for bug reports.", SMALL.ink(t.faint))
+        }
+    }
+    if was && !open { a.panel = .None }
+}
+
+/// A line with its time faded and its level colored, wrapping as one paragraph.
+priv fn log_line(mut ui: sp.Ui, line: str, t: Theme) {
+    let words = std.text.split_whitespace(line)
+    let ink = if words.len() < 2 { sp.NO_COLOR } else {
+        match words[1] { "ERROR" => t.bad, "WARN" => t.warn, "INFO" => t.accent, "DEBUG" => t.faint, "TRACE" => t.faint, _ => sp.NO_COLOR }
+    }
+    // One that isn't a time and a level, as it is
+    if !ink.is_set() {
+        ui.text(line, .{ w: .Fill, selectable: true, ..MONO.ink(t.muted) })
+        return
+    }
+    let (time, level) = (words[0].clone(), words[1].clone())
+    let at = line.find(level) ?? 0
+    let message = line[at + level.len()..].trim_start().clone()
+    // 2026-11-07T21:12:40.120Z shows as 21:12:40
+    let from = time.find("T") ?? time.len()
+    if time.len() >= from + 9 { time = time[from + 1..from + 9].clone() }
+    let gap = std.text.repeat(" ", 5 - std.num.min(level.len(), 5))
+    ui.rich(.{ w: .Fill, selectable: true, ..MONO.ink(t.text) }) { mut p =>
+        p.text("$time  ", fg: t.faint)
+        p.text("$level$gap  ", fg: ink)
+        p.text(message)
+    }
+}

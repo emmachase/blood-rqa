@@ -1,0 +1,126 @@
+/// Requests over HTTPS.
+///
+/// What goes wrong is told without the address: the warp history's has the account's authkey in it.
+namespace rqa
+
+/// What a server answered.
+pub struct WebAnswer { pub status: u32, pub body: Vec<u8> }
+
+/// Why there was no answer.
+@derive(Eq, Show)
+pub struct WebError { pub text: str }
+
+/// The most an answer may hold, unless a caller allows for more.
+pub const MOST_ANSWER: u64 = 64 * 1024 * 1024
+
+/// How many times a server may send a request on elsewhere.
+priv const MOST_REDIRECTS: u64 = 10
+
+/// How much of an answer is read at a time.
+priv const READ_BYTES: u64 = 65536
+
+/// How far a download is: the bytes there are, and all there will be, when the server says.
+pub struct Progress { pub got: u64, pub total: Option<u64> }
+
+/// An https address to ask for, and how.
+pub struct Ask {
+    pub url: str
+    /// Go along to the address itself, not to where a redirect leads
+    pub headers: Vec<(str, str)> = []
+    /// Each step may take this long: connecting, answering, and every part of the answer
+    pub timeout_ms: u64
+    /// Whether the server may send it on elsewhere
+    pub redirects: bool = false
+    pub most: u64 = MOST_ANSWER
+}
+
+/// Asks for an address. `progress` hears of every part that comes in, and stops it by returning false.
+pub fn fetch(ask: Ask, progress: |Progress| -> bool) -> WebAnswer needs { http.Client } fails { WebError } {
+    let url = ask.url.clone()
+    for hop in 0..MOST_REDIRECTS + 1 {
+        let request = http.ClientRequest.get(url).with_max_response_bytes(ask.most).with_timeout(http.ClientTimeout {
+            connect_ms: ask.timeout_ms, headers_ms: ask.timeout_ms, idle_ms: ask.timeout_ms, total_ms: 0,
+        })
+        if hop == 0 {
+            for (name, value) in ask.headers {
+                request = (move request).with_header(name, value) catch { _ => fail WebError { text: "a header can't be sent" } }
+            }
+        }
+        let answer = http.Client.open(request) catch { e => fail WebError { text: explain(e) } }
+        let (status, headers, body) = http.OpenedResponse.into_parts(move answer)
+        defer http.Client.close_body_quiet(move body)
+        if ask.redirects && (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+            url = next_address(url, headers.get("Location"))?
+            continue
+        }
+        let total: Option<u64> = match headers.get("Content-Length") {
+            .Some(length) => {
+                let n: Option<i64> = try std.num.parse_i64(length)
+                if n is .Some(n) && n >= 0 { .Some(n.to_u64()) } else { .None }
+            },
+            .None => .None,
+        }
+        let got: Vec<u8> = []
+        while true {
+            let part = http.Client.read_body(mut body, READ_BYTES) catch { e => fail WebError { text: explain(e) } }
+            got.push_bytes(part.data)
+            if got.len() > ask.most { fail WebError { text: "the answer is too long" } }
+            if !part.data.is_empty() && !progress(Progress { got: got.len(), total }) { fail WebError { text: "stopped" } }
+            if part.done { break }
+        }
+        return WebAnswer { status: status.to_u32(), body: move got }
+    }
+    fail WebError { text: "the server sent it on too many times" }
+}
+
+/// Where a redirect leads. Only to https.
+priv fn next_address(from: str, location: Option<str>) -> str fails { WebError } {
+    let .Some(to) = location else { fail WebError { text: "the server sent it on to nowhere" } }
+    let base = http.parse_url(from) catch { _ => fail WebError { text: "the address can't be read" } }
+    let next = http.resolve_location(base, to) catch { _ => fail WebError { text: "the server sent it on to an address that can't be read" } }
+    if next.scheme != .Https { fail WebError { text: "the server sent it on to an address that isn't https" } }
+    http.url_text(next)
+}
+
+/// What went wrong, in words. The errors themselves have the address.
+priv fn explain(e: http.ClientError) -> str {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Dns { host, .. } => "couldn't find $host",
+            .Connect { detail } => "couldn't connect: $detail",
+            .Tls { kind: why, detail } => match why {
+                .BadCert | .UnknownCa | .HostnameMismatch | .Expired => "the server's certificate isn't trusted",
+                _ => "couldn't make a secure connection: $detail",
+            },
+            .Timeout { .. } => "the server took too long to answer",
+            .Cancelled => "stopped",
+            .Insecure => "the address isn't https",
+            .InvalidUrl { .. } | .InvalidHeader { .. } => "the address can't be read",
+            _ => "the connection broke off",
+        },
+        .Response { kind, .. } => match kind {
+            .BodyTooLarge { .. } => "the answer is too long",
+            _ => "the answer couldn't be read",
+        },
+    }
+}
+
+test "a redirect leads on, over https only" {
+    assert next_address("https://a.example/x/y?z=1", .Some("/w"))? == "https://a.example/w"
+    assert next_address("https://a.example/x", .Some("https://b.example/y?z=1"))? == "https://b.example/y?z=1"
+    let plain = try next_address("https://a.example/x", .Some("http://a.example/x"))
+    let nowhere = try next_address("https://a.example/x", .None)
+    assert plain is .Err(_) && nowhere is .Err(_)
+}
+
+test "an error doesn't have the address" {
+    let secret = "https://a.example/?authkey=secret"
+    let kinds: Vec<http.RequestError> = [
+        http.RequestError.InvalidUrl { detail: "bad url: $secret" }, .Insecure, .Timeout { phase: .Connect }, .Cancelled,
+        .Transport { detail: "to $secret" }, .BodyRead { detail: "from $secret" }, .Downgrade { target: secret.clone() },
+        .BadRedirect { detail: "to $secret" },
+    ]
+    for kind in move kinds {
+        assert !explain(.Request { method: .Get, url: secret.clone(), kind }).contains("secret")
+    }
+}

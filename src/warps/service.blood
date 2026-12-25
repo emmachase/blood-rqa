@@ -1,0 +1,691 @@
+/// Runs the warp database on a thread of its own: keeps what the capture sees, syncs with the game's
+/// history when there's an authkey to do it with, and reports how each account stands.
+///
+/// Live pulls only get their ids once the history has them, which can take an hour. While any are waiting
+/// and the authkey still works, the service asks the history again every few minutes.
+///
+/// Commands are handled one at a time, in the order they're sent.
+namespace rqa.warps
+
+/// How long to wait after a sync failed before trying again.
+priv const RETRY_AFTER_FAILURE: i64 = 10 * 60
+
+pub enum WarpCommand {
+    /// What the capture learned about an account. Its warps, the authkey and the banners are kept
+    Capture(rqa.Captured),
+    /// Fetch the account's history now
+    Sync(u32),
+    /// Look for an authkey in the game's web cache
+    FindCachedKey,
+    /// An authkey from a link the user pasted
+    UseLink(str),
+    /// Import a Star Rail Station backup into the account, from the named profile or the one that fits
+    ImportSrs { path: str, uid: u32, profile: Option<str> },
+    /// Write the account's whole history to a CSV file
+    ExportCsv { path: str, uid: u32 },
+    /// Import the pulls in a CSV file into the account
+    ImportCsv { path: str, uid: u32 },
+    /// Report the account
+    Show(u32),
+    /// Pin a correction to the pull in row `anchor` of the account's `pool` ([[POOL_START]] for before its
+    /// first), in place of one there. An empty one removes it
+    Correct { uid: u32, pool: Pool, anchor: i64, place: Place, correction: Correction },
+    /// Stop once the commands sent before are done
+    Stop,
+}
+
+/// The account the service shows when there's none: no warps, only the running banners.
+pub const NO_ACCOUNT: u32 = 0
+
+/// What the service tells the window.
+pub enum WarpUpdate {
+    /// The database couldn't be opened, nothing is kept this run
+    Unavailable(str),
+    /// Accounts with warps kept, the latest first
+    Accounts(Vec<u32>),
+    Summary(Summary),
+    /// What the command `job` is doing, none when it's done. A command's job is what
+    /// [[WarpService]].send returned for it
+    Busy { job: u64, what: Option<str> },
+    Notice(Notice),
+    /// Warps were imported into the account, after its summary
+    Imported(u32),
+    /// The backup has several profiles and none clearly is the account
+    ChooseProfile { path: str, uid: u32, profiles: Vec<ProfileChoice> },
+}
+
+@derive(Eq)
+pub struct ProfileChoice {
+    pub key: str
+    pub name: str
+    pub pulls: u64
+    /// When its newest pull was made
+    pub latest: Option<i64>
+    /// Its pull ids end in the account's uid
+    pub fits: bool
+}
+
+/// What the rest of the app talks to the service through. Has to be released.
+pub struct WarpService {
+    priv inbox: std.sync.Channel<(u64, WarpCommand)>
+    priv sent: std.sync.Mutex<u64>
+}
+
+pub fn WarpService.new() -> WarpService {
+    WarpService { inbox: std.sync.Channel.unbounded(), sent: std.sync.Mutex.new(0u64) }
+}
+
+pub fn WarpService.release(move s: WarpService) {
+    let WarpService { inbox, sent } = move s
+    std.sync.Channel.release(move inbox)
+    let _ = std.sync.Mutex.into_inner(move sent)
+}
+
+/// Queues the command, and returns the job [[WarpUpdate]].Busy tells of it by.
+pub fn WarpService.send(s: WarpService, move command: WarpCommand) -> u64 {
+    let job = s.sent.with { mut n =>
+        n += 1
+        n
+    }
+    let _ = s.inbox.try_send((job, move command))
+    job
+}
+
+/// Keeps warps in the database at `path` until it's told to stop. `profile` is the user's own folder, where
+/// the game's cache is looked for.
+pub fn WarpService.run(s: WarpService, path: Option<str>, profile: str, report: |move WarpUpdate|)
+    needs { http.Client, std.Log, std.sys.Clock, std.sys.Fs } {
+    let .Some(file) = path else {
+        std.Log.error("there's no folder to keep the warp database in")
+        report(.Unavailable("There's no folder to keep it in"))
+        return
+    }
+    if (try std.path.parent_in(.Windows, file)) is .Ok(dir) { let _ = try std.sys.Fs.make_dir_all(dir) }
+    let state = WarpState.new(profile)
+    let waiting: Vec<(u64, WarpCommand)> = []
+    let begun = false
+    // How often in a row it couldn't be opened. Another copy may only hold it a moment
+    let failed: u64 = 0
+    let stopping = false
+    let tries: u64 = 0
+    while true {
+        if begun && waiting.is_empty() {
+            if stopping { return }
+            let wait = state.until_due(unix_now())
+            if wait > 0 {
+                stopping = s.hear(wait, mut waiting)
+                continue
+            }
+        }
+        // Only open while there's something to do, so another copy of the archiver gets to it as well
+        let opened = try Store.open(file)
+        match move opened {
+            .Ok(store) => {
+                failed = 0
+                let w = WarpWorker.new(move store, move state)
+                if !begun {
+                    begun = true
+                    std.Log.info("keeping warps in $file")
+                    w.begin(report)
+                }
+                w.work(waiting, report)
+                waiting.clear()
+                state = w.close()
+            },
+            .Err(e) => {
+                failed += 1
+                if failed == QUIET_TRIES {
+                    std.Log.error("couldn't open the warp database: ${e.text}")
+                    report(.Unavailable("Couldn't open $file: ${e.text}"))
+                }
+                if stopping {
+                    tries += 1
+                    if tries == LAST_TRIES {
+                        if !waiting.is_empty() { std.Log.error("the last warps seen weren't kept", [.Uint("commands", waiting.len())]) }
+                        return
+                    }
+                    std.sys.Clock.sleep(std.time.seconds(1))
+                } else {
+                    stopping = s.hear(if failed < QUIET_TRIES { 1 } else { OPEN_AGAIN_AFTER }, mut waiting)
+                }
+            },
+        }
+    }
+}
+
+/// How often it's tried, a second apart, before saying the database can't be opened.
+priv const QUIET_TRIES: u64 = 5
+/// How long until it's tried again after that, in seconds.
+priv const OPEN_AGAIN_AFTER: i64 = 5
+/// How often it's tried, a second apart, before exiting without having kept everything.
+priv const LAST_TRIES: u64 = 5
+
+/// Waits up to `seconds` for a command, and adds it to `waiting` with those right behind it. Returns whether
+/// it was told to stop.
+priv fn WarpService.hear(s: WarpService, seconds: i64, mut waiting: Vec<(u64, WarpCommand)>) -> bool {
+    let wait = seconds.to_u64() * 1_000_000_000
+    while true {
+        let heard = s.inbox.recv_timeout(wait)
+        let .Ok((job, command)) = move heard else { return s.inbox.is_closed() }
+        wait = 0
+        if command is .Stop { return true }
+        // Most of what the capture learns isn't about warps, and would only pile up
+        if command is .Capture(c) && !(c.event is .Pulled(_) || c.event is .WarpAuthkey(_) || c.event is .Banners(_)) { continue }
+        waiting.push((job, move command))
+    }
+    false
+}
+
+/// What the service remembers while the database is closed.
+struct WarpState {
+    db: rqa.Database
+    profile: str
+    /// When to look for the account's live pulls in the history next, in Unix seconds
+    due: Map<u32, i64>
+    /// Accounts whose last full sync failed, the next one is full again
+    full_pending: Set<u32>
+}
+
+fn WarpState.new(profile: str) -> WarpState {
+    WarpState { db: rqa.Database.load(), profile: profile.clone(), due: Map.new(), full_pending: Set.new() }
+}
+
+/// How many seconds until an account is due. Not longer than a minute, so a clock that's set or a computer
+/// that slept doesn't put it off.
+priv fn WarpState.until_due(s: WarpState, now: i64) -> i64 {
+    let wait: i64 = 60
+    for (_, at) in s.due.entries() { wait = std.num.min(wait, std.num.max(at - now, 0i64)) }
+    wait
+}
+
+/// The service with the database open.
+struct WarpWorker {
+    store: Store
+    db: rqa.Database
+    profile: str
+    due: Map<u32, i64>
+    full_pending: Set<u32>
+    /// The command being handled, 0 for what the worker does on its own
+    job: u64
+}
+
+fn WarpWorker.new(move store: Store, move state: WarpState) -> WarpWorker {
+    let WarpState { db, profile, due, full_pending } = move state
+    WarpWorker { store: move store, db: move db, profile: move profile, due: move due, full_pending: move full_pending, job: 0 }
+}
+
+fn WarpWorker.close(move w: WarpWorker) -> WarpState needs { std.sys.Fs } {
+    let WarpWorker { store, db, profile, due, full_pending, .. } = move w
+    store.close()
+    WarpState { db: move db, profile: move profile, due: move due, full_pending: move full_pending }
+}
+
+priv fn unix_now() -> i64 needs { std.sys.Clock } { std.i64.div_floor(std.time.wall_ns(), 1_000_000_000) }
+
+/// The first time the database is open.
+priv fn WarpWorker.begin(mut w: WarpWorker, report: |move WarpUpdate|) needs { std.Log, std.sys.Clock, std.sys.Fs } {
+    if (try w.store.add_known_banners(baked_banners())) is .Err(e) {
+        std.Log.warn("couldn't keep the banners this version knows: ${e.text}")
+    }
+    w.report_accounts(report)
+    // Live pulls left waiting last time get looked for again
+    for uid in (w.store.accounts() catch { _ => [] }) { w.schedule(uid) }
+}
+
+/// Handles the commands, and looks for live pulls in the history when it's time.
+priv fn WarpWorker.work(mut w: WarpWorker, commands: [(u64, WarpCommand)], report: |move WarpUpdate|)
+    needs { http.Client, std.Log, std.sys.Clock, std.sys.Fs } {
+    for i in 0..commands.len {
+        w.job = commands[i].0
+        w.handle(commands[i].1, report)
+        w.job = 0
+    }
+    let now = unix_now()
+    let due: Vec<u32> = [uid for (uid, at) in w.due.entries() if at <= now]
+    for uid in due {
+        let _ = w.due.remove(uid)
+        w.sync(uid, false, report)
+    }
+}
+
+fn WarpWorker.handle(mut w: WarpWorker, command: WarpCommand, report: |move WarpUpdate|)
+    needs { http.Client, std.Log, std.sys.Clock, std.sys.Fs } {
+    match command {
+        .Capture(c) => w.keep(c, report),
+        .Sync(uid) => w.sync(uid, true, report),
+        .FindCachedKey => {
+            let done = try key_from_game_cache(w.profile)
+            match done {
+                .Ok(key) => w.adopt_key(key, .Cache, report),
+                .Err(e) => report(.Notice(.NoCachedKey(e.text))),
+            }
+        },
+        .UseLink(link) => match key_from_link(link) {
+            .Some(key) => w.adopt_key(key, .Link, report),
+            .None => report(.Notice(.NotAHistoryLink)),
+        },
+        .ImportSrs { path, uid, profile } => w.import_srs(path, uid, profile, report),
+        .ExportCsv { path, uid } => w.export_csv(path, uid, report),
+        .ImportCsv { path, uid } => w.import_csv(path, uid, report),
+        .Show(uid) => w.show(uid, report),
+        .Correct { uid, pool, anchor, place, correction } => {
+            if (try w.store.set_correction(uid, pool, anchor, place, correction)) is .Err(e) {
+                std.Log.error("couldn't keep the correction: ${e.text}")
+                report(.Notice(.CorrectionFailed(e.text)))
+            }
+            w.show(uid, report)
+        },
+        .Stop => {},
+    }
+    // The app shows these as busy from the moment it sends them, so however they end (an expired key, no
+    // key in the cache, a link without one) it has to hear they're done
+    if command is .Sync(_) || command is .FindCachedKey || command is .UseLink(_) { w.busy(.None, report) }
+}
+
+/// Keeps what the capture learned.
+priv fn WarpWorker.keep(mut w: WarpWorker, c: rqa.Captured, report: |move WarpUpdate|)
+    needs { http.Client, std.Log, std.sys.Clock, std.sys.Fs } {
+    match c.event {
+        .Pulled(request) => {
+            let done = try w.store.record_live(c.uid, request)
+            match done {
+                .Ok(new) => {
+                    if !new { return }
+                    std.Log.info("kept a warp", [
+                        .Uint("uid", c.uid.to_u64()), .Uint("gacha_id", request.gacha_id.to_u64()), .Uint("pulls", request.items.len()),
+                    ])
+                    w.schedule(c.uid)
+                    w.report_accounts(report)
+                    w.show(c.uid, report)
+                },
+                .Err(e) => std.Log.error("couldn't keep a warp: ${e.text}"),
+            }
+        },
+        .WarpAuthkey(authkey) => {
+            std.Log.info("the game handed out a warp history authkey", [.Uint("uid", c.uid.to_u64())])
+            w.use_key(c.uid, HistoryKey.for_account(c.uid, authkey.clone()), .Capture, report)
+        },
+        .Banners(banners) => {
+            if (try w.store.save_banners(banners)) is .Err(e) { std.Log.warn("couldn't keep the banners: ${e.text}") }
+            // They come in after the login, which already had the account shown
+            w.show(c.uid, report)
+        },
+        _ => {},
+    }
+}
+
+/// A key whose account isn't known yet: find out whose it is from the history.
+priv fn WarpWorker.adopt_key(mut w: WarpWorker, key: HistoryKey, origin: KeyOrigin, report: |move WarpUpdate|)
+    needs { http.Client, std.Log, std.sys.Clock, std.sys.Fs } {
+    w.busy(.Some("Checking the authkey…"), report)
+    let account = try key_account(key)
+    w.busy(.None, report)
+    match account {
+        .Ok(.Some(uid)) => w.use_key(uid, key, origin, report),
+        .Ok(.None) => report(.Notice(.NoWarps)),
+        .Err(e) => report(.Notice(if e == .Expired { Notice.KeyExpired } else { Notice.KeyFailed(e.clone()) })),
+    }
+}
+
+priv fn WarpWorker.use_key(mut w: WarpWorker, uid: u32, key: HistoryKey, origin: KeyOrigin, report: |move WarpUpdate|)
+    needs { http.Client, std.Log, std.sys.Clock, std.sys.Fs } {
+    if (try w.store.set_authkey(uid, key, origin, unix_now())) is .Err(e) {
+        std.Log.error("couldn't save the authkey: ${e.text}")
+        report(.Notice(.KeySaveFailed(e.text)))
+        return
+    }
+    w.report_accounts(report)
+    w.sync(uid, true, report)
+}
+
+/// Plans the next look for the account's live pulls: once the hour of the oldest one waiting has been
+/// published, or not at all when none are waiting or the key no longer works.
+priv fn WarpWorker.schedule(mut w: WarpWorker, uid: u32) needs { std.Log, std.sys.Clock, std.sys.Fs } {
+    let now = unix_now()
+    let done = try w.store.next_look(uid, now)
+    match done {
+        .Ok(.Some(at)) => {
+            std.Log.info("looking for the live pulls in the history later", [
+                .Uint("uid", uid.to_u64()), .Int("in_minutes", (at - now) / 60),
+            ])
+            w.due.insert(uid, std.num.max(at, now + 5))
+        },
+        .Ok(.None) => { let _ = w.due.remove(uid) },
+        .Err(e) => {
+            std.Log.warn("couldn't plan when to look for the live pulls: ${e.text}", [.Uint("uid", uid.to_u64())])
+            let _ = w.due.remove(uid)
+        },
+    }
+}
+
+/// Tries a failed sync again in a while, as long as the key works.
+priv fn WarpWorker.retry_later(mut w: WarpWorker, uid: u32) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let now = unix_now()
+    let .Ok(.Some(key)) = (try w.store.key_state(uid)) else { return false }
+    if !key.is_usable(now) { return false }
+    let at = now + RETRY_AFTER_FAILURE
+    w.due.insert(uid, std.num.min(w.due.get_cloned(uid) ?? at, at))
+    true
+}
+
+/// Brings the account up to date with the game's history. `asked` is when the user did: it looks at every
+/// pool and always says how it went. On the schedule, it looks only at the pools with live pulls waiting,
+/// and says nothing when nothing changed.
+priv fn WarpWorker.sync(mut w: WarpWorker, uid: u32, asked: bool, report: |move WarpUpdate|)
+    needs { http.Client, std.Log, std.sys.Clock, std.sys.Fs } {
+    let .Ok(.Some(key)) = (try w.store.authkey(uid)) else {
+        if asked { report(.Notice(.NoKeyToSync)) }
+        return
+    }
+    let full = asked || w.full_pending.contains(uid)
+    let pools: Vec<Pool> = if full { [p for p in POOLS] } else {
+        w.store.unconfirmed_pools(uid) catch {
+            e => {
+                std.Log.warn("couldn't read which pools have live pulls waiting: ${e.text}", [.Uint("uid", uid.to_u64())])
+                []
+            }
+        }
+    }
+    if pools.is_empty() {
+        w.schedule(uid)
+        return
+    }
+    let known: Set<i64> = w.store.history_ids(uid) catch {
+        e => {
+            std.Log.warn("couldn't read the pulls already synced, fetching them all: ${e.text}", [.Uint("uid", uid.to_u64())])
+            Set.new()
+        }
+    }
+
+    let (fetched, failure) = read_pools(key.key, pools, known, if asked { .Some(w.job) } else { .None }, report)
+    if asked { w.busy(.None, report) }
+
+    for p in fetched {
+        if p.uid == uid { continue }
+        std.Log.warn("the authkey is another account's", [.Uint("uid", uid.to_u64()), .Uint("other", p.uid.to_u64())])
+        w.forget_key(uid)
+        report(.Notice(.KeyOfAnotherAccount(p.uid)))
+        w.report_accounts(report)
+        w.show(uid, report)
+        return
+    }
+    match failure {
+        .Some(e) => w.sync_failed(uid, e, fetched, full, asked, report),
+        .None => w.sync_succeeded(uid, fetched, pools, full, asked, report),
+    }
+}
+
+/// The new pulls of each pool, up to the first that fails, and why it did. `job` is who to tell how far it
+/// is: a timed sync didn't set the busy state, so it isn't its to change.
+priv fn read_pools(
+    key: HistoryKey, pools: [Pool], known: Set<i64>, job: Option<u64>, report: |move WarpUpdate|,
+) -> (Vec<Pull>, Option<ApiError>) needs { http.Client, std.Log, std.sys.Clock } {
+    let fetched: Vec<Pull> = []
+    for i in 0..pools.len {
+        if i > 0 { pause_between() }
+        let label = pools[i].label()
+        let before = fetched.len()
+        let got = try read_history(key, pools[i], known, { count =>
+            if job is .Some(n) { report(.Busy { job: n, what: .Some("Syncing $label warps… ${before + count}") }) }
+        })
+        match got {
+            .Ok(pulls) => { for p in pulls { fetched.push(p) } },
+            .Err(e) => { return (fetched, .Some(e.clone())) },
+        }
+    }
+    (fetched, .None)
+}
+
+priv fn WarpWorker.sync_failed(
+    mut w: WarpWorker, uid: u32, error: ApiError, fetched: [Pull], full: bool, asked: bool, report: |move WarpUpdate|,
+) needs { std.Log, std.sys.Clock, std.sys.Fs } {
+    std.Log.warn("couldn't sync warps: ${error.text()}", [.Uint("uid", uid.to_u64())])
+    // The pools fetched before it failed are whole, keep them. The one it failed in isn't: keeping its
+    // newest pulls would let the next sync stop at them, short of the rest
+    if !fetched.is_empty() {
+        let done = try w.store.merge_history(uid, fetched, FROM_API)
+        match done {
+            .Ok(merged) => std.Log.info("kept what synced before the failure", [
+                .Uint("uid", uid.to_u64()), .Uint("added", merged.added), .Uint("confirmed", merged.confirmed),
+            ]),
+            .Err(e) => std.Log.error("couldn't keep the synced warps: ${e.text}"),
+        }
+    }
+    w.mark_synced(uid, .Some(error.text()))
+    match error {
+        .Expired => {
+            w.forget_key(uid)
+            report(.Notice(.KeyExpired))
+        },
+        .Rejected(_) => {
+            w.forget_key(uid)
+            report(.Notice(.KeyRefused(error.clone())))
+        },
+        _ => {
+            // Slowed down or offline: the key still works, try again in a while
+            if full { let _ = w.full_pending.insert(uid) }
+            let retrying = w.retry_later(uid)
+            if asked { report(.Notice(.SyncFailed { error: error.clone(), retrying })) }
+        },
+    }
+    w.show(uid, report)
+}
+
+priv fn WarpWorker.sync_succeeded(
+    mut w: WarpWorker, uid: u32, fetched: [Pull], pools: [Pool], full: bool, asked: bool, report: |move WarpUpdate|,
+) needs { std.Log, std.sys.Clock, std.sys.Fs } {
+    let merged = try w.store.merge_history(uid, fetched, FROM_API)
+    if merged is .Err(e) {
+        // The live pulls haven't found theirs in the history then, so none of them are stale yet
+        std.Log.error("couldn't keep the synced warps: ${e.text}")
+        w.mark_synced(uid, .Some(e.text.clone()))
+        if full { let _ = w.full_pending.insert(uid) }
+        let _ = w.retry_later(uid)
+        report(.Notice(.KeepFailed(e.text.clone())))
+        w.show(uid, report)
+        return
+    }
+    let done = try w.store.drop_stale_live(uid, pools, unix_now() - STALE_AFTER)
+    match done {
+        .Ok(dropped) => {
+            if dropped > 0 {
+                std.Log.warn("dropped live pulls the history never recognized", [.Uint("uid", uid.to_u64()), .Uint("dropped", dropped)])
+            }
+        },
+        .Err(e) => std.Log.warn("couldn't drop stale live pulls: ${e.text}", [.Uint("uid", uid.to_u64())]),
+    }
+    w.mark_synced(uid, .None)
+    if full { let _ = w.full_pending.remove(uid) }
+    let waiting = w.store.unconfirmed(uid) catch { _ => 0 }
+    w.schedule(uid)
+    match merged {
+        .Ok(m) => {
+            std.Log.info("synced warps", [
+                .Uint("uid", uid.to_u64()), .Uint("added", m.added), .Uint("confirmed", m.confirmed), .Uint("waiting", waiting),
+            ])
+            if asked || m.added + m.confirmed > 0 {
+                report(.Notice(.Synced { added: m.added, confirmed: m.confirmed, waiting }))
+            }
+        },
+        .Err(_) => {},
+    }
+    w.report_accounts(report)
+    w.show(uid, report)
+}
+
+priv fn WarpWorker.mark_synced(mut w: WarpWorker, uid: u32, error: Option<str>) needs { std.Log, std.sys.Clock, std.sys.Fs } {
+    if (try w.store.set_synced(uid, unix_now(), error)) is .Err(e) {
+        std.Log.warn("couldn't note the sync: ${e.text}", [.Uint("uid", uid.to_u64())])
+    }
+}
+
+/// Stops using the account's key: it expired, was refused, or is another account's.
+priv fn WarpWorker.forget_key(mut w: WarpWorker, uid: u32) needs { std.Log, std.sys.Fs } {
+    if (try w.store.delete_authkey(uid)) is .Err(e) {
+        std.Log.warn("couldn't forget the authkey: ${e.text}", [.Uint("uid", uid.to_u64())])
+    }
+    let _ = w.due.remove(uid)
+    let _ = w.full_pending.remove(uid)
+}
+
+priv fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { NotReadable } {
+    let data = std.sys.Fs.read(path) catch { e => fail NotReadable { text: e.kind.message() } }
+    std.bytes.to_str(data) catch { _ => fail NotReadable { text: "it isn't a text file" } }
+}
+
+priv fn WarpWorker.import_srs(mut w: WarpWorker, path: str, uid: u32, wanted: Option<str>, report: |move WarpUpdate|)
+    needs { std.Log, std.sys.Clock, std.sys.Fs } {
+    w.busy(.Some("Reading the backup…"), report)
+    let read = try { read_backup(read_text_file(path) catch { e => fail NotReadable { text: "couldn't read it: ${e.text}" } })? }
+    w.busy(.None, report)
+    let profiles = match read {
+        .Ok(found) => found,
+        .Err(e) => {
+            report(.Notice(.Unreadable { path: .None, error: e.text }))
+            return
+        },
+    }
+    if profiles.is_empty() {
+        report(.Notice(.BackupEmpty))
+        return
+    }
+
+    let chosen: Vec<u64> = match wanted {
+        .Some(key) => [i for i in 0..profiles.len() if profiles[i].key == key],
+        .None => [i for i in 0..profiles.len() if profiles[i].fits(uid)],
+    }
+    if chosen.len() != 1 {
+        let choices: Vec<ProfileChoice> = [ProfileChoice {
+            key: p.key.clone(), name: p.name.clone(), pulls: p.pulls.len(), latest: p.latest(), fits: p.fits(uid),
+        } for p in profiles]
+        report(.ChooseProfile { path: path.clone(), uid, profiles: choices })
+        return
+    }
+    let profile = profiles[chosen[0]].clone()
+    if !profile.fits(uid) {
+        report(.Notice(.ProfileOfAnotherAccount(uid)))
+        return
+    }
+
+    let merged = try w.store.merge_history(uid, profile.pulls, FROM_SRS)
+    if (try w.store.add_rate_ups(profile.rate_ups)) is .Err(e) {
+        std.Log.warn("couldn't keep what the backup tells about banners: ${e.text}")
+    }
+    match merged {
+        .Ok(m) => {
+            let done = try w.store.add_corrections_by_id(uid, profile.corrections)
+            match done {
+                .Ok(kept) => {
+                    if kept > 0 {
+                        std.Log.info("kept the pity the backup gives for pulls typed in by hand", [
+                            .Uint("uid", uid.to_u64()), .Uint("kept", kept),
+                        ])
+                    }
+                },
+                .Err(e) => std.Log.warn("couldn't keep the pity the backup gives for pulls typed in by hand: ${e.text}"),
+            }
+            std.Log.info("imported a Star Rail Station backup", [
+                .Uint("uid", uid.to_u64()), .Str("profile", profile.key.clone()), .Uint("added", m.added),
+            ])
+            let new = m.added + m.confirmed
+            report(.Notice(.SrsImported { new, known: profile.pulls.len() - new }))
+        },
+        .Err(e) => report(.Notice(.SrsImportFailed(e.text.clone()))),
+    }
+    w.report_accounts(report)
+    w.show(uid, report)
+    if merged is .Ok(_) { report(.Imported(uid)) }
+}
+
+priv fn WarpWorker.export_csv(mut w: WarpWorker, path: str, uid: u32, report: |move WarpUpdate|)
+    needs { std.Log, std.sys.Fs } {
+    let pulls = w.store.pulls(uid) catch {
+        e => {
+            report(.Notice(.ExportUnreadable(e.text)))
+            return
+        }
+    }
+    pulls.sort_by({ a, b => if a.is_before(b) { .Less } else if b.is_before(a) { .Greater } else { .Equal } })
+    let rate_ups: Map<u32, Featured> = w.store.rate_ups() catch {
+        e => {
+            std.Log.warn("couldn't read what banners feature, exporting without outcomes: ${e.text}")
+            Map.new()
+        }
+    }
+    let account = w.store.account(uid) catch { _ => AccountState {} }
+    let corrections: Map<Pool, Map<(i64, Place), Correction>> = w.store.corrections(uid) catch {
+        e => {
+            std.Log.warn("couldn't read the corrections, exporting without them: ${e.text}")
+            Map.new()
+        }
+    }
+    let outcomes = recorded_outcomes(pulls, rate_ups, corrections, is_complete(account, pulls), { item => w.db.warp_item_rarity(item) })
+    let text = write_csv(pulls, outcomes, { item => w.db.warp_item_name(item) })
+    let done = try std.sys.write_text(path, text)
+    match done {
+        .Ok(_) => {
+            std.Log.info("exported the warps as CSV", [.Uint("uid", uid.to_u64()), .Uint("pulls", pulls.len())])
+            report(.Notice(.Exported { pulls: pulls.len(), path: path.clone() }))
+        },
+        .Err(e) => report(.Notice(.ExportFailed { path: path.clone(), error: e.kind.message() })),
+    }
+}
+
+priv fn WarpWorker.import_csv(mut w: WarpWorker, path: str, uid: u32, report: |move WarpUpdate|)
+    needs { std.Log, std.sys.Clock, std.sys.Fs } {
+    let text = read_text_file(path) catch {
+        e => {
+            report(.Notice(.Unreadable { path: .Some(path.clone()), error: e.text }))
+            return
+        }
+    }
+    let read = read_csv(text, { item => w.db.warp_item_rarity(item) }) catch {
+        e => {
+            report(.Notice(.NotAHistory(e.text)))
+            return
+        }
+    }
+    if read.pulls.is_empty() {
+        report(.Notice(.NoPullsWithIds))
+        return
+    }
+    // Ids end in the account's last two digits, a file of another account's pulls is turned away
+    for p in read.pulls {
+        let id = p.id ?? 0
+        if !owns(uid, id) {
+            report(.Notice(.PullsOfAnotherAccount { pull: id, uid }))
+            return
+        }
+    }
+    let merged = try w.store.merge_history(uid, read.pulls, FROM_CSV)
+    if (try w.store.add_rate_ups(read.rate_ups)) is .Err(e) {
+        std.Log.warn("couldn't keep what the CSV tells about banners: ${e.text}")
+    }
+    match merged {
+        .Ok(m) => {
+            std.Log.info("imported warps from a CSV", [.Uint("uid", uid.to_u64()), .Uint("added", m.added)])
+            let new = m.added + m.confirmed
+            report(.Notice(.CsvImported { new, known: read.pulls.len() - new, without_id: read.without_id }))
+        },
+        .Err(e) => report(.Notice(.CsvImportFailed(e.text.clone()))),
+    }
+    w.report_accounts(report)
+    w.show(uid, report)
+    if merged is .Ok(_) { report(.Imported(uid)) }
+}
+
+priv fn WarpWorker.show(mut w: WarpWorker, uid: u32, report: |move WarpUpdate|) needs { std.Log, std.sys.Clock, std.sys.Fs } {
+    let done = try w.store.summary(w.db, uid, unix_now())
+    match done {
+        .Ok(summary) => report(.Summary(summary)),
+        .Err(e) => std.Log.error("couldn't read the warps: ${e.text}"),
+    }
+}
+
+priv fn WarpWorker.report_accounts(mut w: WarpWorker, report: |move WarpUpdate|) needs { std.sys.Fs } {
+    if (try w.store.accounts()) is .Ok(accounts) { report(.Accounts(accounts)) }
+}
+
+priv fn WarpWorker.busy(w: WarpWorker, what: Option<str>, report: |move WarpUpdate|) {
+    report(.Busy { job: w.job, what: what.clone() })
+}

@@ -1,0 +1,66 @@
+/// Merges what several sources decoded from the same traffic.
+///
+/// The same packet is often seen by more than one source, like two network interfaces. Each
+/// decodes its copies on its own, so a source that misses or mangles a packet only breaks itself,
+/// and a message is passed on the first time any source produces it.
+///
+/// Messages are matched by content. One the game really sends twice is still passed on twice: every
+/// source sees both, and a copy only counts as new once its source has produced it more often than
+/// it has been passed on.
+namespace rqa
+
+/// How long a message is remembered after its latest copy, in nanoseconds. Sources see the same
+/// packet within milliseconds of each other, this only has to outlast one that's briefly behind.
+priv const MESSAGE_TTL: u64 = 60_000_000_000
+/// How often forgotten messages are cleaned up.
+priv const PRUNE_INTERVAL: u64 = 10_000_000_000
+
+/// Identifies a message across sources.
+@derive(Copy, Eq, Hash)
+pub enum MessageKey {
+    Established(u32),
+    Disconnected,
+    Command { conv: u32, id: u16, hash: u64 },
+}
+
+pub fn Command.key(c: Command, conv: u32) -> MessageKey {
+    let h = std.hash.Fnv64.new()
+    h.update(c.header)
+    // Where the header ends matters too
+    h.update([0xFF])
+    h.update(c.data)
+    .Command { conv, id: c.id, hash: h.finish() }
+}
+
+priv struct Seen {
+    /// How often it has been passed on
+    delivered: u32
+    /// How often each source has produced it
+    produced: Map<u64, u32>
+    last: u64
+}
+
+pub struct Merger {
+    priv seen: Map<MessageKey, Seen>
+    priv pruned: u64
+}
+
+/// `now` is the monotonic clock's, in nanoseconds, here and below.
+pub fn Merger.new(now: u64) -> Merger { Merger { seen: Map.new(), pruned: now } }
+
+/// Whether `source` producing `key` is news, rather than a copy of something another source
+/// already produced.
+pub fn Merger.accept(mut m: Merger, source: u64, key: MessageKey, now: u64) -> bool {
+    if now - m.pruned >= PRUNE_INTERVAL {
+        m.pruned = now
+        m.seen.retain { _, s => now - s.last < MESSAGE_TTL }
+    }
+    let seen = m.seen.remove(key) ?? Seen { delivered: 0, produced: Map.new(), last: now }
+    seen.last = now
+    let produced = (seen.produced.get_cloned(source) ?? 0) + 1
+    seen.produced.insert(source, produced)
+    let news = produced > seen.delivered
+    if news { seen.delivered = produced }
+    m.seen.insert(key, move seen)
+    news
+}

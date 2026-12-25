@@ -1,0 +1,283 @@
+/// The warp database: merging, corrections, banners and what it refuses.
+namespace rqa.warps
+
+priv const OWNER: u32 = 602857786
+priv const FIRST: i64 = 1777245000000100086
+
+priv fn past(id: i64, gacha_id: u32, item_id: u32, time: i64) -> Pull {
+    Pull {
+        id: .Some(id), uid: OWNER, pool: Pool.from_gacha_id(gacha_id) ?? .Standard, gacha_id, item_id, rarity: 3, time,
+        request_no: .None, batch_index: 0, sources: FROM_API, row: .None,
+    }
+}
+
+/// A request the capture saw, of 3 stars.
+priv fn seen(request_no: Option<u32>, gacha_id: u32, items: [u32], time: i64) -> rqa.Pull {
+    rqa.Pull {
+        gacha_id, request_no, captured_at: time * 1_000_000_000, banner: .None,
+        items: [rqa.PulledItem { item: i, rarity: .Some(3) } for i in items],
+    }
+}
+
+/// `count` pulls of one request, ids following `first`.
+priv fn ten_pull(first: i64, count: i64, time: i64) -> Vec<Pull> {
+    [past(first + n * 100, 2005, 20000 + n.to_u32(), time) for n in 0i64..count]
+}
+
+/// Each pull's request number and place in its request, in the order they were made.
+priv fn requests(mut s: Store) -> Vec<(Option<u32>, u32)> needs { std.Log, std.sys.Fs } fails { StoreError } {
+    let pulls = s.pulls(OWNER)?
+    pulls.sort_by({ a, b => if a.is_before(b) { .Less } else if b.is_before(a) { .Greater } else { .Equal } })
+    [(p.request_no, p.batch_index) for p in pulls]
+}
+
+test "imported requests are numbered even when split over imports" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.Log.Null } {
+        let s = Store.in_memory()?
+        defer { s.close() }
+        let pulls = ten_pull(FIRST, 10, 1_777_245_000)
+        // A single pull a minute later
+        pulls.push(past(FIRST + 5000, 2005, 20000, 1_777_245_060))
+        let _ = s.merge_history(OWNER, pulls[4..pulls.len()], FROM_API)?
+        let _ = s.merge_history(OWNER, pulls, FROM_SRS)?
+        let places = requests(mut s)?
+        assert places.len() == 11 && places[10] == (.None, 0)
+        for i in 0..10 { assert places[i] == (.None, i.to_u32()) }
+    }
+}
+
+test "an import keeps the requests it knows" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.Log.Null } {
+        let s = Store.in_memory()?
+        defer { s.close() }
+        let without = ten_pull(FIRST, 3, 1_777_245_000)
+        let pulls = without.clone()
+        for i in 0..3 {
+            pulls[i].request_no = .Some(1576)
+            pulls[i].batch_index = i.to_u32()
+        }
+        // Pulls the history gave already learn theirs, and a later import without them forgets none
+        let _ = s.merge_history(OWNER, without, FROM_API)?
+        let _ = s.merge_history(OWNER, pulls, FROM_CSV)?
+        let _ = s.merge_history(OWNER, without, FROM_API)?
+        assert requests(mut s)? == [(Option<u32>.Some(1576), 0u32), (Option<u32>.Some(1576), 1), (Option<u32>.Some(1576), 2)]
+    }
+}
+
+test "a request number already taken loses no pulls" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.Log.Null } {
+        let s = Store.in_memory()?
+        defer { s.close() }
+        let pulls = ten_pull(FIRST, 3, 1_777_245_000)
+        for i in 0..3 { pulls[i].request_no = .Some(1576) }
+        assert s.merge_history(OWNER, pulls, FROM_CSV)?.added == 3
+        assert requests(mut s)? == [(Option<u32>.Some(1576), 0u32), (Option<u32>.None, 1), (Option<u32>.None, 2)]
+        // The capture then sees another request with that number
+        assert s.record_live(OWNER, seen(.Some(1576), 2005, [20005], 1_777_300_000))?
+        assert requests(mut s)?[3] == (.None, 0)
+    }
+}
+
+test "live pulls get their ids when the history catches up" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.Log.Null } {
+        let s = Store.in_memory()?
+        defer { s.close() }
+        assert s.record_live(OWNER, seen(.Some(1576), 2142, [20011], 1000))?
+        assert s.record_live(OWNER, seen(.Some(1577), 1001, [20000], 1010))?
+        // Seeing a request twice keeps it once
+        assert !s.record_live(OWNER, seen(.Some(1577), 1001, [20000], 1010))?
+        assert s.unconfirmed(OWNER)? == 2
+        let history = [
+            past(1777245000000100086, 1001, 20005, 900), past(1777245000000200086, 2142, 20011, 1001),
+            past(1777245000000300086, 1001, 20000, 1011),
+        ]
+        assert s.merge_history(OWNER, history, FROM_API)? == Merged { added: 1, confirmed: 2 }
+        assert s.unconfirmed(OWNER)? == 0
+        let pulls = s.pulls(OWNER)?
+        assert pulls.len() == 3
+        let found = false
+        for p in pulls {
+            if p.request_no != .Some(1577) { continue }
+            found = true
+            assert p.id == .Some(1777245000000300086) && p.sources == FROM_LIVE | FROM_API
+        }
+        assert found && s.account(OWNER)?.request_counter == .Some(1577)
+        // The same history again changes nothing
+        assert s.merge_history(OWNER, history, FROM_API)? == Merged { added: 0, confirmed: 0 }
+    }
+}
+
+test "a counter that goes back isn't taken for a kept request" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.Log.Null } {
+        let s = Store.in_memory()?
+        defer { s.close() }
+        assert s.record_live(OWNER, seen(.Some(1576), 2142, [20011], 1000))?
+        // The same number on another banner, much later: the counter started over. Then a lower one
+        assert s.record_live(OWNER, seen(.Some(1576), 1001, [20000], 1000 + 2 * SAME_REQUEST_WITHIN))?
+        assert s.record_live(OWNER, seen(.Some(12), 1001, [20001], 1000 + 3 * SAME_REQUEST_WITHIN))?
+        assert s.unconfirmed(OWNER)? == 3
+        // The counter stays where it was, and the first request again is still kept once
+        assert s.account(OWNER)?.request_counter == .Some(1576)
+        assert !s.record_live(OWNER, seen(.Some(1576), 2142, [20011], 1005))?
+    }
+}
+
+test "requests without a counter are kept once, and apart on different banners" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.Log.Null } {
+        let s = Store.in_memory()?
+        defer { s.close() }
+        assert s.record_live(OWNER, seen(.None, 1001, [20000], 1000))?
+        assert !s.record_live(OWNER, seen(.None, 1001, [20000], 1000))?
+        assert s.record_live(OWNER, seen(.None, 2142, [20000], 1000))?
+        let history = [past(1777245000000100086, 1001, 20000, 1000), past(1777245000000300086, 2142, 20000, 1000)]
+        assert s.merge_history(OWNER, history, FROM_API)? == Merged { added: 0, confirmed: 2 }
+    }
+}
+
+test "two accounts can have the same pull id" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.Log.Null } {
+        let s = Store.in_memory()?
+        defer { s.close() }
+        let _ = s.merge_history(OWNER, [past(100086, 1001, 20000, 5)], FROM_API)?
+        assert s.merge_history(OWNER + 100, [past(100086, 1001, 20001, 5)], FROM_API)?.added == 1
+        assert s.pulls(OWNER)?[0].item_id == 20000 && s.pulls(OWNER + 100)?[0].item_id == 20001
+        // One that isn't the account's is left out
+        assert s.merge_history(OWNER, [past(100087, 1001, 20001, 5)], FROM_API)?.added == 0
+    }
+}
+
+test "live pulls the history never recognized are dropped, and corrections after them move" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.Log.Null } {
+        let s = Store.in_memory()?
+        defer { s.close() }
+        let _ = s.merge_history(OWNER, [past(FIRST, 1001, 20000, 1000)], FROM_API)?
+        let _ = s.record_live(OWNER, seen(.Some(1), 1001, [20001], 2000))?
+        let _ = s.record_live(OWNER, seen(.Some(2), 2142, [20011], 2000))?
+        let _ = s.record_live(OWNER, seen(.Some(3), 1001, [20001], 9000))?
+        let live: i64 = 0
+        let before: i64 = 0
+        for p in s.pulls(OWNER)? {
+            if p.id is .Some(_) { before = p.row ?? 0 } else if p.request_no == .Some(1) { live = p.row ?? 0 }
+        }
+        let set = Correction { pity5: .Some(40) }
+        s.set_correction(OWNER, .Standard, live, .After, set)?
+        // Only the pools synced, and only what's older than the history
+        assert s.drop_stale_live(OWNER, [Pool.Standard], 5000)? == 1
+        assert s.unconfirmed(OWNER)? == 2
+        let kept: Map<(i64, Place), Correction> = s.corrections(OWNER)?.get_cloned(.Standard) ?? Map.new()
+        assert kept.len() == 1 && kept.get_cloned((before, .After)) == .Some(set)
+    }
+}
+
+test "corrections are kept, removed by an empty one, and an import leaves the user's alone" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.Log.Null } {
+        let s = Store.in_memory()?
+        defer { s.close() }
+        let set = Correction { pity5: .Some(40), guarantee5: .Some(true), guarantee4: .Some(false), outcome: .Some(.Lost) }
+        s.set_correction(OWNER, .Character, POOL_START, .After, set)?
+        let kept: Map<(i64, Place), Correction> = s.corrections(OWNER)?.get_cloned(.Character) ?? Map.new()
+        assert kept.get_cloned((POOL_START, .After)) == .Some(set)
+        s.set_correction(OWNER, .Character, POOL_START, .After, Correction {})?
+        assert s.corrections(OWNER)?.is_empty()
+
+        let _ = s.merge_history(OWNER, [past(FIRST, 2005, 1006, 1000), past(FIRST + 1000, 2005, 1006, 1100)], FROM_SRS)?
+        let row = s.pulls(OWNER)?[0].row ?? 0
+        s.set_correction(OWNER, .Character, row, .At, Correction { pity5: .Some(80) })?
+        let imported: Vec<CorrectionById> = [CorrectionById { pool: .Character, id, place: .At, correction: Correction { pity5: .Some(75) } }
+            for id in [FIRST, FIRST + 1000, FIRST + 9000]]
+        assert s.add_corrections_by_id(OWNER, imported)? == 1
+        let after: Map<(i64, Place), Correction> = s.corrections(OWNER)?.get_cloned(.Character) ?? Map.new()
+        assert after.get_cloned((row, .At)) == .Some(Correction { pity5: .Some(80) })
+    }
+}
+
+priv fn banner(gacha_id: u32, rate_up: [u32]) -> rqa.Banner {
+    rqa.Banner { gacha_id, begin: 1000, end: .Some(2000), rate_up: rate_up.to_vec() }
+}
+
+test "known banners fill in but don't replace the game's" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.Log.Null } {
+        let s = Store.in_memory()?
+        defer { s.close() }
+        s.save_banners([banner(2142, [1511])])?
+        let learned: Map<u32, Featured> = Map.new()
+        learned.insert(2005, Featured { items: [1006], off: [1003] })
+        s.add_rate_ups(learned)?
+        s.add_known_banners([banner(2142, [1]), banner(2005, [1002, 1006])])?
+        let known = s.rate_ups()?
+        assert known.get_cloned(2142) == .Some(Featured { items: [1511], off: [] })
+        assert known.get_cloned(2005) == .Some(Featured { items: [1002, 1006], off: [1003] })
+        assert s.begun_banners(1500)?.len() == 2 && s.begun_banners(500)?.is_empty()
+    }
+}
+
+test "keys are kept until they're forgotten" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.Log.Null } {
+        let s = Store.in_memory()?
+        defer { s.close() }
+        s.set_authkey(OWNER, HistoryKey.for_account(OWNER, "secret"), .Link, 100)?
+        assert s.authkey(OWNER)? is .Some(k) && k.key.authkey == "secret" && k.origin == .Link && k.obtained_at == 100
+        // A key alone makes an account
+        assert s.accounts()? == [OWNER]
+        s.delete_authkey(OWNER)?
+        assert s.authkey(OWNER)? is .None
+    }
+}
+
+test "pulls from an unknown warp type are left out" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.Log.Null } {
+        let s = Store.in_memory()?
+        defer { s.close() }
+        let _ = s.merge_history(OWNER, [past(100086, 1001, 20000, 5)], FROM_API)?
+        s.script("INSERT INTO pulls (uid, pool, gacha_id, item_id, rarity, time, sources) VALUES ($OWNER, 99, 9001, 20000, 3, 6, 4)")?
+        let pulls = s.pulls(OWNER)?
+        assert pulls.len() == 1 && pulls[0].pool == .Standard
+        assert s.unconfirmed_pools(OWNER)?.is_empty()
+    }
+}
+
+test "banners are kept all or none" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.Log.Null } {
+        let s = Store.in_memory()?
+        defer { s.close() }
+        s.script("CREATE TRIGGER refuse BEFORE INSERT ON banners WHEN NEW.gacha_id = 9999
+             BEGIN SELECT RAISE(ABORT, 'refused'); END")?
+        let refused = try s.save_banners([banner(2142, [1506]), banner(9999, [1506])])
+        assert refused is .Err(_)
+        assert s.rate_ups()?.is_empty()
+    }
+}
+
+test "a database from version 1 gains corrections and one from a newer version is refused" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.Log.Null } {
+        let old = bsqlite.Database.open_memory_rw()?
+        let made = try old.exec("$SCHEMA PRAGMA user_version = 1")
+        assert made is .Ok(_)
+        let s = Store.set_up(move old, false)?
+        defer { s.close() }
+        s.set_correction(OWNER, .Character, POOL_START, .After, Correction { pity5: .Some(40) })?
+        assert s.corrections(OWNER)?.len() == 1
+        let newer = bsqlite.Database.open_memory_rw()?
+        let set = try newer.exec("PRAGMA user_version = ${SCHEMA_VERSION + 1}")
+        assert set is .Ok(_)
+        match move (try Store.set_up(move newer, false)) {
+            .Ok(open) => {
+                open.close()
+                assert false
+            },
+            .Err(e) => { assert e.text.contains("newer version") },
+        }
+    }
+}
+
+test "a summary counts requests and the session's pulls" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.Log.Null } {
+        let s = Store.in_memory()?
+        defer { s.close() }
+        let _ = s.record_live(OWNER, seen(.None, 1001, [20000], 1_700_000_000))?
+        let _ = s.record_live(OWNER, seen(.None, 2142, [20000, 20001], 1_700_000_000))?
+        let summary = s.summary(rqa.Database.load(), OWNER, 1_700_000_100)?
+        assert summary.total == 3 && summary.requests == 2 && summary.unconfirmed == 3
+        assert summary.session(1_700_000_000).len() == 3 && summary.session(1_700_000_001).is_empty()
+    }
+}

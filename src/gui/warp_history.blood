@@ -1,0 +1,456 @@
+/// The warp screen's pages under the banner: one warp's whole history, with its numbers, every 5 star and the latest
+/// pulls, and under that where the history comes from, with what may be missing from it. And the sheet that corrects the
+/// pity.
+namespace rqa.gui
+
+/// From this wide the page has two columns: the 5 stars, and beside them the latest pulls, both as tall as the page's
+/// room and scrolling themselves
+priv const TWO_COLUMNS: f32 = 820.0
+/// Room under the page's last card
+priv const PAGE_FOOT: f32 = 28.0
+/// Between the heading and the cards
+priv const HEADING_GAP: f32 = 22.0
+/// The import and export page's card is no wider, its rows read badly stretched
+priv const SOURCES_MAX_W: f32 = 760.0
+/// A 5 star's medallion, and the room each takes in the grid
+priv const MEDALLION: f32 = 54.0
+priv const CELL: f32 = 74.0
+/// How many of the latest pulls are listed, and how many when the list scrolls itself
+priv const LATEST: u64 = 40
+priv const LATEST_SCROLLED: u64 = 150
+/// How wide the import's UID field is, and the list of accounts under it
+priv const IMPORT_UID_W: f32 = 170.0
+
+/// Room around a page's cards: for their shadows, and the tag over the first.
+priv fn page_style(fit: Fit) -> sp.Style {
+    if fit is .Narrow { sp.Style { w: .Fill, h: .Fill, pad_x: 16.0, pad_t: NARROW_GAP + 4.0, pad_b: PAGE_FOOT, gap: HEADING_GAP } } else { sp.Style { w: .Fill, h: .Fill, pad_l: 16.0, pad_r: PAD, pad_t: 24.0, pad_b: PAGE_FOOT, gap: HEADING_GAP } }
+}
+
+fn history_page(mut a: App, mut ui: sp.Ui, s: WarpShown, fit: Fit, t: Theme) needs { std.sys.Clock } {
+    let .Some(stats) = a.warps_stats(s.pool) else { return }
+    let width = ui.size.x - (if fit is .Narrow { 32.0 } else { fit.card_from() + PAD })
+    if width < TWO_COLUMNS {
+        ui.col(.{ key: "warp-page-history", scroll_y: true, fade_ends: 16.0, ..page_style(fit) }) { ui =>
+            history_heading(mut a, mut ui, stats, s, t)
+            ui.col(w: .Fill, gap: GAP) { ui =>
+                fives_card(mut a, mut ui, stats, s, false, t)
+                latest_card(mut a, mut ui, stats, false, t)
+            }
+        }
+        return
+    }
+    // The cards fill what the view has under the heading, and each scrolls itself, so the page ends with them and
+    // scrolling one leaves the other where it is
+    ui.col(.{ key: "warp-page-history", pad_b: PAGE_FOOT + 24.0, ..page_style(fit) }) { ui =>
+        history_heading(mut a, mut ui, stats, s, t)
+        ui.row(w: .Fill, h: .Fill, min_h: 0.0, gap: GAP) { ui =>
+            ui.col(w: .Fill, h: .Fill, min_w: 0.0) { ui => fives_card(mut a, mut ui, stats, s, true, t) }
+            ui.col(w: .Px(std.f32.clamp(width * 0.36, 320.0, 400.0)), h: .Fill) { ui => latest_card(mut a, mut ui, stats, true, t) }
+        }
+    }
+}
+
+/// The warp's name, and its numbers in a row
+priv fn history_heading(mut a: App, mut ui: sp.Ui, stats: rqa.warps.PoolStats, s: WarpShown, t: Theme) {
+    let known = if a.warps_summary() is .Some(summary) { summary.uid != rqa.warps.NO_ACCOUNT } else { false }
+    ui.col(key: "history-heading", w: .Fill, gap: 14.0) { ui =>
+        ui.row(w: .Fill, gap: 10.0, align: .Center) { ui =>
+            crumbs(mut ui, "${pool_label(s.pool)} warp", "History", s.accent, t)
+            if heading_link(mut ui, t, "Set pity", EDIT, "Set the pity and guarantee from now on, when the history is missing pulls", !known) { a.edit_counters(s.pool, false) }
+            if heading_link(mut ui, t, "Import / Export", "", "Import a backup, or export the history", false) { a.warps.page = .ImportExport }
+        }
+        ui.row(w: .Fill, gap: 30.0, wrap: true) { ui =>
+            figure(mut ui, grouped(stats.total), "warps", t)
+            figure(mut ui, grouped(stats.count5), "5-stars", t)
+            figure(mut ui, grouped(stats.count4), "4-stars", t)
+            if stats.avg_pity5 is .Some(avg) { figure(mut ui, fixed(avg, 1), "average 5-star pity", t) }
+            if stats.played5 > 0 { figure(mut ui, percent(stats.won5.to_f64() / stats.played5.to_f64()), "won ${stats.won5} of ${stats.played5} 50/50s", t) }
+        }
+    }
+}
+
+/// Where a page is, two names with a dot between.
+priv fn crumbs(mut ui: sp.Ui, first: str, second: str, tint: sp.Color, t: Theme) {
+    ui.text(first, .{ nowrap: true, ..GROUP.ink(tint) })
+    ui.block(w: .Px(3.0), h: .Px(3.0), radius: 1.5, bg: t.faint)
+    ui.text(second, .{ nowrap: true, ..GROUP.ink(t.muted) })
+    ui.block(w: .Fill)
+}
+
+/// A quiet button in a page's heading, no taller than the heading's line
+priv fn heading_link(mut ui: sp.Ui, t: Theme, label: str, svg: str, about: str, off: bool) -> bool {
+    let pressed = false
+    ui.stack(h: .Px(17.0), justify: .Center) { ui =>
+        pressed = pill(mut ui, t, label, kind: .Quiet, icon: svg.clone(), off: off)
+        if !about.is_empty() { ui.tip(about) }
+    }
+    pressed
+}
+
+/// Every 5 star, newest first, as a medallion: the character or light cone, ringed by how its 50/50 went, with the
+/// pity it came at under it. When it `scrolls` the medallions scroll within the card, the legend staying under them
+priv fn fives_card(mut a: App, mut ui: sp.Ui, stats: rqa.warps.PoolStats, s: WarpShown, scrolls: bool, t: Theme) needs { std.sys.Clock } {
+    let rate_up = s.pool.has_rate_up()
+    let edit: Option<i64> = .None
+    plate(mut ui, t, .{ key: "history-fives", tag: "5-stars", tint: s.accent, tall: scrolls }) { ui =>
+        if stats.fives.is_empty() {
+            ui.text("No 5-stars here yet", .{ pad_x: 22.0, pad_t: 16.0, pad_b: 20.0, ..BODY.ink(t.muted) })
+            return
+        }
+        ui.scroll(key: "history-fives-scroll", scroll_y: scrolls, w: .Fill, h: if scrolls { .Fill } else { .Fit }, pad_x: 22.0, pad_t: 16.0, pad_b: if scrolls { 4.0 } else { 16.0 }, fade_ends: 16.0) { ui =>
+            ui.row(w: .Fill, wrap: true) { ui =>
+                for i in 0..stats.fives.len() { ui.each(i) { ui => if five_cell(a, mut ui, stats.fives[i], t) { edit = stats.fives[i].row } } }
+            }
+        }
+        if rate_up {
+            ui.row(w: .Fill, pad_x: 22.0, pad_t: if scrolls { 12.0 } else { 0.0 }, pad_b: 20.0, gap: 16.0, wrap: true) { ui =>
+                for (label, ink) in [("Won the 50/50", t.good), ("Guaranteed", t.gold), ("Lost the 50/50", t.bad)] {
+                    ui.row(key: label.clone(), gap: 6.0, align: .Center) { ui =>
+                        ui.block(w: .Px(8.0), h: .Px(8.0), radius: 4.0, border: 1.5, border_color: ink)
+                        ui.text(label, SMALL.ink(t.faint))
+                    }
+                }
+            }
+        }
+    }
+    if edit is .Some(row) { a.edit_pull(s.pool, row) }
+}
+
+/// One 5 star. True when it's pressed, which one with a row of its own can be
+priv fn five_cell(a: App, mut ui: sp.Ui, five: rqa.warps.Highlight, t: Theme) -> bool needs { std.sys.Clock } {
+    let name = if a.warps_summary() is .Some(summary) { summary.name(five.item_id) } else { "" }
+    let ring = outcome_color(five.outcome, t)
+    let live = if five.confirmed { "" } else { "  ·  seen live, not in the game's history yet" }
+    let edited = if five.correction is .Some(_) { "  ·  corrected" } else { "" }
+    let about: str = "$name  ·  pity ${five.pity}${outcome_suffix(five.outcome)}  ·  ${local(five.time, "%Y-%m-%d")}$live$edited"
+    let can = five.row is .Some(_)
+    ui.button_with(
+        key: "five", label: name.clone(), tone: .Quiet, w: .Px(CELL), h: .Fit, min_h: 0.0, flow: .Column, pad_x: 0.0, pad_b: 14.0, gap: 5.0, align: .Center, radius: 8.0, bg: t.text.alpha(0.0)
+        hover: .{ bg: t.text.alpha(0.0) }, press: if can { .{ bg: t.text.alpha(0.0), scale: 0.97 } } else { .{ bg: t.text.alpha(0.0) } }, cursor: if can { .Pointer } else { .Default }
+    ) { ui =>
+        ui.stack(w: .Px(MEDALLION), h: .Px(MEDALLION), radius: MEDALLION / 2.0, border: 2.0, border_color: ring.alpha(if can && ui.hovered() { 1.0 } else if five.confirmed { 0.9 } else { 0.45 }), align: .Center, justify: .Center) { ui =>
+            let inner = MEDALLION - 6.0
+            ui.block(w: .Px(inner), h: .Px(inner), radius: inner / 2.0, bg: t.text.alpha(0.08), label: " ", image: if a.art.get(.Icon(five.item_id)) is .Some(pic) { pic.id } else { sp.ImageId {} })
+        }
+        ui.row(gap: 4.0, align: .Center) { ui =>
+            ui.text("${five.pity}", COUNT.ink(ring))
+            if !five.confirmed { ui.text("LIVE", KICKER.ink(t.warn)) }
+            if five.correction is .Some(_) { glyph(mut ui, EDIT, 11.0, t.faint) }
+        }
+        ui.text(name, .{ max_w: CELL - 4.0, lines: 1, ..SMALL.ink(t.muted) })
+        ui.tip(about)
+    }
+}
+
+/// What pressing something in the latest pulls does.
+priv enum Mend { Nothing, Pull(i64), Counters(bool), Remove(i64) }
+
+/// The latest pulls, newest first, with the pity the 5 stars came at. When it `scrolls` the list scrolls within the
+/// card
+priv fn latest_card(mut a: App, mut ui: sp.Ui, stats: rqa.warps.PoolStats, scrolls: bool, t: Theme) {
+    let shown = if scrolls { LATEST_SCROLLED } else { LATEST }
+    let mend: Mend = .Nothing
+    plate(mut ui, t, .{ key: "history-latest", tag: "Latest pulls", tint: t.secondary, tall: scrolls }) { ui =>
+        ui.scroll(key: "latest-scroll", scroll_y: scrolls, w: .Fill, h: if scrolls { .Fill } else { .Fit }, pad_x: 22.0, pad_t: 12.0, pad_b: 16.0, fade_ends: 16.0) { ui =>
+            if stats.recent.is_empty() { ui.text("No pulls yet", BODY.ink(t.muted)) }
+            for i in 0..std.num.min(stats.recent.len(), shown) {
+                let recent = stats.recent[i]
+                // Newest first: what was set after a pull comes above it. After the latest it's the pity now
+                if recent.set_after is .Some(set) {
+                    match marker(mut ui, "set-after-$i", "Pity set to ${describe(set)}", i == 0, t) { 1 => mend = .Counters(false), 2 => mend = .Remove(recent.pull.row ?? rqa.warps.POOL_START), _ => {} }
+                }
+                if pull_row(a, mut ui, recent, i, t) && recent.pull.row is .Some(row) { mend = .Pull(row) }
+            }
+            // At the oldest end: what was carried in, or that it may not be the start
+            if stats.recent.is_empty() || stats.recent.len() > shown { return }
+            if stats.carried_in is .Some(carried) {
+                match marker(mut ui, "carried-in", "Before the first pull: ${describe(carried)}", true, t) { 1 => mend = .Counters(true), 2 => mend = .Remove(rqa.warps.POOL_START), _ => {} }
+            } else if stats.starts_unknown {
+                ui.row(w: .Fill, pad_t: 8.0, gap: 8.0, align: .Center) { ui =>
+                    ui.text("The history may start partway, so its first pity can be short.", .{ w: .Fill, min_w: 0.0, ..SMALL.ink(t.faint) })
+                    if pill(mut ui, t, "Set", key: "set-carried-in", kind: .Quiet) { mend = .Counters(true) }
+                }
+            }
+        }
+    }
+    match mend {
+        .Nothing => {}
+        .Pull(row) => a.edit_pull(stats.pool, row)
+        .Counters(carried_in) => a.edit_counters(stats.pool, carried_in)
+        .Remove(anchor) => a.remove_mark(stats.pool, anchor)
+    }
+}
+
+/// One of the latest pulls. True when it's pressed, as a 4 or 5 star's pity and 50/50 can be corrected
+priv fn pull_row(a: App, mut ui: sp.Ui, recent: rqa.warps.RecentPull, i: u64, t: Theme) -> bool {
+    let pull = recent.pull
+    let five = pull.rarity == 5
+    let tint = if five { outcome_color(recent.outcome, t) } else if pull.rarity == 4 { lch(0.68, 0.13, 300.0) } else { t.line }
+    let ink = if five { t.text } else if pull.rarity == 4 { t.text.alpha(0.88) } else { t.muted }
+    let name = if a.warps_summary() is .Some(summary) { summary.name(pull.item_id) } else { "" }
+    let can = pull.row is .Some(_) && pull.rarity >= 4
+    let pressed = false
+    ui.row(
+        key: "latest-$i", label: name.clone(), role: if can { .Button } else { .None }, focusable: can, pressable: can, w: .Fill, h: .Px(28.0), gap: 10.0, align: .Center, radius: 6.0, bg: t.text.alpha(0.0)
+        hover: if can { .{ bg: t.text.alpha(0.05) } } else { .{} }, cursor: if can { .Pointer } else { .Default }, focus: ui.theme.ring_look()
+    ) { ui =>
+        if can {
+            pressed = ui.clicked()
+            ui.tip("Correct its pity or 50/50")
+        }
+        ui.block(w: .Px(3.0), h: .Px(16.0), radius: 1.5, bg: tint)
+        ui.text(name, .{ w: .Fill, min_w: 0.0, lines: 1, ..(if five { LABEL } else { SMALL }).ink(ink) })
+        if pull.id is .None { live_badge(mut ui, t.warn, "Not yet in the game's history") }
+        if recent.correction is .Some(_) { edited_mark(mut ui, t) }
+        ui.text(if five { "${recent.pity}" } else { "" }, .{ w: .Px(30.0), text_align: .End, ..COUNT.ink(tint) })
+        ui.text(ago(a.now, pull.time), .{ w: .Px(84.0), text_align: .End, nowrap: true, ..SMALL.ink(t.faint) })
+    }
+    pressed
+}
+
+/// A row in the latest pulls for a correction to the counters, which opens it again when it `opens`, with a button that
+/// removes it. 1 when it's to open, 2 when it's to go
+priv fn marker(mut ui: sp.Ui, key: str, words: str, opens: bool, t: Theme) -> u64 {
+    let done: u64 = 0
+    ui.row(key: key.clone(), w: .Fill, h: .Px(26.0), gap: 10.0, align: .Center) { ui =>
+        ui.row(
+            key: "open", label: words.clone(), role: if opens { .Button } else { .None }, focusable: opens, pressable: opens, w: .Fill, min_w: 0.0, h: .Fill, gap: 10.0, align: .Center, radius: 6.0, bg: t.text.alpha(0.0)
+            hover: if opens { .{ bg: t.text.alpha(0.05) } } else { .{} }, cursor: if opens { .Pointer } else { .Default }, focus: ui.theme.ring_look()
+        ) { ui =>
+            if opens && ui.clicked() { done = 1 }
+            ui.block(w: .Px(3.0), h: .Px(12.0), radius: 1.5, bg: t.accent.alpha(0.6))
+            ui.text(words, .{ w: .Fill, min_w: 0.0, lines: 1, ..SMALL.ink(t.accent) })
+        }
+        if small_button(mut ui, t, "remove", CLOSE, "Remove this correction", 22.0) { done = 2 }
+    }
+    done
+}
+
+/// Marks a pity or outcome the user corrected
+priv fn edited_mark(mut ui: sp.Ui, t: Theme) {
+    ui.stack { ui =>
+        glyph(mut ui, EDIT, 11.0, t.faint)
+        ui.tip("Corrected by hand")
+    }
+}
+
+/// The page under the history: where it comes from, the game's history page and Star Rail Station backups, with what may
+/// be missing, and the pick of a backup's profile when one waits. It's the account's, the same whichever warp is picked
+fn import_export_page(mut a: App, mut ui: sp.Ui, s: WarpShown, fit: Fit, t: Theme) needs { std.sys.Clock } {
+    ui.col(.{ key: "warp-page-import-export", scroll_y: true, fade_ends: 16.0, ..page_style(fit) }) { ui =>
+        ui.col(w: .Fill, max_w: SOURCES_MAX_W, gap: HEADING_GAP) { ui =>
+            ui.row(w: .Fill, gap: 10.0, align: .Center) { ui =>
+                crumbs(mut ui, "Warp history", "Import / Export", s.accent, t)
+                if heading_link(mut ui, t, "History", LIST, "", false) { a.warps.page = .History }
+            }
+            import_export_card(mut a, mut ui, t)
+        }
+    }
+}
+
+/// For an account with no warps saved yet: how the history fills in, and where from
+fn empty_history(mut a: App, mut ui: sp.Ui, t: Theme) needs { std.sys.Clock } {
+    ui.col(w: .Fill, gap: GAP, pad_b: PAGE_FOOT) { ui =>
+        ui.col(w: .Fill, gap: 8.0) { ui =>
+            ui.text("No warps yet", .{ role: .Heading, ..HEADLINE.ink(t.text) })
+            ui.text("New warps are saved automatically. For the last 6 months, open Warp → View Details in the game. For older ones, import a Star Rail Station backup.", BODY.ink(t.muted))
+        }
+        import_export_card(mut a, mut ui, t)
+    }
+}
+
+/// The import and export card, with the pick of a backup's profile when one waits
+priv fn import_export_card(mut a: App, mut ui: sp.Ui, t: Theme) needs { std.sys.Clock } {
+    plate(mut ui, t, .{ key: "history-import-export" }) { ui =>
+        // No tag: the page's heading already names it. The top pads out to match the bottom
+        ui.col(w: .Fill, pad_x: 22.0, pad_t: 20.0, pad_b: 20.0, gap: 10.0) { ui =>
+            profile_picker(mut a, mut ui, t)
+            import_export(mut a, mut ui, t)
+        }
+    }
+}
+
+/// Something the history comes from or goes to: an icon in a double ring, a title over its detail, and an action past
+/// a divider.
+priv fn option_row(mut ui: sp.Ui, t: Theme, key: str, svg: str, title: str, detail: (mut sp.Ui) -> (), action: (mut sp.Ui) -> ()) {
+    ui.row(key: key.clone(), w: .Fill, gap: 14.0, pad_y: 4.0, align: .Center) { ui =>
+        medal(mut ui, t, svg)
+        ui.col(w: .Fill, min_w: 0.0, gap: 3.0) { ui =>
+            ui.text(title, TITLE.ink(t.text))
+            detail(mut ui)
+        }
+        divider(mut ui, t, 34.0)
+        action(mut ui)
+    }
+}
+
+/// Syncing the game's history, Star Rail Station backups, and CSV in and out
+priv fn import_export(mut a: App, mut ui: sp.Ui, t: Theme) needs { std.sys.Clock } {
+    let .Some(summary) = a.warps_summary() else { return }
+    let busy = a.warps.busy is .Some(_)
+    let usable = if summary.key is .Some(key) { key.is_usable(a.now) } else { false }
+    let key_detail: str = if summary.key is .Some(key) {
+        if usable { "Authkey from ${origin_label(key.origin)}, ${ago(a.now, key.obtained_at)} · valid ~24h" } else { "The authkey has expired. Open Warp → View Details in the game for a new one." }
+    } else { "Open Warp → View Details in the game to sync." }
+    let synced: str = if summary.last_sync is .Some(at) { "Last synced ${ago(a.now, at)}" } else { "" }
+    let failed: str = summary.last_error.clone() ?? ""
+    let completeness: str = "${grouped(summary.total)} pulls in ${grouped(summary.requests)} requests"
+    if summary.unconfirmed > 0 {
+        completeness.push("  ·  ${summary.unconfirmed} pending")
+        if summary.next_look is .Some(at) { completeness.push(" (next check ${local(at, "%H:%M")})") }
+    }
+    let known = summary.uid != rqa.warps.NO_ACCOUNT
+    let missing = summary.missing_requests()
+    let made = (summary.request_counter ?? 0).to_u64() + 1
+
+    option_row(mut ui, t, "history-sync", SYNC, "Game history", { ui =>
+        ui.text(key_detail, SMALL.ink(t.muted))
+        if !synced.is_empty() { ui.text(synced, SMALL.ink(t.faint)) }
+        if !failed.is_empty() { ui.text(failed, SMALL.ink(t.bad)) }
+    }) { ui => if pill(mut ui, t, "Sync", key: "sync-warps", icon: SYNC, kind: if usable { .Primary } else { .Secondary }, off: !usable || busy) { a.sync_warps() } }
+
+    ui.row(key: "history-link", w: .Fill, gap: 8.0, align: .Center) { ui =>
+        let _ = ui.text_field("Warp history link", mut a.warps.link_edit, hint: "Paste a warp history link", style: field_style(t, .Fill))
+        let entered = ui.submitted()
+        if pill(mut ui, t, "Use", off: busy || a.warps.link_edit.trim().is_empty()) || entered { a.use_history_link() }
+        if pill(mut ui, t, "From game cache", icon: KEY, off: busy) { a.find_cached_key() }
+    }
+    spaced_rule(mut ui, t)
+
+    // Backups and CSV files don't say whose they are, the user does. The account shown to start with
+    let target = a.import_target()
+    let typed = !a.warps.import_uid.trim().is_empty()
+    let uid_note = if target is .Some(_) { "Backups and CSV files are imported into this account" } else if typed { "A UID is 9 or 10 digits" } else { "The account to import backups and CSV files into" }
+    ui.row(key: "import-into", w: .Fill, gap: 12.0, pad_y: 4.0, align: .Center) { ui =>
+        ui.col(w: .Fill, min_w: 0.0, gap: 2.0) { ui =>
+            ui.text("Import into", LABEL.ink(t.text))
+            ui.text(uid_note, SMALL.ink(if target is .None && typed { t.bad } else { t.muted }))
+        }
+        let uids: Vec<str> = ["$uid" for uid in a.warp_accounts()]
+        let _ = ui.text_field_with("Import into UID", mut a.warps.import_uid, hint: "UID", style: field_style(t, .Px(IMPORT_UID_W))) { ui, end =>
+            if end == .After && !uids.is_empty() { glyph(mut ui, CHEVRON_DOWN, 14.0, t.text) }
+        }
+        if !uids.is_empty() { let _ = ui.suggest(ui.field_id("Import into UID"), mut a.warps.import_uid, uids, opens: .Pressed) }
+    }
+    spaced_rule(mut ui, t)
+
+    let can_import = !busy && target is .Some(_)
+    option_row(mut ui, t, "import-srs", IMPORT, "Star Rail Station", { ui => ui.text("Import a .dat backup for older pulls", SMALL.ink(t.muted)) }) { ui =>
+        if pill(mut ui, t, "Import…", key: "import-srs-file", off: !can_import) && target is .Some(uid) { a.order(.Ask(.ImportSrs(uid))) }
+    }
+    spaced_rule(mut ui, t)
+    option_row(mut ui, t, "warps-csv", DOWNLOAD, "CSV", { ui => ui.text("Export or re-import your history", SMALL.ink(t.muted)) }) { ui =>
+        ui.row(gap: 8.0) { ui =>
+            if pill(mut ui, t, "Import…", key: "import-csv-file", off: !can_import) && target is .Some(uid) { a.order(.Ask(.ImportCsv(uid))) }
+            if pill(mut ui, t, "Export…", key: "export-csv-file", off: busy || !known) && a.warps_uid() is .Some(uid) { a.order(.Ask(.ExportCsv(uid))) }
+        }
+    }
+    spaced_rule(mut ui, t)
+    ui.text(completeness, SMALL.ink(t.muted))
+    if missing is .Some(n) {
+        if n == 0 { ui.text("Complete", SMALL.ink(t.good)) } else { ui.text("$n of ${grouped(made)} requests missing. Import a Star Rail Station backup to fill in older pulls.", SMALL.ink(t.warn)) }
+    }
+}
+
+/// A [[rule]] between the sources, a little nearer the one under it
+priv fn spaced_rule(mut ui: sp.Ui, t: Theme) { ui.col(w: .Fill, pad_t: 6.0) { ui => rule(mut ui, t) } }
+
+/// Asks which profile of a backup is the account
+priv fn profile_picker(mut a: App, mut ui: sp.Ui, t: Theme) {
+    let chosen: Option<Option<str>> = .None
+    if a.warps.choose is .Some(pick) {
+        ui.col(key: "profile-picker", w: .Fill, pad: 14.0, gap: 10.0, bg: t.well, border: 1.0, border_color: t.accent_line) { ui =>
+            ui.text("Which profile is this account?", GROUP.ink(t.accent))
+            ui.text("Several profiles could match UID ${pick.uid}. Duplicates are skipped.", SMALL.ink(t.muted))
+            for profile in pick.profiles {
+                let words: str = "${grouped(profile.pulls)} pulls"
+                if profile.latest is .Some(at) { words.push(" · latest ${utc(at, "%Y-%m-%d")}") }
+                if !profile.fits { words.push(" · another account's") }
+                ui.row(key: "pick-${profile.key}", w: .Fill, gap: 10.0, align: .Center) { ui =>
+                    ui.col(w: .Fill, min_w: 0.0, gap: 2.0) { ui =>
+                        ui.text(profile.name, .{ lines: 1, ..LABEL.ink(t.text) })
+                        ui.text(words, SMALL.ink(if profile.fits { t.muted } else { t.bad }))
+                    }
+                    if pill(mut ui, t, "Import", off: !profile.fits) { chosen = .Some(.Some(profile.key.clone())) }
+                }
+            }
+            ui.row(w: .Fill, justify: .End) { ui => if pill(mut ui, t, "Cancel", kind: .Quiet) { chosen = .Some(.None) } }
+        }
+    }
+    if move chosen is .Some(key) { a.choose_profile(move key) }
+}
+
+/// The sheet that corrects a pull's pity and how its 50/50 went, or the counters and the guarantee after a pull
+fn correction_sheet(mut a: App, mut ui: sp.Ui, t: Theme) {
+    let was = a.warps.editing is .Some(_)
+    let (save, reset) = (false, false)
+    let editing = std.mem.take(mut a.warps.editing)
+    let open = sheet(mut ui, t, "Pity Correction", was, 440.0) { ui => if editing is .Some(e) {
+        let error: str = if (try e.correction()) is .Err(bad) { bad.text.clone() } else { "" }
+        ui.col(w: .Fill, pad_x: 22.0, pad_t: 14.0, pad_b: 20.0, gap: 12.0) { ui =>
+            ui.text(
+                if e.place is .At { "The pity you got ${e.subject} at." } else if e.anchor == rqa.warps.POOL_START { "Your pity before the first pull in your history. This will change the pity on your oldest pulls." } else { "Your pity right now. This won't change the pity on past pulls." }
+                SMALL.ink(t.muted)
+            )
+            if e.place is .At {
+                if pity_field(mut ui, t, if e.rarity == 4 { "4-star pity" } else { "Pity" }, mut e.pity5) { save = true }
+                if e.rate_up {
+                    let all: [Option<rqa.warps.Outcome>; 4] = [Option<rqa.warps.Outcome>.None, Option<rqa.warps.Outcome>.Some(.Won), Option<rqa.warps.Outcome>.Some(.Lost), Option<rqa.warps.Outcome>.Some(.Guaranteed)]
+                    let now: u64 = 0
+                    for i in 0..4u64 { if all[i] == e.outcome { now = i } }
+                    ui.col(w: .Fill, gap: 6.0) { ui =>
+                        ui.text("50/50", BODY.ink(t.text))
+                        if segments(mut ui, t, "50/50", now, ["Auto", "Won", "Lost", "Guaranteed"]) is .Some(i) { e.outcome = all[i] }
+                    }
+                }
+            } else {
+                if pity_field(mut ui, t, "5-star pity", mut e.pity5) { save = true }
+                if pity_field(mut ui, t, "4-star pity", mut e.pity4) { save = true }
+                if e.rate_up {
+                    let all: [Option<bool>; 3] = [Option<bool>.None, Option<bool>.Some(false), Option<bool>.Some(true)]
+                    let now: u64 = 0
+                    for i in 0..3u64 { if all[i] == e.guarantee5 { now = i } }
+                    ui.col(w: .Fill, gap: 6.0) { ui =>
+                        ui.text("Next 5-star", BODY.ink(t.text))
+                        if segments(mut ui, t, "Next 5-star", now, ["Auto", "50/50", "Guaranteed"]) is .Some(i) { e.guarantee5 = all[i] }
+                    }
+                }
+            }
+            ui.row(w: .Fill, gap: 8.0, align: .Center) { ui =>
+                ui.text(error, .{ w: .Fill, min_w: 0.0, ..SMALL.ink(t.bad) })
+                if e.existing is .Some(_) && pill(mut ui, t, "Reset", kind: .Quiet) { reset = true }
+                if pill(mut ui, t, "Save", kind: .Primary, off: !error.is_empty()) { save = true }
+            }
+        }
+    } }
+    if was && !open { return }
+    a.warps.editing = move editing
+    if save { a.save_correction() } else if reset { a.remove_correction() }
+}
+
+/// A number to type. True when Enter was pressed in it
+priv fn pity_field(mut ui: sp.Ui, t: Theme, label: str, mut value: str) -> bool {
+    let entered = false
+    ui.row(key: label.clone(), w: .Fill, gap: 12.0, align: .Center) { ui =>
+        ui.text(label, .{ w: .Fill, min_w: 0.0, ..BODY.ink(t.text) })
+        let _ = ui.text_field(label, mut value, style: field_style(t, .Px(88.0)))
+        entered = ui.submitted()
+    }
+    entered
+}
+
+/// What a correction to the counters sets, in a few words
+fn describe(set: rqa.warps.Correction) -> str {
+    let parts: Vec<str> = []
+    if set.pity5 is .Some(pity) { parts.push("$pity") }
+    if set.pity4 is .Some(pity) { parts.push("4★ $pity") }
+    if set.guarantee5 is .Some(sure) { parts.push(if sure { "guaranteed" } else { "50/50" }) }
+    std.text.join(parts, "  ·  ")
+}
+
+priv fn origin_label(origin: rqa.warps.KeyOrigin) -> str { match origin { .Capture => "the game", .Cache => "the game's cache", .Link => "a pasted link" } }
+
+test "a correction reads in a few words" {
+    assert(describe(rqa.warps.Correction { pity5: .Some(12), pity4: .Some(3), guarantee5: .Some(true) }) == "12  ·  4★ 3  ·  guaranteed")
+    assert(describe(rqa.warps.Correction { guarantee5: .Some(false) }) == "50/50")
+}

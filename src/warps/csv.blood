@@ -1,0 +1,199 @@
+/// The warp history as CSV, one pull a row, to keep a copy of it or move it to another tool, and to read
+/// one back.
+///
+/// The first row names the columns, and reading goes by those names, so the columns can come in any order
+/// and extra ones are ignored. Reading needs `id`, `gacha_type`, `gacha_id`, `item_id` and `time`.
+/// `rarity` is looked up when it's missing. Times are written in UTC, as RFC 3339, and read as that, as
+/// `YYYY-MM-DD HH:MM:SS` in UTC, or as Unix seconds.
+///
+/// Pulls seen live that the game's history doesn't have yet are written without an id. Reading skips them,
+/// as an import from anywhere else would: the game's history fills them in.
+///
+/// `result` is how a 4 or 5 star on a banner with a raised rate turned out: `won`, `lost` or `guaranteed`,
+/// or empty when that isn't known from a record of the banner. Reading it tells what banners featured, as a
+/// Star Rail Station backup does.
+namespace rqa.warps
+
+/// The columns written, in order.
+priv const COLUMNS: str = "id,uid,gacha_type,pool,gacha_id,item_id,name,rarity,time,request_no,batch_index,result"
+
+/// The pulls as CSV, in the order given, with `outcomes` their outcomes in the same order and `name` naming
+/// each item.
+pub fn write_csv(pulls: [Pull], outcomes: [Outcome], name: |u32| -> Option<str>) -> str {
+    let out = COLUMNS.clone()
+    out.push("\n")
+    for i in 0..pulls.len() {
+        let p = pulls[i]
+        let result: str = if i >= outcomes.len() { "" } else {
+            match outcomes[i] { .Won => "won", .Lost => "lost", .Guaranteed => "guaranteed", _ => "" }
+        }
+        let time = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: p.time * 1_000_000_000 }), "%Y-%m-%dT%H:%M:%SZ")
+        let id: str = match p.id { .Some(n) => "$n", .None => "" }
+        let request_no: str = match p.request_no { .Some(n) => "$n", .None => "" }
+        let item = quoted(name(p.item_id) ?? "")
+        out.push("$id,${p.uid},${p.pool.gacha_type()},${p.pool.label()},${p.gacha_id},${p.item_id},$item,${p.rarity},$time,$request_no,${p.batch_index},$result\n")
+    }
+    out
+}
+
+/// A field as CSV writes it: in quotes, its own quotes doubled, when it holds a comma, a quote or a line
+/// break.
+priv fn quoted(field: str) -> str {
+    for b in std.bytes.of_str(field) {
+        if b == ',' || b == '"' || b == '\n' || b == '\r' { return "\"${std.text.replace(field, "\"", "\"\"")}\"" }
+    }
+    field.clone()
+}
+
+/// What reading a CSV found.
+pub struct CsvImport {
+    /// The pulls with an id, `uid` 0 (the account they go into decides it)
+    pub pulls: Vec<Pull>
+    /// Rows without an id: pulls the game's history didn't have yet when they were written
+    pub without_id: u64
+    /// What each banner featured, from the `result` column
+    pub rate_ups: Map<u32, Featured>
+}
+
+/// Why a file isn't what it was taken for.
+@derive(Eq, Show)
+pub struct NotReadable { pub text: str }
+
+/// Notes an item a banner features, or gives when a 50/50 is lost.
+fn note_featured(mut rate_ups: Map<u32, Featured>, gacha_id: u32, item: u32, featured: bool) {
+    let known = rate_ups.get_cloned(gacha_id) ?? Featured { items: [], off: [] }
+    if featured { known.items = joined(known.items, [item]) } else { known.off = joined(known.off, [item]) }
+    rate_ups.insert(gacha_id, known)
+}
+
+/// The pulls in a CSV. `rarity` gives an item's rarity when the file has no `rarity` column, or an empty
+/// one. Fails on the first row it can't read, naming it.
+pub fn read_csv(text: str, rarity: |u32| -> Option<u32>) -> CsvImport fails { NotReadable } {
+    let rows = csv_rows(text)
+    if rows.is_empty() { fail NotReadable { text: "the file is empty" } }
+    let missing: Vec<str> = []
+    for name in ["id", "gacha_type", "gacha_id", "item_id", "time"] {
+        if column(rows[0], name) is .None { missing.push(name.clone()) }
+    }
+    if !missing.is_empty() { fail NotReadable { text: "it has no ${std.text.join(missing, ", ")} column" } }
+    let id_at = column(rows[0], "id")
+    let type_at = column(rows[0], "gacha_type")
+    let gacha_at = column(rows[0], "gacha_id")
+    let item_at = column(rows[0], "item_id")
+    let time_at = column(rows[0], "time")
+    let rarity_at = column(rows[0], "rarity")
+    let request_at = column(rows[0], "request_no")
+    let batch_at = column(rows[0], "batch_index")
+    let result_at = column(rows[0], "result")
+
+    let read = CsvImport { pulls: [], without_id: 0, rate_ups: Map.new() }
+    for n in 1..rows.len() {
+        let row = rows[n]
+        if !row.any({ f => !std.text.trim(f).is_empty() }) { continue }
+        // Line numbers as a spreadsheet shows them, the header being line 1
+        let line = n + 1
+        let .Some(id_text) = field(row, id_at) else {
+            read.without_id += 1
+            continue
+        }
+        let .Some(id) = whole(id_text) else { fail unusable(line, "id") }
+        let .Some(pool) = Pool.from_gacha_type(number_in(row, type_at) ?? 0) else { fail unusable(line, "gacha_type") }
+        let .Some(gacha_id) = number_in(row, gacha_at) else { fail unusable(line, "gacha_id") }
+        let .Some(item_id) = number_in(row, item_at) else { fail unusable(line, "item_id") }
+        let .Some(time) = parse_time(field(row, time_at) ?? "") else { fail unusable(line, "time") }
+        let given = number_in(row, rarity_at)
+        let .Some(stars) = (if given is .Some(_) { given } else { rarity(item_id) }) else { fail unusable(line, "rarity") }
+        match std.text.ascii_lower_str(field(row, result_at) ?? "") {
+            "won" | "guaranteed" => note_featured(mut read.rate_ups, gacha_id, item_id, true),
+            "lost" => note_featured(mut read.rate_ups, gacha_id, item_id, false),
+            _ => {},
+        }
+        read.pulls.push(Pull {
+            id: .Some(id),
+            uid: 0,
+            pool,
+            gacha_id,
+            item_id,
+            rarity: stars,
+            time,
+            request_no: number_in(row, request_at),
+            batch_index: number_in(row, batch_at) ?? 0,
+            sources: 0,
+            row: .None,
+        })
+    }
+    read
+}
+
+priv fn unusable(line: u64, what: str) -> NotReadable { NotReadable { text: "row $line has no usable $what" } }
+
+priv fn column(header: [str], name: str) -> Option<u64> {
+    for i in 0..header.len() {
+        if std.text.eq_ignore_ascii_case(std.text.trim(header[i]), name) { return .Some(i) }
+    }
+    .None
+}
+
+/// A row's field, if it has one that isn't empty.
+priv fn field(row: [str], at: Option<u64>) -> Option<str> {
+    let .Some(i) = at else { return .None }
+    if i >= row.len() { return .None }
+    let text = std.text.trim(row[i])
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+priv fn number_in(row: [str], at: Option<u64>) -> Option<u32> {
+    let .Some(text) = field(row, at) else { return .None }
+    as_u32(whole(text))
+}
+
+/// Reads a time, kept to the second. The archiver writes RFC 3339 (`2025-06-14T21:21:34Z`), which is tried
+/// first. Other tools' files may have `YYYY-MM-DD HH:MM:SS`, taken as UTC, or Unix seconds.
+priv fn parse_time(text: str) -> Option<i64> {
+    if (try std.time.parse_rfc3339(text)) is .Ok(t) { return .Some(std.i64.div_floor(t.ns, 1_000_000_000)) }
+    let civil = parse_datetime(text)
+    if civil is .Some(_) { civil } else { whole(text) }
+}
+
+/// A `2024-05-01 12:00:00` time as Unix seconds, taken as UTC.
+fn parse_datetime(text: str) -> Option<i64> {
+    if text.len != 19 || text.byte(10) != ' ' { return .None }
+    let t = (try std.time.parse_rfc3339("${text[0..10]}T${text[11..19]}Z")).ok()
+    match t { .Some(at) => .Some(std.i64.div_floor(at.ns, 1_000_000_000)), .None => .None }
+}
+
+/// The rows of a CSV, each its fields: quoted fields may hold commas, doubled quotes and line breaks.
+priv fn csv_rows(text: str) -> Vec<Vec<str>> {
+    let bytes: [u8] = std.bytes.of_str(text)
+    let rows: Vec<Vec<str>> = []
+    // A byte order mark some programs start the file with
+    let i: u64 = if std.bytes.starts_with(bytes, [0xEFu8, 0xBB, 0xBF]) { 3 } else { 0 }
+    while i < bytes.len() {
+        let row: Vec<str> = []
+        let field = std.bytes.Bytes.new()
+        let in_quotes = false
+        while i < bytes.len() {
+            let c = bytes[i]
+            let next: u8 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 }
+            i += 1
+            if in_quotes && c == '"' {
+                if next == '"' {
+                    field.push_byte('"')
+                    i += 1
+                } else { in_quotes = false }
+            } else if c == '"' && field.is_empty() {
+                in_quotes = true
+            } else if c == ',' && !in_quotes {
+                row.push((move field).into_str_lossy())
+                field = std.bytes.Bytes.new()
+            } else if c == '\r' && !in_quotes && next == '\n' {
+                continue
+            } else if c == '\n' && !in_quotes {
+                break
+            } else { field.push_byte(c) }
+        }
+        row.push((move field).into_str_lossy())
+        rows.push(move row)
+    }
+    rows
+}

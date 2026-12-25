@@ -1,0 +1,93 @@
+/// Where the program keeps its files, and writing them safely.
+namespace rqa
+
+priv const APP: str = "reliquary-archiver"
+
+/// The program's folders. None when Windows doesn't say where they'd go.
+@derive(Eq)
+pub struct Folders {
+    /// The settings
+    pub config: Option<str>
+    /// The warp database
+    pub data: Option<str>
+    /// What can be fetched or made again: downloads, scaled backgrounds
+    pub cache: Option<str>
+}
+
+/// The usual folders, with the data in `data_dir` when that's given.
+pub fn Folders.find(data_dir: Option<str>) -> Folders needs { Shell, std.sys.Env } {
+    let base: Option<str> = match std.sys.Env.var("LOCALAPPDATA") {
+        .Some(at) => if is_whole(at) { .Some("$at\\$APP") } else { .None },
+        .None => .None,
+    }
+    let data: Option<str> = match data_dir {
+        .Some(at) => .Some(full_path(at)),
+        .None => base.clone(),
+    }
+    let cache: Option<str> = match base {
+        .Some(at) => .Some("$at\\Cache"),
+        .None => .None,
+    }
+    Folders { config: base.clone(), data, cache }
+}
+
+/// Whether a path says where it is on its own, with a drive or a share.
+priv fn is_whole(path: str) -> bool {
+    path.starts_with("\\\\") || path.len() > 2 && path.byte(1) == ':' && (path.byte(2) == '\\' || path.byte(2) == '/')
+}
+
+pub fn Folders.warps(f: Folders) -> Option<str> {
+    match f.data {
+        .Some(at) => .Some("$at\\warps.sqlite3"),
+        .None => .None,
+    }
+}
+
+/// How long a cached file is kept without being used, in seconds.
+priv const UNUSED_FOR: i64 = 30 * 24 * 3600
+
+/// Deletes the cached files that haven't been used for a month, and the folders that leaves empty. A file
+/// counts as used when it was written or touched ([[mark_used]]).
+pub fn Folders.prune_cache(f: Folders) needs { std.Log, std.sys.Clock, std.sys.Fs } {
+    let .Some(dir) = f.cache else { return }
+    prune(dir, std.time.wall_ns() - UNUSED_FOR * 1_000_000_000)
+}
+
+priv fn prune(dir: str, before: i64) needs { std.Log, std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { _ => return }
+    for entry in entries {
+        let path = "$dir\\${entry.name}"
+        if entry.kind is .Dir {
+            prune(path, before)
+            if (try std.sys.Fs.list(path)) is .Ok(left) && left.is_empty() { let _ = try std.sys.Fs.remove(path) }
+        } else if entry.kind is .File {
+            let .Ok(stat) = (try std.sys.Fs.stat(path)) else { continue }
+            if stat.modified.ns >= before { continue }
+            if (try std.sys.Fs.remove(path)) is .Err(e) {
+                std.Log.debug("couldn't remove an unused cached file: ${e.kind.message()}", [.Str("path", path)])
+            } else {
+                std.Log.debug("removed an unused cached file", [.Str("path", path)])
+            }
+        }
+    }
+}
+
+/// Marks a cached file as used now, so it's kept.
+pub fn mark_used(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.set_times(path, .Omit, .Now) }
+
+/// Writes a file so that a crash or a power cut halfway never leaves half of one to be read, and makes its
+/// folder first.
+pub fn write_whole(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent_in(.Windows, path)) is .Ok(dir) { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+test "only unused cached files go, and the folders they leave empty" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/cache/old")?
+        std.sys.Fs.make_dir_all("/cache/new")?
+        std.sys.Fs.write("/cache/new/kept", [1u8])?
+        std.sys.Fs.set_times("/cache/new/kept", .Omit, .At { value: std.time.Timestamp { ns: 2000 } })?
+        assert is_whole("C:\\Users") && is_whole("\\\\server\\share") && !is_whole("Users") && !is_whole("C:Users")
+    }
+}

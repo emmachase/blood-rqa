@@ -1,0 +1,70 @@
+/// Lists every command decoded from a capture file, to compare with what reliquary decodes, or with
+/// `events FILE` every message the optimizer is sent of it, to compare with reliquary-archiver's
+/// (tools/golden).
+namespace dump
+
+@overflow(wrap)
+priv fn fnv(data: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in data { h = (h ^ b.to_u64()) * 0x100000001b3 }
+    h
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let args = std.os.args()
+    let messages = args[0] == "events"
+    let path = args[if messages { 1 } else { 0 }]
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return failed("can't read $path") }
+    let frames = rqa.frames_in(data) catch { e => return failed(e.text()) }
+    if messages {
+        provide { std.Log.Null } { events(frames, mut out) }
+        std.sys.Stdio.write_out(out.view_of()) catch { std.sys.IoError { .. } => return failed("can't write") }
+        return 0
+    }
+    let sniffer = rqa.Sniffer.new()
+    for frame in frames {
+        let packets = try sniffer.receive(frame)
+        match move packets {
+            .Err(_) => out.push_str("undecodable\n"),
+            .Ok(ps) => { for p in ps { line(mut out, p) } },
+        }
+    }
+    std.sys.Stdio.write_out(out.view_of()) catch { std.sys.IoError { .. } => return failed("can't write") }
+    0
+}
+
+priv fn events(frames: [Vec<u8>], mut out: std.bytes.Bytes) needs { std.Log } {
+    let session = rqa.Session.new(0)
+    for frame in frames {
+        for event in session.handle(0, frame, 0, 0) {
+            let .Captured(c) = event else { continue }
+            if c.event.message() is .Some(m) {
+                out.push_str("${c.uid} ${c.live} ")
+                out.push_bytes(m)
+                out.push_byte('\n')
+            }
+        }
+    }
+}
+
+priv fn failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}
+
+priv fn line(mut out: std.bytes.Bytes, p: rqa.GamePacket) {
+    match p {
+        .HandshakeRequested => out.push_str("handshake requested\n"),
+        .HandshakeEstablished { conv } => out.push_str("$conv established\n"),
+        .Disconnected => out.push_str("disconnected\n"),
+        .BadCommand { conv, .. } => out.push_str("$conv bad command\n"),
+        .Command { conv, command } => {
+            out.push_str("$conv ${command.id} ${command.data.len()} ")
+            out.push_hex(fnv(command.header), 16, .Lower)
+            out.push_byte(' ')
+            out.push_hex(fnv(command.data), 16, .Lower)
+            out.push_byte('\n')
+        },
+    }
+}

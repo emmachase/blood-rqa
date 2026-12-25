@@ -1,0 +1,35 @@
+/// Everything in the window, over what's behind it: the strip with the window's buttons, the main window or the warp
+/// screen, and the sheets and the notice over them.
+namespace rqa.gui
+
+pub const GITHUB_URL: str = "https://github.com/IceDynamix/reliquary-archiver"
+pub const RELEASES_URL: str = "https://github.com/IceDynamix/reliquary-archiver/releases/latest"
+pub const DISCORD_URL: str = "https://discord.gg/EbZXfRDQpu"
+pub const NPCAP_URL: str = "https://npcap.com/#download"
+
+pub fn view(mut a: App, mut ui: sp.Ui) needs { std.sys.Clock } {
+    a.page = ui.size
+    a.scale = ui.scale
+    a.system_dark = ui.dark
+    let t = a.theme()
+    ui.theme = t.widgets()
+    ui.stack(key: "window", w: .Fill, h: .Fill, align: .Stretch, clip: true, bg: t.bg, fg: t.text) { ui =>
+        if a.screen is .Warps { warp_screen(mut a, mut ui, t) } else {
+            backdrop(a, mut ui, t)
+            home(mut a, mut ui, t)
+        }
+        title_strip(mut ui, t)
+        settings_sheet(mut a, mut ui, t)
+        logs_sheet(mut a, mut ui, t)
+        notice_band(mut a, mut ui, t)
+    }
+}
+
+/// The strip along the top that the window is dragged by, in place of the system's title bar, a little darker than
+/// what's behind it and set off with a hairline.
+priv fn title_strip(mut ui: sp.Ui, t: Theme) {
+    ui.row(
+        key: sp.BAR, place: .Window, left: 0.0, top: 0.0, right: 0.0, h: .Px(TITLE_STRIP), z: 2000, justify: .End, align: .Stretch, bg: sp.BLACK.alpha(if t.dark { 0.28 } else { 0.06 })
+        borders: .Some(sp.Edges { b: 1.0 }), border_color: t.line
+    ) { ui => ui.window_buttons() }
+}

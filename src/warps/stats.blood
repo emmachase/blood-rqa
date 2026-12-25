@@ -1,0 +1,371 @@
+/// Pity and 50/50s, worked out from the pulls in the order they were made.
+///
+/// The counters work as the game's do: every pull adds one to both, a 4 star resets the 4 star counter
+/// and a 5 star the 5 star one (a 5 star leaves the 4 star counter running). A pull's pity is the count
+/// it was made at.
+///
+/// A 5 star from a banner with a raised rate either is the featured one (won the 50/50, or came
+/// guaranteed after losing the last one) or isn't (lost). Which items a banner features comes from what
+/// the capture saw of it, from Star Rail Station's records, or, for 5 stars, from not being one of the
+/// standard ones.
+namespace rqa.warps
+
+/// The 5 stars the standard warp gives. A lost 50/50 gives one of them, but can give others too, so not
+/// being one only suggests a 5 star was featured.
+pub const STANDARD_FIVE_STARS: [u32; 14] = [
+    // Himeko, Welt, Bronya, Gepard, Clara, Yanqing, Bailu, then their light cones
+    1003, 1004, 1101, 1104, 1107, 1209, 1211, 23000, 23002, 23003, 23004, 23005, 23012, 23013,
+]
+
+/// How a 4 or 5 star turned out on a banner with a raised rate.
+@derive(Copy, Eq, Hash, Show)
+pub enum Outcome {
+    /// The featured item, on a 50/50
+    Won,
+    /// Not the featured item, so the next one is guaranteed
+    Lost,
+    /// The featured item, guaranteed by losing the last 50/50
+    Guaranteed,
+    /// What the banner featured isn't known
+    Unknown,
+    /// The banner has no raised rate (standard, departure)
+    Nothing,
+}
+
+/// A 4 or 5 star and the pity it came at.
+@derive(Copy, Eq, Show)
+pub struct Highlight {
+    pub item_id: u32
+    pub pity: u32
+    pub outcome: Outcome
+    pub time: i64
+    /// The game's history has it, it isn't only known from the capture
+    pub confirmed: bool
+    /// The pull's row, which corrections are pinned to
+    pub row: Option<i64>
+    /// The user's correction to its pity or outcome
+    pub correction: Option<Correction>
+}
+
+/// Where a [[Correction]] sits against the pull it's pinned to.
+@derive(Copy, Eq, Hash, Show)
+pub enum Place {
+    /// What the pull itself came at: its pity, and how its 50/50 went
+    At,
+    /// The counters once the pull was made, which the pulls after it count on from
+    After,
+}
+
+/// A change the user made to what the pulls work out to: for when the history is missing pulls (older
+/// than the game keeps, or typed into Star Rail Station by hand), or a 50/50 is known better than the
+/// pulls tell. It's pinned to a pull, so pulls kept later still count around it.
+@derive(Copy, Eq, Show)
+pub struct Correction {
+    /// The 5 and 4 star counters: at the pull, the pity it came at. After it, the pity so far
+    pub pity5: Option<u32> = Option<u32>.None
+    pub pity4: Option<u32> = Option<u32>.None
+    /// After the pull: whether the next 5 (4) star is guaranteed to be featured
+    pub guarantee5: Option<bool> = Option<bool>.None
+    pub guarantee4: Option<bool> = Option<bool>.None
+    /// At a 4 or 5 star: how its 50/50 went, Won, Lost or Guaranteed
+    pub outcome: Option<Outcome> = Option<Outcome>.None
+}
+
+pub fn Correction.is_empty(c: Correction) -> bool { c == Correction {} }
+
+/// One pool's corrections are a map by the row of the pull each is pinned to and where. This is the row
+/// for before a pool's first pull, with [[Place]].After: what was carried in.
+pub const POOL_START: i64 = 0
+
+
+pub struct PoolStats {
+    pub pool: Pool
+    pub total: u64
+    /// Pulls since the last 5 star and 4 star
+    pub pity5: u32
+    pub pity4: u32
+    /// The next one is guaranteed to be featured, when that's known
+    pub guarantee5: Option<bool>
+    pub guarantee4: Option<bool>
+    pub count5: u64
+    pub count4: u64
+    pub avg_pity5: Option<f64>
+    /// 50/50s won and played, over the 5 stars where it's known
+    pub won5: u64
+    pub played5: u64
+    /// The 5 stars, newest first
+    pub fives: Vec<Highlight>
+    /// The latest pulls, newest first
+    pub recent: Vec<RecentPull>
+    /// What the counters were set to before the first pull, when the user said
+    pub carried_in: Option<Correction>
+    /// The pulls may not reach back to the account's first warp, and nothing was said of what came before
+    /// them: the oldest pity may be short
+    pub starts_unknown: bool
+}
+
+/// Every warp the pool allows is made: there's no next one to count pity or odds for.
+pub fn PoolStats.finished(s: PoolStats) -> bool {
+    match s.pool.limit() {
+        .Some(limit) => s.total >= limit.to_u64(),
+        .None => false,
+    }
+}
+
+/// One of a pool's latest pulls.
+@derive(Copy, Eq, Show)
+pub struct RecentPull {
+    pub pull: Pull
+    /// The count it was made at: the 4 star counter's for a 4 star, the 5 star counter's otherwise
+    pub pity: u32
+    pub outcome: Outcome
+    /// The user's correction to its pity or outcome
+    pub correction: Option<Correction>
+    /// What the user set the counters to after it
+    pub set_after: Option<Correction>
+}
+
+/// What's known of what a banner features. What all of them do is a map by banner id.
+@derive(Eq, Show)
+pub struct Featured {
+    /// Items it features, sorted
+    pub items: Vec<u32>
+    /// Items it gives when a 50/50 is lost, sorted
+    pub off: Vec<u32>
+}
+
+
+/// How many of the latest pulls [[PoolStats]].recent keeps.
+pub const RECENT: u64 = 200
+
+priv fn correction_at(corrections: Map<(i64, Place), Correction>, pull: Pull, place: Place) -> Option<Correction> {
+    let .Some(row) = pull.row else { return .None }
+    corrections.get_cloned((row, place))
+}
+
+/// Works out the stats of one pool from its pulls, which can come in any order, with the user's
+/// `corrections` to them. The first 50/50 is taken to have been played, not guaranteed, unless a
+/// correction says otherwise. `complete` says the pulls reach back to the account's first warp. `rarity`
+/// gives an item's star rating, for banners whose list only has some of what they feature.
+pub fn pool_stats(
+    pool: Pool,
+    pulls: [Pull],
+    rate_ups: Map<u32, Featured>,
+    corrections: Map<(i64, Place), Correction>,
+    complete: bool,
+    rarity: |u32| -> Option<u32>,
+) -> PoolStats {
+    let order = in_order(pulls, pool)
+    let walk = Walk.new(pool, true)
+    let carried_in = corrections.get_cloned((POOL_START, Place.After))
+    let stats = PoolStats {
+        pool,
+        total: order.len(),
+        pity5: 0,
+        pity4: 0,
+        guarantee5: .None,
+        guarantee4: .None,
+        count5: 0,
+        count4: 0,
+        avg_pity5: .None,
+        won5: 0,
+        played5: 0,
+        fives: [],
+        recent: [],
+        starts_unknown: !complete && carried_in is .None && !order.is_empty(),
+        carried_in,
+    }
+    if carried_in is .Some(start) { set_after(mut stats, mut walk, start) }
+    let pity5_sum: u64 = 0
+    let recent_from: u64 = if order.len() > RECENT { order.len() - RECENT } else { 0 }
+
+    for i in 0..order.len() {
+        let pull = pulls[order[i]]
+        let at = correction_at(corrections, pull, .At)
+        let corrected = at ?? Correction {}
+        stats.pity4 = corrected.pity4 ?? stats.pity4 + 1
+        stats.pity5 = corrected.pity5 ?? stats.pity5 + 1
+        let pity4 = stats.pity4
+        let pity5 = stats.pity5
+        let outcome = match corrected.outcome {
+            .Some(said) => walk.force(pull, said),
+            .None => walk.step(pull, rate_ups, rarity).0,
+        }
+
+        if pull.rarity == 5 {
+            stats.count5 += 1
+            pity5_sum += pity5.to_u64()
+            if outcome == .Won || outcome == .Lost {
+                stats.played5 += 1
+                if outcome == .Won { stats.won5 += 1 }
+            }
+            stats.fives.push(Highlight {
+                item_id: pull.item_id,
+                pity: pity5,
+                outcome,
+                time: pull.time,
+                confirmed: pull.id is .Some(_),
+                row: pull.row,
+                correction: at,
+            })
+            stats.pity5 = 0
+        } else if pull.rarity == 4 {
+            stats.count4 += 1
+            stats.pity4 = 0
+        }
+
+        let after = correction_at(corrections, pull, .After)
+        if after is .Some(c) { set_after(mut stats, mut walk, c) }
+        if i >= recent_from {
+            stats.recent.push(RecentPull {
+                pull,
+                pity: if pull.rarity == 4 { pity4 } else { pity5 },
+                outcome,
+                correction: at,
+                set_after: after,
+            })
+        }
+    }
+
+    stats.guarantee5 = walk.guarantee5
+    stats.guarantee4 = walk.guarantee4
+    if stats.count5 > 0 { stats.avg_pity5 = .Some(pity5_sum.to_f64() / stats.count5.to_f64()) }
+    stats.fives.reverse()
+    stats.recent.reverse()
+    stats
+}
+
+/// Each pull's outcome, in the order of `pulls`, which can hold any pools in any order. An outcome that
+/// rests on the standard 5 stars rather than on what's known of the banner, or on the first 50/50 being
+/// played, is `Unknown`, for keeping outcomes somewhere they'd be taken as known. The user's corrections
+/// are. `complete` says the pulls reach back to the account's first warp.
+pub fn recorded_outcomes(
+    pulls: [Pull],
+    rate_ups: Map<u32, Featured>,
+    corrections: Map<Pool, Map<(i64, Place), Correction>>,
+    complete: bool,
+    rarity: |u32| -> Option<u32>,
+) -> Vec<Outcome> {
+    let outcomes: Vec<Outcome> = Vec.filled(pulls.len(), Outcome.Nothing)
+    for pool in POOLS {
+        let its: Map<(i64, Place), Correction> = corrections.get_cloned(pool) ?? Map.new()
+        let walk = Walk.new(pool, complete)
+        if its.get_cloned((POOL_START, Place.After)) is .Some(start) { walk.set(start) }
+        for i in in_order(pulls, pool) {
+            let pull = pulls[i]
+            let said = (correction_at(its, pull, .At) ?? Correction {}).outcome
+            outcomes[i] = match said {
+                .Some(outcome) => walk.force(pull, outcome),
+                .None => {
+                    let (outcome, basis) = walk.step(pull, rate_ups, rarity)
+                    if basis == .Some(.Guess) { .Unknown } else { outcome }
+                },
+            }
+            if correction_at(its, pull, .After) is .Some(after) { walk.set(after) }
+        }
+    }
+    outcomes
+}
+
+/// Sets the counters and guarantees to what a [[Place]].After correction says.
+priv fn set_after(mut stats: PoolStats, mut walk: Walk, c: Correction) {
+    stats.pity5 = c.pity5 ?? stats.pity5
+    stats.pity4 = c.pity4 ?? stats.pity4
+    walk.set(c)
+}
+
+/// The guarantees through a pool's pulls, taken in the order they were made.
+@derive(Copy)
+struct Walk { pool: Pool, guarantee5: Option<bool>, guarantee4: Option<bool> }
+
+/// Nothing guaranteed at the start when `not_guaranteed`: from the account's first warp, or taking the
+/// first 50/50 to have been played. Otherwise what came before is unknown, until a 50/50 tells.
+fn Walk.new(pool: Pool, not_guaranteed: bool) -> Walk {
+    let start: Option<bool> = if pool.has_rate_up() && not_guaranteed { .Some(false) } else { .None }
+    Walk { pool, guarantee5: start, guarantee4: start }
+}
+
+/// Takes the guarantees a correction gives, where it gives them.
+fn Walk.set(mut w: Walk, c: Correction) {
+    if !w.pool.has_rate_up() { return }
+    if c.guarantee5 is .Some(_) { w.guarantee5 = c.guarantee5 }
+    if c.guarantee4 is .Some(_) { w.guarantee4 = c.guarantee4 }
+}
+
+fn Walk.guarantee(w: Walk, rarity: u32) -> Option<bool> { if rarity == 5 { w.guarantee5 } else { w.guarantee4 } }
+
+fn Walk.set_guarantee(mut w: Walk, rarity: u32, to: Option<bool>) {
+    if rarity == 5 { w.guarantee5 = to } else { w.guarantee4 = to }
+}
+
+fn Walk.plays(w: Walk, pull: Pull) -> bool { (pull.rarity == 5 || pull.rarity == 4) && w.pool.has_rate_up() }
+
+/// The next pull, with the outcome the user gave it in place of the one worked out.
+fn Walk.force(mut w: Walk, pull: Pull, outcome: Outcome) -> Outcome {
+    if !w.plays(pull) { return .Nothing }
+    match outcome {
+        .Lost => w.set_guarantee(pull.rarity, .Some(true)),
+        .Won | .Guaranteed => w.set_guarantee(pull.rarity, .Some(false)),
+        _ => {},
+    }
+    outcome
+}
+
+/// The next pull's outcome, and what told whether it was featured.
+fn Walk.step(mut w: Walk, pull: Pull, rate_ups: Map<u32, Featured>, rarity: |u32| -> Option<u32>) -> (Outcome, Option<Basis>) {
+    if !w.plays(pull) { return (.Nothing, .None) }
+    let guarantee = w.guarantee(pull.rarity)
+    let found = was_featured(pull, rate_ups, rarity)
+    // Not being a standard 5 star doesn't make one featured: a lost 50/50 can give others too. Being one
+    // still means it was lost
+    if found == .Some((true, Basis.Guess)) { found = .None }
+    let outcome: Outcome = match found {
+        .None => .Unknown,
+        .Some((false, _)) => .Lost,
+        .Some((true, _)) => match guarantee {
+            .Some(true) => .Guaranteed,
+            .Some(false) => .Won,
+            // Without knowing the last one, a featured item may have been guaranteed
+            .None => .Unknown,
+        },
+    }
+    let next: Option<bool> = match found {
+        .None => .None,
+        .Some((false, _)) => .Some(true),
+        // A featured item ends any guarantee, whether it was one or not
+        .Some((true, _)) => .Some(false),
+    }
+    w.set_guarantee(pull.rarity, next)
+    let basis: Option<Basis> = match found {
+        .Some((_, b)) => .Some(b),
+        .None => .None,
+    }
+    (outcome, basis)
+}
+
+/// What told whether a pull was featured.
+@derive(Copy, Eq, Show)
+enum Basis {
+    /// What's known of its banner
+    Record,
+    /// Not being one of the standard 5 stars
+    Guess,
+}
+
+/// Whether the pull is what its banner featured, if that's known, and what told. `rarity` gives an item's
+/// star rating.
+priv fn was_featured(pull: Pull, rate_ups: Map<u32, Featured>, rarity: |u32| -> Option<u32>) -> Option<(bool, Basis)> {
+    if rate_ups.get_view(pull.gacha_id) is .Some(known) {
+        if known.items.contains(pull.item_id) { return .Some((true, .Record)) }
+        if known.off.contains(pull.item_id) { return .Some((false, .Record)) }
+        // A list may only have a banner's 5 stars or only its 4 stars, it says nothing about the other
+        for item in known.items {
+            if rarity(item) == .Some(pull.rarity) { return .Some((false, .Record)) }
+        }
+    }
+    // Without a record, the banner's 5 star is anything but the standard ones. The 50/50 has been lost to
+    // more than those for a while, so this only stands in until the capture sees the banner
+    if pull.rarity != 5 { return .None }
+    for item in STANDARD_FIVE_STARS { if item == pull.item_id { return .Some((false, .Guess)) } }
+    .Some((true, .Guess))
+}

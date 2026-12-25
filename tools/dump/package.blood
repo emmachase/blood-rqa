@@ -1,0 +1,10 @@
+/// Lists what the archiver decodes from a capture file, for comparing with reliquary (see tools/golden).
+Package {
+    name: "dump"
+    version: "0.1.0"
+    entry: "dump.main"
+    src: "src"
+    deps: [
+        Dep { name: "rqa", source: .Path { path: "../.." }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+    ]
+}

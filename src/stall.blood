@@ -1,0 +1,52 @@
+/// Notices when a capture stops making progress.
+///
+/// The game's commands arrive strictly in order, and a capture that missed a piece can't ask for it
+/// again: every later command waits for it forever. Packets keep arriving, but nothing decodes.
+///
+/// A healthy connection decodes commands regularly, even when the player is idle, because client
+/// and server exchange heartbeats. So game traffic that keeps arriving without a single command for
+/// a while means the capture has lost data.
+namespace rqa
+
+/// How long traffic may arrive without a command, in nanoseconds. An idle connection can go about
+/// two minutes between heartbeats, and a false alarm is worse than a late one.
+pub const STALL_THRESHOLD: u64 = 180_000_000_000
+
+@derive(Copy, Eq, Show)
+pub enum StallChange { Stalled, Recovered }
+
+@derive(Copy)
+pub struct StallDetector {
+    /// When a command was last decoded, or the connection established. `.None` before that: a
+    /// connection from before the capture never decodes, and that's not a stall
+    priv progress: Option<u64> = .None
+    priv stalled: bool = false
+}
+
+pub fn StallDetector.new() -> StallDetector { StallDetector {} }
+
+/// A command was decoded, or a connection established.
+pub fn StallDetector.progressed(mut d: StallDetector, now: u64) -> Option<StallChange> {
+    d.progress = .Some(now)
+    d.recover()
+}
+
+/// The connection ended, there's nothing left to stall.
+pub fn StallDetector.disconnected(mut d: StallDetector) -> Option<StallChange> {
+    d.progress = .None
+    d.recover()
+}
+
+priv fn StallDetector.recover(mut d: StallDetector) -> Option<StallChange> {
+    if !d.stalled { return .None }
+    d.stalled = false
+    .Some(.Recovered)
+}
+
+/// Game traffic arrived.
+pub fn StallDetector.traffic(mut d: StallDetector, now: u64) -> Option<StallChange> {
+    let .Some(progress) = d.progress else { return .None }
+    if d.stalled || now - progress < STALL_THRESHOLD { return .None }
+    d.stalled = true
+    .Some(.Stalled)
+}

@@ -1,0 +1,660 @@
+/// What the window shows, and how events from the capture, the WebSocket server and the update check
+/// change it.
+///
+/// Everything here is plain data. What a change asks of the rest of the program (saving files, talking to
+/// the capture or the server) is put in `orders`, which the window's loop carries out, and which snapshots
+/// and tests throw away. So every change can be made without a window or a network.
+namespace rqa.gui
+
+priv const SECOND: u64 = 1_000_000_000
+/// A capture error that isn't repeated for this long has resolved itself
+pub const CAPTURE_ERROR_TTL: u64 = 15 * SECOND
+/// How long a notice stays up
+priv const NOTICE_TTL: u64 = 6 * SECOND
+/// How long the window can be off screen (in the tray, minimized) before the warp screen's art is let go
+/// of. Coming back sooner finds it all still there
+priv const HIDDEN_ART_FOR: u64 = 120 * SECOND
+/// How many of the most recent log lines the logs panel shows
+pub const LOG_TAIL: u64 = 400
+
+/// What the window asks of the rest of the program.
+pub enum Order {
+    SaveSettings
+    /// Live sync is for this account
+    SelectAccount(u32)
+    OpenPort(u16)
+    ClosePort
+    CheckForUpdate
+    InstallUpdate
+    SaveExport { uid: u32, path: str }
+    ReadCapture(str)
+    /// Write the export the capture file held
+    SaveFileExport(str)
+    SaveLogs(str)
+    CopyLogs
+    SetLogLevel(std.log.Level)
+    RunOnStart(bool)
+    /// `busy` when the window shows what it's doing until it's done
+    Warp { command: rqa.warps.WarpCommand, busy: bool }
+    Ask(Question)
+    LoadBackground(str)
+    OpenUrl(str)
+    /// Open the folder a file is in
+    Reveal(str)
+    Copy(str)
+    RestartAsAdmin
+    Relaunch
+    /// The art to hold may have changed
+    Preload
+    /// Let go of the art that isn't needed
+    ReleaseArt
+}
+
+/// What a file dialog is for.
+pub enum Question {
+    Export(u32)
+    CaptureFile
+    FileExport
+    Logs
+    Background
+    ImportSrs(u32)
+    ImportCsv(u32)
+    ExportCsv(u32)
+}
+
+pub struct App {
+    /// Now, on the clock that only goes forward and as Unix seconds
+    pub clock: u64
+    pub now: i64
+    pub orders: Vec<Order>
+    /// The window's size in points, and its pixels to a point
+    pub page: sp.Vec2
+    pub scale: f32
+    /// The main window or the warp screen, which takes it over
+    pub screen: Screen
+    pub capture: Capture
+    /// Accounts in the order they first logged in
+    pub accounts: Vec<Account>
+    /// The account exports and live sync are for. Follows the latest login unless the user picks one
+    pub selected: Option<u32>
+    pub sync: LiveSync
+    pub update: Update
+    /// The update banner was dismissed for this run
+    pub update_dismissed: bool
+    pub settings: Settings
+    /// The port field in the settings panel
+    pub port: PortField
+    /// Why run on startup couldn't be changed
+    pub run_on_start_error: Option<str>
+    pub panel: Option<Panel>
+    pub notice: Option<Notice>
+    pub log_level: std.log.Level
+    /// The most recent log lines, kept current while the logs panel is open
+    pub log_tail: Vec<str>
+    /// How many earlier ones were dropped from it
+    pub log_first: u64
+    /// A capture file is being read
+    pub reading_file: bool
+    /// Capturing needs administrator rights the app doesn't have
+    pub needs_admin: bool
+    /// There's a system tray icon to close the window to
+    pub has_tray: bool
+    /// This build can update itself and wasn't told not to
+    pub updates_supported: bool
+    pub background: Background
+    pub warps: Warps
+    /// The window is on screen. Only then is the warp screen's art held
+    pub visible: bool
+    /// When the window went off screen, to let go of the warp screen's art a while after
+    pub hidden_since: Option<u64>
+    /// Windows is set to dark
+    pub system_dark: bool
+    /// The warp screen's art
+    pub art: ArtCache
+    /// When to let go of what the window doesn't need of it
+    pub art_rest_at: Option<u64>
+}
+
+/// The port field in the settings panel, and the port it asked for
+pub struct PortField {
+    pub edit: str
+    /// A port that was asked for and hasn't been opened yet
+    pub pending: Option<u16>
+    /// Why the port in the field couldn't be used
+    pub error: Option<str>
+}
+
+pub struct Capture {
+    /// A packet arrived since the capture started or last failed
+    pub traffic: bool = false
+    /// The game's connection is being read
+    pub connected: bool = false
+    /// Data was missed and the rest of this login can't be read
+    pub stalled: bool = false
+    /// The game's traffic can't be decrypted, so this version of the game isn't supported yet
+    pub unsupported: bool = false
+    pub error: Option<CaptureFailure> = .None
+    /// Npcap's download page was opened from here, so it may be installed by now
+    pub npcap_opened: bool = false
+}
+
+pub struct CaptureFailure { pub message: str, pub at: u64 }
+
+@derive(Copy, Eq)
+pub struct Inventory {
+    pub relics: u64
+    pub light_cones: u64
+    pub characters: u64
+    pub materials: u64
+    pub funds: Purse
+}
+
+/// What the account has to warp with
+@derive(Copy, Eq)
+pub struct Purse {
+    pub stellar_jade: u32 = 0
+    /// Star Rail Passes, for the standard warp
+    pub passes: u32 = 0
+    /// Star Rail Special Passes, for event warps
+    pub special_passes: u32 = 0
+    pub undying_starlight: u32 = 0
+    pub oneiric_shards: u32 = 0
+}
+
+/// What the window shows
+@derive(Copy, Eq)
+pub enum Screen {
+    Main
+    /// The warp screen, over the whole window
+    Warps
+}
+
+@derive(Copy, Eq)
+pub struct Account {
+    pub uid: u32
+    /// What the account holds, once all of its login data arrived
+    pub inventory: Option<Inventory>
+}
+
+@derive(Eq)
+pub enum LiveSync {
+    Starting
+    Running { port: u16, clients: u64 }
+    Failed(str)
+    /// Closed while an update installs
+    Closed
+}
+
+@derive(Eq)
+pub enum Update {
+    /// Not checked
+    Idle
+    Checking
+    UpToDate
+    Available(str)
+    Installing
+    Failed(str)
+}
+
+@derive(Copy, Eq)
+pub enum Panel { Settings, Logs }
+
+@derive(Eq)
+pub struct Notice {
+    /// Tells notices apart
+    pub id: u64
+    pub title: str
+    pub detail: Option<str>
+    pub error: bool
+    /// A file the notice can show in its folder
+    pub file: Option<str>
+    pub until: u64
+}
+
+/// Where getting an account's data stands, which is what the window leads with
+@derive(Copy, Eq)
+pub enum Stage {
+    /// Nobody logged in yet
+    Waiting
+    /// An account logged in, its data is still coming in
+    Reading(u32)
+    /// The account's data is complete and can be exported
+    Ready { uid: u32, inventory: Inventory }
+}
+
+pub fn App.new(settings: Settings, clock: u64, now: i64) -> App {
+    App {
+        clock
+        now
+        orders: []
+        page: sp.vec2(540.0, 828.0)
+        scale: 1.0
+        screen: .Main
+        capture: Capture {}
+        accounts: []
+        selected: .None
+        sync: .Starting
+        update: .Idle
+        update_dismissed: false
+        port: PortField { edit: "${settings.ws_port}", pending: .None, error: .None }
+        background: Background.new()
+        settings: settings.clone()
+        run_on_start_error: .None
+        panel: .None
+        notice: .None
+        log_level: .Info
+        log_tail: []
+        log_first: 0
+        reading_file: false
+        needs_admin: false
+        has_tray: false
+        updates_supported: false
+        warps: Warps.new(now)
+        visible: true
+        hidden_since: .None
+        system_dark: true
+        art: ArtCache.new()
+        art_rest_at: .None
+    }
+}
+
+pub fn App.stage(a: App) -> Stage {
+    let .Some(account) = a.selected_account() else { return .Waiting }
+    match account.inventory {
+        .Some(inventory) => .Ready { uid: account.uid, inventory }
+        .None => .Reading(account.uid)
+    }
+}
+
+pub fn App.selected_account(a: App) -> Option<Account> { a.selected_among(a.selected) }
+
+fn App.selected_among(a: App, uid: Option<u32>) -> Option<Account> {
+    let .Some(uid) = uid else { return .None }
+    for account in a.accounts { if account.uid == uid { return .Some(account) } }
+    .None
+}
+
+/// Whether the window is drawn dark.
+pub fn App.is_dark(a: App) -> bool {
+    match a.settings.theme { .System => a.system_dark, .Dark => true, .Light => false }
+}
+
+pub fn App.theme(a: App) -> Theme { Theme.new(a.is_dark(), a.settings.accent, a.background.is_shown()) }
+
+fn App.order(mut a: App, move order: Order) { a.orders.push(move order) }
+
+/// The settings changed, and are saved.
+pub fn App.save_settings(mut a: App) { a.order(.SaveSettings) }
+
+/// Puts up a notice that something went wrong
+pub fn App.notify_error(mut a: App, title: str, detail: str) { a.notify(title, .Some(detail.clone()), true, .None) }
+
+/// Puts up a notice that something was done
+pub fn App.notify_info(mut a: App, title: str, detail: str) { a.notify(title, .Some(detail.clone()), false, .None) }
+
+/// Puts up a notice that a file was saved at `path`, which it can show in its folder
+pub fn App.notify_saved(mut a: App, title: str, path: str) { a.notify(title, .Some(file_name(path)), false, .Some(path.clone())) }
+
+fn App.notify(mut a: App, title: str, move detail: Option<str>, error: bool, move file: Option<str>) {
+    let id: u64 = if a.notice is .Some(n) { n.id + 1 } else { 0 }
+    a.notice = .Some(Notice { id, title: title.clone(), detail: move detail, error, file: move file, until: a.clock + NOTICE_TTL })
+}
+
+/// The name of the file at a path.
+pub fn file_name(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '\\' || path.byte(i) == '/' { from = i + 1 } }
+    path[from..path.len()].clone()
+}
+
+/// Drops what has timed out. True when that changed anything
+pub fn App.expire(mut a: App) -> bool {
+    let changed = false
+    if a.notice is .Some(n) && n.until <= a.clock {
+        a.notice = .None
+        changed = true
+    }
+    // A picked ticket's shine has swept: it goes, so nothing of it lingers at rest
+    if a.warps.picked is .Some(p) && a.clock - p.at >= SHINE_FOR {
+        a.warps.picked = .None
+        changed = true
+    }
+    if a.capture.error is .Some(e) && a.clock - e.at >= CAPTURE_ERROR_TTL {
+        a.capture.error = .None
+        changed = true
+    }
+    if a.hidden_since is .Some(at) && a.clock - at >= HIDDEN_ART_FOR {
+        a.hidden_since = .None
+        a.order(.ReleaseArt)
+    }
+    if a.art_rest_at is .Some(at) && a.clock >= at {
+        a.art_rest_at = .None
+        if a.visible { a.order(.ReleaseArt) }
+    }
+    changed
+}
+
+/// When [[App.expire]] next has something to drop.
+pub fn App.next_expiry(a: App) -> Option<u64> {
+    let next: Option<u64> = .None
+    if a.notice is .Some(n) { next = sooner(next, n.until) }
+    if a.warps.picked is .Some(p) { next = sooner(next, p.at + SHINE_FOR) }
+    if a.capture.error is .Some(e) { next = sooner(next, e.at + CAPTURE_ERROR_TTL) }
+    if a.hidden_since is .Some(at) { next = sooner(next, at + HIDDEN_ART_FOR) }
+    next
+}
+
+priv fn sooner(a: Option<u64>, b: u64) -> Option<u64> { if a is .Some(at) && at < b { .Some(at) } else { .Some(b) } }
+
+// Capture
+
+pub fn App.traffic_seen(mut a: App) {
+    a.capture.traffic = true
+    a.capture.error = .None
+}
+
+pub fn App.capture_failed(mut a: App, message: str) {
+    a.capture.traffic = false
+    a.capture.error = .Some(CaptureFailure { message: message.clone(), at: a.clock })
+}
+
+/// Applies what the capture session made of a packet. True when that changed anything
+pub fn App.session_event(mut a: App, event: rqa.SessionEvent) -> bool {
+    let c = a.capture.clone()
+    match event {
+        .Established => {
+            a.capture.connected = true
+            // A new login gets a new chance at decrypting, in case the game was updated in between
+            a.capture.unsupported = false
+        }
+        .Disconnected => a.capture.connected = false
+        .Decoded(n) => { if n > 0 { a.capture.connected = true } }
+        .UnknownVersion => a.capture.unsupported = true
+        .Stalled => a.capture.stalled = true
+        .Recovered => a.capture.stalled = false
+        _ => {}
+    }
+    c.connected != a.capture.connected || c.stalled != a.capture.stalled || c.unsupported != a.capture.unsupported
+}
+
+// Accounts
+
+/// An account logged in, for the first time or again. Logging in again starts its data over
+pub fn App.account_logged_in(mut a: App, uid: u32) {
+    let known = false
+    for i in 0..a.accounts.len() {
+        if a.accounts[i].uid == uid {
+            a.accounts[i].inventory = .None
+            known = true
+        }
+    }
+    if !known { a.accounts.push(Account { uid, inventory: .None }) }
+    // Whoever logged in last is who the user is looking at in the game, on the warp screen too
+    a.warps.viewing = .None
+    a.select(uid)
+    a.refill_import_uid()
+}
+
+/// The characters and light cones an account has. True when that changed anything
+pub fn App.roster_changed(mut a: App, uid: u32, move roster: Roster) -> bool {
+    if a.warps.rosters.get_view(uid) is .Some(had) && had == roster { return false }
+    a.warps.rosters.insert(uid, move roster)
+    true
+}
+
+/// True when that changed anything
+pub fn App.inventory_changed(mut a: App, uid: u32, inventory: Inventory) -> bool {
+    for i in 0..a.accounts.len() {
+        if a.accounts[i].uid != uid { continue }
+        let changed = a.accounts[i].inventory != .Some(inventory)
+        a.accounts[i].inventory = .Some(inventory)
+        return changed
+    }
+    false
+}
+
+pub fn App.select(mut a: App, uid: u32) {
+    a.selected = .Some(uid)
+    a.order(.SelectAccount(uid))
+    a.warp_command(.Show(uid))
+}
+
+// Live sync
+
+/// The server is now running on `port`
+pub fn App.sync_opened(mut a: App, port: u16) {
+    a.sync = .Running { port, clients: 0 }
+    a.port.error = .None
+    // Only a port the server could open is saved. 0 stays 0, it asks for any free port every time
+    if a.port.pending is .Some(requested) && (requested == 0 || requested == port) {
+        a.settings.ws_port = requested
+        a.save_settings()
+    }
+    a.port.pending = .None
+}
+
+pub fn App.sync_failed(mut a: App, error: rqa.ServerError) {
+    let text: str = match error {
+        .PortInUse(port) => "Port $port is in use. Close other copies or choose another port."
+        .Other(why) => why.clone()
+    }
+    // A server that was already running keeps running on its old port
+    if !(a.sync is .Running { .. }) { a.sync = .Failed(text.clone()) }
+    if a.port.pending is .Some(_) || a.sync is .Failed(_) { a.port.error = .Some(move text) }
+    a.port.pending = .None
+}
+
+pub fn App.sync_clients(mut a: App, count: u64) {
+    if a.sync is .Running { port, .. } { a.sync = .Running { port, clients: count } }
+}
+
+/// A port as typed.
+priv fn parse_port(text: str) -> Option<u16> {
+    if text.is_empty() || text.len() > 9 { return .None }
+    let n: u32 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u32()
+    }
+    if n > 65535 { .None } else { .Some(n.to_u16()) }
+}
+
+/// Moves the server to the port typed into the settings panel
+pub fn App.apply_port(mut a: App) {
+    let text: str = a.port.edit.trim().clone()
+    let .Some(port) = parse_port(text) else {
+        a.port.error = .Some("\"$text\" isn't a port, use a number from 0 to 65535")
+        return
+    }
+    a.port.error = .None
+    if a.sync is .Running { port: running, .. } && running == port { return }
+    a.port.pending = .Some(port)
+    a.order(.OpenPort(port))
+}
+
+pub fn App.port_edited(a: App) -> bool {
+    match a.sync {
+        .Running { port, .. } => a.port.edit.trim() != "$port"
+        _ => true
+    }
+}
+
+// Updates
+
+pub fn App.update_checked(mut a: App, move update: Update) {
+    a.update = move update
+    if a.update is .Available(_) && a.settings.always_update { a.install_update() }
+}
+
+pub fn App.check_for_update(mut a: App) {
+    if !a.updates_supported { return }
+    a.update = .Checking
+    a.order(.CheckForUpdate)
+}
+
+pub fn App.install_update(mut a: App) {
+    a.update = .Installing
+    // The new version opens the server again, and it can't while this one holds the port
+    a.close_sync()
+    a.order(.InstallUpdate)
+}
+
+/// The update didn't install, so this version carries on
+pub fn App.update_failed(mut a: App, error: str) {
+    a.update = .Failed(error.clone())
+    a.reopen_sync()
+}
+
+/// Lets go of the live sync port, for another instance to open
+pub fn App.close_sync(mut a: App) {
+    a.sync = .Closed
+    a.order(.ClosePort)
+}
+
+/// Opens live sync again after [[App.close_sync]], when this instance goes on
+pub fn App.reopen_sync(mut a: App) {
+    a.sync = .Starting
+    a.order(.OpenPort(a.settings.ws_port))
+}
+
+// Files
+
+/// Asks where to save the selected account's export, then saves it there
+pub fn App.save_export(mut a: App) { if a.stage() is .Ready { uid, .. } { a.order(.Ask(.Export(uid))) } }
+
+/// A capture file was read. `found` when it had a complete login
+pub fn App.capture_file_read(mut a: App, found: bool) {
+    a.reading_file = false
+    if found {
+        a.order(.Ask(.FileExport))
+    } else {
+        a.notify_error("No account found in that file", "No complete login found. Start capturing before logging in.")
+    }
+}
+
+/// A file dialog was answered with a path.
+pub fn App.answered(mut a: App, question: Question, path: str) {
+    match question {
+        .Export(uid) => a.order(.SaveExport { uid, path: path.clone() })
+        .CaptureFile => {
+            a.reading_file = true
+            a.order(.ReadCapture(path.clone()))
+        }
+        .FileExport => a.order(.SaveFileExport(path.clone()))
+        .Logs => a.order(.SaveLogs(path.clone()))
+        .Background => {
+            a.settings.background_image = path.clone()
+            a.save_settings()
+            a.order(.LoadBackground(path.clone()))
+        }
+        .ImportSrs(uid) => {
+            a.warps.choose = .None
+            a.warp_command(.ImportSrs { path: path.clone(), uid, profile: .None })
+        }
+        .ImportCsv(uid) => a.warp_command(.ImportCsv { path: path.clone(), uid })
+        .ExportCsv(uid) => a.warp_command(.ExportCsv { path: path.clone(), uid })
+    }
+}
+
+pub fn App.run_on_start_set(mut a: App, enabled: bool, move error: Option<str>) {
+    if error is .None {
+        a.settings.run_on_start = enabled
+        a.save_settings()
+    }
+    a.run_on_start_error = move error
+}
+
+// Background
+
+pub fn App.remove_background(mut a: App) {
+    a.settings.background_image = ""
+    a.save_settings()
+    a.order(.LoadBackground(""))
+}
+
+/// `v` between `least` and `most`, to the nearest whole percent
+fn round_percent(v: f32, least: f32, most: f32) -> f32 { std.f32.round(std.f32.clamp(v, least, most) * 100.0) / 100.0 }
+
+/// Sets the point of the background image that matters. Whole percents, as the zoom and opacity are too, so
+/// dragging doesn't save a new file for every pixel moved
+pub fn App.set_background_anchor(mut a: App, to: sp.Vec2) {
+    let to = sp.vec2(round_percent(to.x, 0.0, 1.0), round_percent(to.y, 0.0, 1.0))
+    if to == a.settings.background_anchor { return }
+    a.settings.background_anchor = to
+    a.save_settings()
+}
+
+/// Sets where in the window the image's point goes, in whole percents as the point is
+pub fn App.set_background_target(mut a: App, to: Option<sp.Vec2>) {
+    let to: Option<sp.Vec2> = if to is .Some(p) { .Some(sp.vec2(round_percent(p.x, 0.0, 1.0), round_percent(p.y, 0.0, 1.0))) } else { .None }
+    if to == a.settings.background_target { return }
+    a.settings.background_target = to
+    a.save_settings()
+}
+
+/// Sets the image's point and where in the window it goes together, as they are: unrounded, so that the
+/// image stays exactly where they had it when the pin moves
+pub fn App.set_background_pin(mut a: App, anchor: sp.Vec2, target: Option<sp.Vec2>) {
+    let anchor = sp.vec2(std.f32.clamp(anchor.x, 0.0, 1.0), std.f32.clamp(anchor.y, 0.0, 1.0))
+    let target: Option<sp.Vec2> = if target is .Some(p) { .Some(sp.vec2(std.f32.clamp(p.x, 0.0, 1.0), std.f32.clamp(p.y, 0.0, 1.0))) } else { .None }
+    if anchor == a.settings.background_anchor && target == a.settings.background_target { return }
+    a.settings.background_anchor = anchor
+    a.settings.background_target = target
+    a.save_settings()
+}
+
+/// The color [[BackgroundFill.Color]] fills with: the one picked, else the image's darkest edge color, else
+/// the window's own
+pub fn App.background_color(a: App, fallback: sp.Color) -> sp.Color {
+    if a.settings.background_color is .Some(code) && from_hex(code) is .Some(color) { return color }
+    a.background.darkest_edge() ?? fallback
+}
+
+/// Picks the color [[BackgroundFill.Color]] fills with
+pub fn App.set_background_color(mut a: App, color: sp.Color) {
+    let code = hex(color)
+    if a.settings.background_color is .Some(was) && was == code { return }
+    a.settings.background_color = .Some(move code)
+    a.save_settings()
+}
+
+/// Picks the color around `at` (0 to 1 across and down) of the background image for
+/// [[BackgroundFill.Color]], as the eyedropper does
+pub fn App.pick_background_color(mut a: App, at: sp.Vec2) { if a.background.color_at(at) is .Some(color) { a.set_background_color(color) } }
+
+/// Sets how far the background image zooms from its fit, in whole percents in its range
+pub fn App.set_background_zoom(mut a: App, zoom: f32) {
+    let zoom = round_percent(zoom, LEAST_ZOOM, MOST_ZOOM)
+    if zoom == a.settings.background_zoom { return }
+    a.settings.background_zoom = zoom
+    a.save_settings()
+}
+
+/// Sets how strongly the background image shows, in whole percents
+pub fn App.set_background_opacity(mut a: App, opacity: f32) {
+    let opacity = round_percent(opacity, 0.0, 1.0)
+    if opacity == a.settings.background_opacity { return }
+    a.settings.background_opacity = opacity
+    a.save_settings()
+}
+
+// Panels
+
+pub fn App.toggle_panel(mut a: App, panel: Panel) {
+    a.panel = if a.panel == .Some(panel) { .None } else { .Some(panel) }
+    if a.panel == .Some(.Settings) {
+        // The field starts from what is in use, not from whatever was left typed in it
+        a.port.edit = "${a.settings.ws_port}"
+        a.port.error = .None
+    }
+}
+
+/// The window came on screen or went off it. Off it, the warp screen's art is let go of after a while; back
+/// on, it loads again
+pub fn App.window_visible(mut a: App, visible: bool) {
+    if visible == a.visible { return }
+    a.visible = visible
+    a.hidden_since = if visible { Option<u64>.None } else { .Some(a.clock) }
+    if visible { a.order(.Preload) }
+}

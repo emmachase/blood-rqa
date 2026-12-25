@@ -1,0 +1,372 @@
+/// Pity, odds, matching live pulls with the history, imports and the warp database.
+namespace rqa.warps
+
+priv const UID: u32 = 602857786
+
+/// A pull the history has, made at `time`.
+priv fn made(id: i64, gacha_id: u32, item_id: u32, rarity: u32, time: i64) -> Pull {
+    Pull {
+        id: .Some(id), uid: UID, pool: Pool.from_gacha_id(gacha_id) ?? .Standard, gacha_id, item_id, rarity, time,
+        request_no: .None, batch_index: 0, sources: FROM_API, row: .None,
+    }
+}
+
+/// One whose id is also its time, and its row.
+priv fn kept(id: i64, gacha_id: u32, item_id: u32, rarity: u32) -> Pull {
+    let p = made(id, gacha_id, item_id, rarity, id)
+    p.row = .Some(id)
+    p
+}
+
+priv fn featuring(gacha_ids: [u32], items: [u32]) -> Map<u32, Featured> {
+    let all: Map<u32, Featured> = Map.new()
+    for id in gacha_ids { all.insert(id, Featured { items: items.to_vec(), off: [] }) }
+    all
+}
+
+priv fn five(_: u32) -> Option<u32> { .Some(5) }
+priv fn unknown(_: u32) -> Option<u32> { .None }
+
+/// The 5 stars' outcomes, oldest first.
+priv fn outcomes_of(s: PoolStats) -> Vec<Outcome> {
+    let all: Vec<Outcome> = [f.outcome for f in s.fives]
+    all.reverse()
+    all
+}
+
+test "a five star resets only its own counter" {
+    let pulls = [
+        made(1, 1001, 20000, 3, 1), made(2, 1001, 1013, 4, 2), made(3, 1001, 20001, 3, 3), made(4, 1001, 1003, 5, 4),
+        made(5, 1001, 20002, 3, 5),
+    ]
+    let s = pool_stats(.Standard, pulls, Map.new(), Map.new(), true, { i => unknown(i) })
+    assert s.pity5 == 1 && s.pity4 == 3
+    assert s.fives[0].pity == 4
+    assert s.fives[0].outcome == .Nothing
+}
+
+test "only the departure warp runs out" {
+    let runs = [(Pool.Departure, 4001u32, 49u64, false), (Pool.Departure, 4001, 50, true), (Pool.Standard, 1001, 90, false)]
+    for (pool, gacha_id, warps, finished) in runs {
+        let pulls: Vec<Pull> = [made(i.to_i64(), gacha_id, 20000, 3, i.to_i64()) for i in 1..warps + 1]
+        assert pool_stats(pool, pulls, Map.new(), Map.new(), true, { i => unknown(i) }).finished() == finished
+    }
+}
+
+test "losing a fifty fifty guarantees the next" {
+    // Himeko on a character banner was lost, then the featured one came guaranteed, then won
+    let pulls = [kept(1, 2116, 1003, 5), kept(2, 2116, 20000, 3), kept(3, 2116, 1506, 5), kept(4, 2142, 1506, 5)]
+    let s = pool_stats(.Character, pulls, featuring([2116, 2142], [1506]), Map.new(), true, { i => five(i) })
+    assert outcomes_of(s) == [Outcome.Lost, .Guaranteed, .Won]
+    assert s.guarantee5 == .Some(false)
+    assert s.won5 == 1 && s.played5 == 2
+}
+
+test "four stars need to know the banner" {
+    let pulls = [kept(1, 2116, 1214, 4), kept(2, 2116, 21002, 4)]
+    assert pool_stats(.Character, pulls, Map.new(), Map.new(), true, { i => unknown(i) }).guarantee4 is .None
+    // 1506 is a 5 star, 1214 and 1109 are 4 stars
+    let known = pool_stats(.Character, pulls, featuring([2116], [1506, 1214, 1109]), Map.new(), true,
+        { i => if i == 1506 { Option<u32>.Some(5) } else { Option<u32>.Some(4) } })
+    assert known.guarantee4 == .Some(true)
+}
+
+test "the first fifty fifty is taken as played" {
+    let pulls = [kept(1, 2116, 1506, 5), kept(2, 2116, 1003, 5), kept(3, 2116, 1506, 5)]
+    let banners = featuring([2116], [1506])
+    let s = pool_stats(.Character, pulls, banners, Map.new(), false, { i => five(i) })
+    // The first may have come guaranteed, but it's counted a win until the user says otherwise
+    assert outcomes_of(s) == [Outcome.Won, .Lost, .Guaranteed]
+    assert s.starts_unknown
+    // Kept somewhere it'd be taken as known, it stays unknown
+    assert recorded_outcomes(pulls, banners, Map.new(), false, { i => five(i) }) == [Outcome.Unknown, .Lost, .Guaranteed]
+}
+
+test "corrections change what the pulls count from" {
+    let pulls = [kept(1, 2116, 20000, 3), kept(2, 2116, 1506, 5), kept(3, 2116, 20001, 3)]
+    // Missing pulls before the second: it came at 75, not 2
+    let at: Map<(i64, Place), Correction> = Map.new()
+    at.insert((2, .At), Correction { pity5: .Some(75) })
+    let s = pool_stats(.Character, pulls, Map.new(), at, true, { i => five(i) })
+    assert s.fives[0].pity == 75 && s.fives[0].correction is .Some(_)
+    assert s.pity5 == 1 && s.avg_pity5 == .Some(75.0)
+
+    // The current pity set after the latest pull, and one more counted on from there
+    let after: Map<(i64, Place), Correction> = Map.new()
+    let set = Correction { pity5: .Some(40), pity4: .Some(3), guarantee5: .Some(true) }
+    after.insert((3, .After), set)
+    let now = pool_stats(.Character, pulls, Map.new(), after, true, { i => five(i) })
+    assert now.pity5 == 40 && now.pity4 == 3 && now.guarantee5 == .Some(true)
+    assert now.fives[0].pity == 2 && now.recent[0].set_after == .Some(set)
+    let more = [pulls[0], pulls[1], pulls[2], kept(4, 2116, 20002, 3)]
+    let next = pool_stats(.Character, more, Map.new(), after, true, { i => five(i) })
+    assert next.pity5 == 41 && next.pity4 == 4
+}
+
+test "a pity carried in comes before the first pull" {
+    let pulls = [kept(1, 2116, 20000, 3), kept(2, 2116, 1506, 5)]
+    let carried: Map<(i64, Place), Correction> = Map.new()
+    carried.insert((POOL_START, .After), Correction { pity5: .Some(60), guarantee5: .Some(true) })
+    let s = pool_stats(.Character, pulls, featuring([2116], [1506]), carried, false, { i => five(i) })
+    assert s.fives[0].pity == 62 && s.fives[0].outcome == .Guaranteed
+    assert !s.starts_unknown
+}
+
+test "an outcome the user gives sets the guarantee" {
+    let pulls = [kept(1, 2116, 1506, 5), kept(2, 2116, 1506, 5)]
+    let banners = featuring([2116], [1506])
+    let said: Map<(i64, Place), Correction> = Map.new()
+    said.insert((1, .At), Correction { outcome: .Some(.Guaranteed) })
+    let s = pool_stats(.Character, pulls, banners, said, false, { i => five(i) })
+    assert outcomes_of(s) == [Outcome.Guaranteed, .Won]
+    assert s.won5 == 1 && s.played5 == 1
+    let all: Map<Pool, Map<(i64, Place), Correction>> = Map.new()
+    all.insert(.Character, said)
+    assert recorded_outcomes(pulls, banners, all, false, { i => five(i) }) == [Outcome.Guaranteed, .Won]
+}
+
+test "a five star only guessed featured leaves the guarantee unknown" {
+    // No record of the banner: 1506 isn't a standard 5 star, which doesn't make it featured
+    let s = pool_stats(.Character, [kept(1, 2116, 1506, 5)], Map.new(), Map.new(), true, { i => unknown(i) })
+    assert s.fives[0].outcome == .Unknown && s.guarantee5 is .None
+}
+
+priv fn close(a: f64, b: f64, by: f64) -> bool { (a - b).abs() <= by }
+
+test "the odds match hsr-optimizer's tables" {
+    // warpRates.ts: the chance a run ends on each pull, from pity 0
+    let character = next_five(Rates.of(.Character), 0)
+    assert close(character[1], 0.006, 1e-12)
+    assert close(character[74], 0.04253534861116301, 1e-12)
+    assert close(character[77], 0.105347414622264, 1e-12)
+    // Their last entry multiplies by an uncapped 102.6% (they renormalize later)
+    assert close(character[89], 0.000002053394710113599, 1e-15)
+    assert close(within(character, 90), 1.0, 1e-9)
+    let light_cone = next_five(Rates.of(.LightCone), 0)
+    assert close(light_cone[66], 0.046275731516717745, 1e-12)
+    assert close(light_cone[79], 0.000005971634998864304, 1e-15)
+}
+
+test "budgets and costs match hsr-optimizer's tests" {
+    let r = Rates.of(.Character)
+    // 8000 jade and 176 passes, pity 62, E0 to E2 without refunds: 51.8%, guaranteed 67.3%
+    let warps = warps_in_hand(8000, 176, 0)
+    assert close(within(copies_cost(r, 62, false, 3)[2], warps), 0.518, 0.002)
+    assert close(within(copies_cost(r, 62, true, 3)[2], warps), 0.673, 0.002)
+    // Guaranteed at pity 50, the first copy takes about 25, a fresh one about 90
+    let costs = copies_cost(r, 50, true, 2)
+    assert close(expected(costs[0]), 25.0, 3.0)
+    assert close(expected(costs[1]) - expected(costs[0]), 90.0, 3.0)
+    assert worst(next_featured(r, 68, false)) == 112 && worst(next_featured(r, 68, true)) == 22
+    assert worst(next_five(Rates.of(.LightCone), 79)) == 1
+}
+
+test "budgets count whole warps and early hard pities have no soft one" {
+    assert warps_in_hand(159, 0, 19) == 0 && warps_in_hand(319, 2, 39) == 4 && warps_in_hand(320, 0, 40) == 4
+    assert Rates.of(.Departure).soft_pity() is .None && Rates.of(.Departure).hard == 50
+    assert Rates.of(.Standard).soft_pity() == .Some(74) && Rates.of(.LightCone).soft_pity() == .Some(66)
+}
+
+test "a ten-pull is one request even across a second" {
+    let pulls: Vec<Pull> = [made(1777245000000100086 + k * 100, 3074, 20000, 3, 1000 + k / 8) for k in 0i64..10]
+    // A single pull straight after, with the next id: nobody else pulled in between
+    pulls.push(made(1777245000000101086, 3074, 20000, 3, 1004))
+    let groups = group_requests(pulls)
+    assert groups.len() == 2 && groups[0].len() == 10 && groups[1] == [10u64]
+    assert group_requests([made(100086, 1001, 20000, 3, 50), made(100186, 1001, 20000, 3, 53)]).len() == 2
+}
+
+priv fn asked(gacha_id: u32, item: u32, time: i64) -> Request { Request.new(gacha_id, [item], time) }
+
+test "identical requests pair up by time when one was missed" {
+    // The capture missed the first of three identical single pulls
+    let history = [asked(1001, 20000, 1000), asked(1001, 20000, 1030), asked(1001, 20000, 1060)]
+    let live = [asked(1001, 20000, 1031), asked(1001, 20000, 1062)]
+    assert match_requests(live, history) == [(0u64, 1u64), (1, 2)]
+}
+
+test "a skewed clock is allowed for" {
+    let history = [asked(2142, 20011, 1000), asked(1001, 20000, 1100), asked(1001, 20000, 1130)]
+    // The capture's clock is 5 minutes behind
+    let live = [asked(2142, 20011, 700), asked(1001, 20000, 830)]
+    assert match_requests(live, history) == [(0u64, 0u64), (1, 2)]
+}
+
+test "different items, banners or times never match" {
+    let history = [asked(1001, 20000, 1000)]
+    assert match_requests([asked(1001, 20001, 1000)], history).is_empty()
+    assert match_requests([asked(2142, 20000, 1000)], history).is_empty()
+    assert match_requests([asked(1001, 20000, 1000 + TOLERANCE + 1)], history).is_empty()
+}
+
+test "live requests without a counter are told apart by banner and second" {
+    let keys = [
+        LiveKey.new(2142, 1000, .Some(7)), LiveKey.new(1001, 1000, .None), LiveKey.new(2142, 1000, .None),
+        LiveKey.new(2142, 1001, .Some(7)), LiveKey.new(1001, 1000, .None),
+    ]
+    let groups = group_live(keys)
+    assert groups.len() == 3
+    assert groups[0] == [0u64, 3] && groups[1] == [1u64, 4] && groups[2] == [2u64]
+}
+
+test "history out of reach of the live pulls is left out" {
+    let live = [
+        LiveRow { rowid: 1, gacha_id: 1001, item_id: 20000, time: 100_000, request_no: .None },
+        LiveRow { rowid: 2, gacha_id: 1001, item_id: 20001, time: 100_030, request_no: .None },
+    ]
+    assert reach(live) == .Some((100_000 - 2 * TOLERANCE, 100_030 + 2 * TOLERANCE))
+    assert reach([]) is .None
+    // A long history before them, then the two
+    let history: Vec<Pull> = [made(100086 + k * 300, 1001, 20000, 3, k) for k in 0i64..5000]
+    history.push(made(900_000_086, 1001, 20000, 3, 100_002))
+    history.push(made(900_000_386, 1001, 20001, 3, 100_031))
+    assert confirm(live, history) == [(0u64, 5000u64), (1, 5001)]
+}
+
+test "what's written as CSV reads back" {
+    let pulls = [made(1_700_000_000_000_000_067, 2142, 1006, 5, 1_700_000_000), made(1_700_000_000_000_001_067, 2142, 20000, 3, 1_700_000_060)]
+    pulls[1].request_no = .Some(1576)
+    pulls[1].batch_index = 1
+    let text = write_csv(pulls, [.Won, .Nothing], { i => if i == 1006 { Option<str>.Some("Silver Wolf") } else { Option<str>.Some("Before Dawn, \"the\" cone") } })
+    assert std.text.starts_with(text, "id,uid,gacha_type,pool,gacha_id,item_id,name,rarity,time,request_no,batch_index,result\n")
+    assert text.contains(",Silver Wolf,5,2023-11-14T22:13:20Z,,0,won\n")
+    assert text.contains(",\"Before Dawn, \"\"the\"\" cone\",3,")
+    let read = read_csv(text, { i => unknown(i) })?
+    assert read.pulls.len() == 2 && read.without_id == 0
+    for i in 0..2 {
+        let expected = pulls[i]
+        expected.uid = 0
+        expected.sources = 0
+        assert read.pulls[i] == expected
+    }
+    assert read.rate_ups.get_cloned(2142) == .Some(Featured { items: [1006], off: [] })
+}
+
+test "live pulls are written without an id and skipped on reading" {
+    let waiting = made(0, 2142, 1006, 5, 0)
+    waiting.id = .None
+    let read = read_csv(write_csv([waiting, made(7, 2142, 1006, 5, 0)], [], { _ => Option<str>.None }), { i => unknown(i) })?
+    assert read.pulls.len() == 1 && read.without_id == 1
+}
+
+test "CSV columns go by name and rarity is looked up" {
+    let text = "\u{feff}Item_ID,time,gacha_id,extra,id,gacha_type\r\n1006,2023-11-14 22:13:20,2142,x,67,11\r\n\r\n"
+    let read = read_csv(text, { i => five(i) })?
+    assert read.pulls.len() == 1
+    assert read.pulls[0].time == 1_700_000_000 && read.pulls[0].rarity == 5 && read.pulls[0].id == .Some(67)
+}
+
+test "a CSV without the columns or with a bad row says which" {
+    let none = try read_csv("id,name\n1,x\n", { i => unknown(i) })
+    assert none is .Err(e) && e.text == "it has no gacha_type, gacha_id, item_id, time column"
+    let bad = try read_csv("id,gacha_type,gacha_id,item_id,time,rarity\n1,11,2142,1006,0,5\n2,99,2142,1006,0,5\n", { i => unknown(i) })
+    assert bad is .Err(e2) && e2.text == "row 3 has no usable gacha_type"
+}
+
+test "pulls typed in become the pity of the pull after them" {
+    // As the site keeps them: newest first, blank 3 stars typed in between the first pull and a 5 star, so
+    // that it came at 6, and two more after the last real pull
+    let rows: Vec<(i64, str, bool, u32, u32, u32)> = [
+        (9, "102", true, 3, 2, 12), (8, "101", true, 3, 1, 11), (7, "1700000000000000201", false, 3, 1, 1),
+        (6, "1700000000000000101", false, 5, 6, 6), (5, "104", true, 3, 5, 5), (4, "103", true, 3, 4, 4),
+        (3, "102", true, 3, 3, 3), (2, "101", true, 3, 2, 2), (1, "1700000000000000001", false, 3, 1, 1),
+    ]
+    let items: Vec<str> = ["{\"uid\":\"$id\",\"rarity\":$rarity,\"manual\":$typed,\"pity5\":$p5,\"pity4\":$p4,\"pullNo\":$no,\"sort\":${1000 - no}}"
+        for (no, id, typed, rarity, p5, p4) in rows]
+    let text = "[${std.text.join(items, ",")}]"
+    let doc = std.json.Doc.parse(text)?
+    let found = manual_corrections(doc.root(), .Character)
+    assert found == [
+        CorrectionById { pool: .Character, id: 1700000000000000101, place: .At, correction: Correction { pity5: .Some(6), pity4: .Some(6) } },
+        // The site's 4 star counter has run past 10 by then, which the game's can't
+        CorrectionById { pool: .Character, id: 1700000000000000201, place: .After, correction: Correction { pity5: .Some(2) } },
+    ]
+}
+
+test "files that aren't backups are refused" {
+    let plain = try read_backup("{}")
+    assert plain is .Err(_)
+    let wrong = try read_backup("srs not compressed")
+    assert wrong is .Err(_)
+}
+
+test "a page of the history is read in the server's zone" {
+    let text = "{\"retcode\":0,\"message\":\"OK\",\"data\":{\"region_time_zone\":-5,\"list\":[{\"uid\":\"602857786\",\"gacha_id\":\"3116\",\"gacha_type\":\"12\",\"item_id\":\"21008\",\"count\":\"1\",\"time\":\"2026-04-26 18:27:09\",\"name\":\"\",\"rank_type\":\"4\",\"id\":\"1777245000000166586\"}]}}"
+    let pulls = parse_page(std.bytes.of_str(text))?
+    // 23:27:09 UTC, the same as Star Rail Station recorded it
+    assert pulls.len() == 1 && pulls[0].time == 1777246029 && pulls[0].pool == .LightCone
+    assert pulls[0].uid == 602857786 && pulls[0].item_id == 21008 && pulls[0].rarity == 4
+    let bad = try parse_page(std.bytes.of_str(std.text.replace(text, "602857786", "6028x")))
+    assert bad is .Err(.Malformed(_))
+    let old = try parse_page(b"{\"retcode\":-101,\"message\":\"authkey timeout\",\"data\":null}")
+    assert old is .Err(.Expired)
+    let refused = try parse_page(b"{\"retcode\":-100,\"message\":\"authkey error\",\"data\":null}")
+    assert refused is .Err(.Rejected(why)) && why == "authkey error"
+}
+
+test "accounts find their server" {
+    assert HistoryKey.for_account(602857786, "").game_biz() == "hkrpg_global"
+    assert HistoryKey.for_account(100000001, "").game_biz() == "hkrpg_cn"
+}
+
+priv fn link_key(link: str) -> HistoryKey { key_from_link(link) ?? HistoryKey { authkey: "none", mainland: false } }
+
+test "a history link gives its key and server" {
+    let key = link_key("https://public-operation-hkrpg-sg.hoyoverse.com/common/hkrpg_gacha_record/api/getGachaLog?authkey_ver=1&sign_type=2&lang=en&authkey=ab%2bcd%2fef%3d&game_biz=hkrpg_global")
+    assert key.authkey == "ab+cd/ef=" && key.host() == "public-operation-hkrpg-sg.hoyoverse.com"
+    // Escaped again on its way back
+    assert page_url(key, .Character, 5, 20).contains("&authkey=ab%2Bcd%2Fef%3D&game_biz=hkrpg_global&page=1&size=20&gacha_type=11&end_id=5")
+    let page = link_key("https://webstatic.mihoyo.com/hkrpg/event/e20211215gacha-v2/index.html?authkey=x#/log")
+    assert page.authkey == "x" && page.host() == "public-operation-hkrpg.mihoyo.com" && page.game_biz() == "hkrpg_cn"
+    // The key only goes to the history
+    assert link_key("https://example.com/getGachaLog?authkey=x&game_biz=hkrpg_global").host() == "public-operation-hkrpg-sg.hoyoverse.com"
+    assert link_key("https://evilmihoyo.com/?authkey=x").host() == "public-operation-hkrpg-sg.hoyoverse.com"
+    assert key_from_link("https://example.com/?lang=en") is .None && key_from_link("not a link") is .None
+}
+
+test "the last link in a cache file wins" {
+    let file = std.bytes.Bytes.new()
+    for key in ["old", "new"] {
+        file.push_bytes([0u8, 1, 2])
+        file.push_str("https://public-operation-hkrpg-sg.hoyoverse.com/common/hkrpg_gacha_record/api/getGachaLog?authkey=$key&game_biz=hkrpg_global")
+        file.push_bytes([0u8, 7])
+        file.push_str("junk https://example.com/other")
+    }
+    let key = last_history_link(file.view_of())
+    assert key is .Some(k) && k.authkey == "new"
+}
+
+test "a warp with nothing running shows the last it ran and collaborations stay open" {
+    let begun: Vec<PoolBanner> = []
+    let (fate, rerun, rerun_end) = (1_752_191_940i64, 1_784_807_940i64, 1_796_126_340i64)
+    for (gacha_id, pool, begin, end) in [
+        (5001u32, Pool.CollabCharacter, fate, 1_755_086_400i64), (5002, Pool.CollabCharacter, fate, 1_755_086_400),
+        (5003, Pool.CollabCharacter, rerun, rerun_end), (5004, Pool.CollabCharacter, rerun, rerun_end),
+        (2140, Pool.Character, 1_790_000_000, 1_792_000_000), (2141, Pool.Character, 1_792_000_000, 1_794_000_000),
+    ] { begun.push(PoolBanner { gacha_id, pool, fives: [1], fours: [], begin, end: .Some(end) }) }
+    for now in [1_793_000_000i64, rerun_end + 1] {
+        let shown: Vec<(u32, bool)> = [(b.gacha_id, b.end is .Some(_)) for b in shown_banners(begun, now)]
+        shown.sort_by({ a, b => a.0.cmp(b.0) })
+        assert shown == [(2141u32, true), (5001, false), (5002, false), (5003, false), (5004, false)]
+    }
+}
+
+test "the version's headline is featured through both halves" {
+    let half: Option<i64> = .Some(1_796_230_740)
+    let version: Option<i64> = .Some(1_797_969_600)
+    let banners: Vec<PoolBanner> = []
+    for (gacha_id, begin, end) in [
+        (2145u32, 1_794_349_800i64, half), (2144, 1_794_349_800, half), (2142, 1_794_349_800, version), (2146, 1_796_230_800, version),
+    ] { banners.push(PoolBanner { gacha_id, pool: .Character, fives: [1], fours: [], begin, end }) }
+    banners.sort_by({ a, b => featured_first(a, b) })
+    assert banners[0].gacha_id == 2142 && banners[1].gacha_id == 2146 && banners[2].gacha_id == 2144
+}
+
+test "live pulls are looked for once their hour is published" {
+    // A pull at 08:05 is in the 08:00 hour, published 09:45
+    let pulled: i64 = 8 * 3600 + 5 * 60
+    assert look_after(pulled, pulled + 60) == 9 * 3600 + 45 * 60
+    // Late: every ten minutes for three hours, then hourly
+    assert look_after(pulled, 10 * 3600) == 10 * 3600 + 600
+    assert look_after(pulled, 13 * 3600) == 14 * 3600
+}

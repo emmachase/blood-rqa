@@ -1,0 +1,108 @@
+/// The main window: the logotype and its controls along the top, the status and delivery plates anchored where the
+/// user put them, and capture files and help along the bottom.
+namespace rqa.gui
+
+/// Space between the window's edge and its content
+const GUTTER: f32 = 18.0
+/// The plates don't grow wider than this, in a wide window they sit where the user anchored them
+const CARD_WIDTH: f32 = 480.0
+/// The strip the window is dragged by
+const TITLE_STRIP: f32 = 28.0
+
+fn home(mut a: App, mut ui: sp.Ui, t: Theme) needs { std.sys.Clock } {
+    let (across, down) = a.settings.card_anchor.cell()
+    ui.col(key: "home", w: .Fill, h: .Fill, pad: GUTTER, pad_t: TITLE_STRIP + GUTTER, gap: 14.0) { ui =>
+        header(mut a, mut ui, t)
+        // The space between header and footer, with the plates placed in it as the settings say
+        ui.col(
+            key: "stage", w: .Fill, h: .Fill, min_h: 0.0, pad_t: 6.0
+            align: match across { 0 => .Start, 1 => .Center, _ => .End }, justify: match down { 0 => .Start, 1 => .Center, _ => .End }
+        ) { ui =>
+            ui.col(key: "cards", w: .Fill, max_w: CARD_WIDTH, gap: 22.0, layout_motion: .Default) { ui =>
+                accent_line(mut ui, t)
+                update_banner(mut a, mut ui, t)
+                status_plate(mut a, mut ui, t)
+                delivery_plate(mut a, mut ui, t)
+                warps_plate(mut a, mut ui, t)
+            }
+        }
+        footer(mut a, mut ui, t)
+    }
+}
+
+priv fn header(mut a: App, mut ui: sp.Ui, t: Theme) {
+    ui.row(key: "header", w: .Fill, align: .Center, gap: 8.0) { ui =>
+        ui.row(w: .Fill, align: .Center, gap: 10.0) { ui =>
+            tile(mut ui, 24.0, 31.0, face_up(t), ZHONG)
+            ui.col(gap: 1.0) { ui =>
+                ui.text("Reliquary Archiver", .{ role: .Heading, ..TITLE.ink(t.text) })
+                ui.text("Version ${rqa.VERSION}", SMALL.ink(t.muted))
+            }
+        }
+        if ring_button(mut ui, t, "open-logs", LOGS, "Logs", a.panel == .Some(Panel.Logs)) { a.toggle_panel(.Logs) }
+        if ring_button(mut ui, t, "open-settings", SETTINGS, "Settings", a.panel == .Some(Panel.Settings)) { a.toggle_panel(.Settings) }
+    }
+}
+
+priv fn update_banner(mut a: App, mut ui: sp.Ui, t: Theme) {
+    let installing = a.update is .Installing
+    let title = match a.update {
+        .Available(version) if !a.update_dismissed => "Version $version is available"
+        .Installing => "Installing… the app will restart"
+        _ => return
+    }
+    plate(mut ui, t, .{ key: "update-banner", tag: "Update", tint: t.accent }) { ui =>
+        ui.row(w: .Fill, pad_l: 18.0, pad_r: 12.0, pad_t: 8.0, pad_b: 12.0, gap: 8.0, align: .Center) { ui =>
+            ui.text(title, .{ w: .Fill, min_w: 0.0, lines: 1, ..LABEL.ink(t.text) })
+            if installing { ui.spinner("Installing", w: .Px(16.0), h: .Px(16.0)) } else {
+                if pill(mut ui, t, "Later", kind: .Quiet) { a.update_dismissed = true }
+                if pill(mut ui, t, "Update", kind: .Primary, icon: ARROW_UP) { a.install_update() }
+            }
+        }
+    }
+}
+
+priv fn footer(mut a: App, mut ui: sp.Ui, t: Theme) {
+    ui.row(key: "footer", w: .Fill, align: .Center, gap: 8.0) { ui =>
+        let label = if a.reading_file { "Reading capture file…" } else { "Open capture file" }
+        if entry(mut ui, t, "open-capture-file", FOLDER, label, a.reading_file, "Load a Wireshark or pktmon capture") { a.order(.Ask(.CaptureFile)) }
+        ui.block(w: .Fill)
+        if ring_button(mut ui, t, "github", GITHUB, "GitHub") { a.order(.OpenUrl(GITHUB_URL.clone())) }
+        if ring_button(mut ui, t, "discord", DISCORD, "Discord") { a.order(.OpenUrl(DISCORD_URL.clone())) }
+    }
+}
+
+/// A small entrance: an icon, a label and a chevron in a pill, like the game's side entries.
+priv fn entry(mut ui: sp.Ui, t: Theme, key: str, svg: str, label: str, off: bool, help: str) -> bool {
+    ui.button_with(
+        key: key.clone(), tone: .Quiet, disabled: off, opacity: if off { 0.5 } else { 1.0 }, h: .Px(38.0), pad_l: 14.0, pad_r: 12.0, gap: 10.0, align: .Center, radius: 19.0, bg: wash(t)
+        hover: .{ bg: t.accent.alpha(0.18) }, press: .{ bg: t.accent.alpha(0.18), scale: 0.98 }
+    ) { ui =>
+        glyph(mut ui, svg, 16.0, t.accent)
+        ui.text(label, .{ nowrap: true, ..LABEL.ink(t.text) })
+        glyph(mut ui, CHEVRON, 14.0, t.muted)
+        ui.tip(help)
+    }
+}
+
+/// What just happened, in a band across the bottom of the window.
+fn notice_band(mut a: App, mut ui: sp.Ui, t: Theme) {
+    let .Some(notice) = a.notice.clone() else { return }
+    ui.col(key: "notices", place: .Window, left: GUTTER, right: GUTTER, bottom: 64.0, z: 1500, align: .Start) { ui =>
+        ui.each(notice.id) { ui =>
+            ui.col(key: "notice", w: .Fill, max_w: CARD_WIDTH, role: .Status, enter: .{ opacity: 0.0, y: 14.0 }, exit: .{ opacity: 0.0, y: 8.0 }) { ui =>
+                plate(mut ui, t, .{ key: "band" }) { ui =>
+                    ui.row(w: .Fill, pad: 14.0, gap: 12.0, align: .Center) { ui =>
+                        if notice.error { glyph(mut ui, ALERT, 18.0, t.bad) } else { glyph(mut ui, CHECK, 18.0, t.good) }
+                        ui.col(w: .Fill, min_w: 0.0, gap: 2.0) { ui =>
+                            ui.text(notice.title, TITLE.ink(t.text))
+                            if notice.detail is .Some(detail) { ui.text(detail, SMALL.ink(t.muted)) }
+                        }
+                        if notice.file is .Some(file) { if pill(mut ui, t, "Show in folder") { a.order(.Reveal(file.clone())) } }
+                        if ring_button(mut ui, t, "dismiss-notice", CLOSE, "Dismiss") { a.notice = .None }
+                    }
+                }
+            }
+        }
+    }
+}

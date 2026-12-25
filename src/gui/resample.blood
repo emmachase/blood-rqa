@@ -1,0 +1,156 @@
+/// Scales pictures: smoothly up, and down without losing what falls between pixels.
+namespace rqa.gui
+
+/// What's drawn past a picture's edges.
+@derive(Copy, Eq)
+pub enum Beyond { Nothing, Extend, Mirror, Repeat }
+
+/// Which source pixels make up each of the target's along one side, and how much of each.
+priv struct Taps {
+    /// How many there are for each
+    each: u64
+    /// Which, `NOWHERE` for past the edge
+    at: Vec<u32>
+    weight: Vec<f32>
+}
+
+priv const NOWHERE: u32 = 4294967295
+
+/// `n` target pixels showing `length` source pixels from `from`, of a side `size` long.
+priv fn Taps.new(size: u64, from: f32, length: f32, n: u64, beyond: Beyond) -> Taps {
+    let step = length / n.to_f32()
+    // As wide as a target pixel when shrinking, so every source pixel counts
+    let reach = std.f32.max(step, 1.0)
+    let each = std.f32.ceil(reach).to_u64() * 2 + 1
+    let t = Taps { each, at: Vec.with_capacity<u32>(n * each), weight: Vec.with_capacity<f32>(n * each) }
+    for i in 0..n {
+        let middle = from + (i.to_f32() + 0.5) * step - 0.5
+        let first = std.f32.ceil(middle - reach).to_i64()
+        let sum: f32 = 0.0
+        let base = t.weight.len()
+        for k in 0..each {
+            let j = first + k.to_i64()
+            let w = std.f32.max(1.0 - std.f32.abs(j.to_f32() - middle) / reach, 0.0)
+            t.at.push(wrapped(j, size, beyond))
+            t.weight.push(w)
+            sum += w
+        }
+        for k in 0..each { t.weight[base + k] = t.weight[base + k] / sum }
+    }
+    t
+}
+
+priv fn wrapped(j: i64, size: u64, beyond: Beyond) -> u32 {
+    let n = size.to_i64()
+    if j >= 0 && j < n { return j.to_u32() }
+    match beyond {
+        .Nothing => NOWHERE
+        .Extend => if j < 0 { 0 } else { (n - 1).to_u32() }
+        .Repeat => (((j % n) + n) % n).to_u32()
+        .Mirror => {
+            let turn = ((j % (2 * n)) + 2 * n) % (2 * n)
+            (if turn < n { turn } else { 2 * n - 1 - turn }).to_u32()
+        }
+    }
+}
+
+/// `w` by `h` pixels showing the part of `p` that's `sw` by `sh` from `x`, `y`, all in its pixels.
+pub fn resample(p: Pixels, x: f32, y: f32, sw: f32, sh: f32, w: u32, h: u32, beyond: Beyond) -> Pixels needs { std.tasks.Tasks } {
+    let (wide, high) = (w.to_u64(), h.to_u64())
+    let out = Pixels { w, h, rgba: Vec.filled<u8>(wide * high * 4, 0) }
+    if p.w == 0 || p.h == 0 || wide == 0 || high == 0 { return out }
+    let across = Taps.new(p.w.to_u64(), x, sw, wide, beyond)
+    let down = Taps.new(p.h.to_u64(), y, sh, high, beyond)
+    let line = p.w.to_u64() * 4
+    // A few rows at a time, each made from the source rows it needs
+    std.tasks.par_for_chunks_mut(mut out.rgba, wide * 4 * 16) { index, mut chunk =>
+        let kept: Vec<f32> = Vec.filled(wide * 4 * down.each, 0.0f32)
+        let weighed: Vec<f32> = Vec.filled(line, 0.0f32)
+        let holds: Vec<u32> = Vec.filled(down.each, NOWHERE - 1)
+        for r in 0..chunk.len / (wide * 4) {
+            let row = index * 16 + r
+            for k in 0..down.each {
+                // Rows already laid across are kept by their number
+                let source = down.at[row * down.each + k]
+                let slot = if source == NOWHERE { k } else { source.to_u64() % down.each }
+                if source != NOWHERE && holds[slot] != source {
+                    let from = source.to_u64() * line
+                    weigh(p.rgba[from..from + line], mut weighed)
+                    lay_across(weighed.view_of(), across, mut kept[slot * wide * 4..(slot + 1) * wide * 4])
+                    holds[slot] = source
+                }
+            }
+            let sums: Vec<f32> = Vec.filled(wide * 4, 0.0f32)
+            for k in 0..down.each {
+                let source = down.at[row * down.each + k]
+                let weight = down.weight[row * down.each + k]
+                if source == NOWHERE || weight == 0.0 { continue }
+                let slot = source.to_u64() % down.each
+                add_scaled(mut sums, kept[slot * wide * 4..(slot + 1) * wide * 4], weight)
+            }
+            put_row(sums.view_of(), mut chunk[r * wide * 4..(r + 1) * wide * 4])
+        }
+    }
+    out
+}
+
+/// One source row, its colors multiplied by their opacity.
+@overflow(wrap)
+priv fn weigh(row: [u8], mut out: Vec<f32>) {
+    for i in 0..row.len / 4 {
+        let q = i * 4
+        let alpha = row[q + 3].to_f32()
+        out[q] = row[q].to_f32() * alpha
+        out[q + 1] = row[q + 1].to_f32() * alpha
+        out[q + 2] = row[q + 2].to_f32() * alpha
+        out[q + 3] = alpha
+    }
+}
+
+/// A weighed source row at the target's width.
+@overflow(wrap)
+priv fn lay_across(row: [f32], t: Taps, mut out: [f32]) {
+    for i in 0..out.len / 4 {
+        let sum = std.simd.f32x4.splat(0.0)
+        for k in i * t.each..(i + 1) * t.each {
+            let at = t.at[k]
+            if at == NOWHERE { continue }
+            sum = sum + std.simd.f32x4.load_slice(row, at.to_u64() * 4) * std.simd.f32x4.splat(t.weight[k])
+        }
+        std.simd.f32x4.store_slice(sum, mut out, i * 4)
+    }
+}
+
+@overflow(wrap)
+priv fn add_scaled(mut sums: Vec<f32>, row: [f32], weight: f32) {
+    let by = std.simd.f32x4.splat(weight)
+    for i in 0..row.len / 4 { std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(sums, i * 4) + std.simd.f32x4.load_slice(row, i * 4) * by, mut sums, i * 4) }
+}
+
+@overflow(wrap)
+priv fn put_row(sums: [f32], mut out: [u8]) {
+    for i in 0..out.len / 4 {
+        let a = sums[i * 4 + 3]
+        if a < 0.5 { continue }
+        for c in 0..3u64 { out[i * 4 + c] = (std.f32.min(sums[i * 4 + c] / a, 255.0) + 0.5).to_u8() }
+        out[i * 4 + 3] = (std.f32.min(a, 255.0) + 0.5).to_u8()
+    }
+}
+
+test "pictures scale both ways, and wrap past their edges" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // Black on the left, white on the right
+        let p = Pixels { w: 4, h: 2, rgba: [] }
+        for _ in 0..2u64 { for v in [0u8, 0, 255, 255] { p.rgba.push(v); p.rgba.push(v); p.rgba.push(v); p.rgba.push(255) } }
+        let small = resample(p, 0.0, 0.0, 4.0, 2.0, 2, 1, .Extend)
+        assert(small.rgba[0] < 64 && small.rgba[4] > 191 && small.rgba[3] == 255)
+        let same = resample(p, 0.0, 0.0, 4.0, 2.0, 4, 2, .Nothing)
+        assert(same.rgba[4] == 0 && same.rgba[8] == 255)
+        let past = resample(p, -4.0, 0.0, 12.0, 2.0, 12, 2, .Mirror)
+        assert(past.rgba[0] == 255 && past.rgba[3 * 4] == 0 && past.rgba[11 * 4] == 0)
+        let around = resample(p, -4.0, 0.0, 12.0, 2.0, 12, 2, .Repeat)
+        assert(around.rgba[0] == 0 && around.rgba[3 * 4] == 255)
+        let none = resample(p, -4.0, 0.0, 12.0, 2.0, 12, 2, .Nothing)
+        assert(none.rgba[3] == 0 && none.rgba[4 * 4 + 3] == 255)
+    }
+}

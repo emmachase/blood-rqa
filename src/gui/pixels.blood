@@ -1,0 +1,8 @@
+namespace rqa.gui
+
+/// A picture on its way to the screen: red, green, blue and opacity, not multiplied.
+pub struct Pixels {
+    pub w: u32
+    pub h: u32
+    pub rgba: Vec<u8>
+}

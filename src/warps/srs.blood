@@ -1,0 +1,239 @@
+/// Reads Star Rail Station backups (`starrailstation-backup_….dat`), for history older than the game keeps.
+///
+/// A backup is `srs` followed by lz-string's UTF-16 compression of a JSON document. Its profiles are the
+/// site's accounts, each with its own pulls. The site doesn't record which game account a profile is, but
+/// pull ids end in the last two digits of their account's uid, which tells them apart in most cases.
+namespace rqa.warps
+
+/// A Star Rail Station profile and its pulls.
+pub struct Profile {
+    pub key: str
+    pub name: str
+    /// Without a uid, which the profile doesn't know
+    pub pulls: Vec<Pull>
+    /// What each banner featured, from the outcomes the site recorded
+    pub rate_ups: Map<u32, Featured>
+    /// How all its pull ids end ([[id_suffix]]), if they agree
+    pub uid_suffix: Option<i64>
+    /// The pity the site gives where its user typed in pulls the history doesn't have
+    pub corrections: Vec<CorrectionById>
+}
+
+/// Whether the pulls can be the account's: their ids end in the uid's last two digits.
+pub fn Profile.fits(p: Profile, uid: u32) -> bool { p.uid_suffix == .Some(uid.to_i64() % ID_STEP) }
+
+/// The newest pull's time.
+pub fn Profile.latest(p: Profile) -> Option<i64> {
+    let latest: Option<i64> = .None
+    for pull in p.pulls { if (latest ?? std.i64.MIN) < pull.time { latest = .Some(pull.time) } }
+    latest
+}
+
+priv fn not_a_backup() -> NotReadable { NotReadable { text: "it isn't a Star Rail Station backup" } }
+
+/// The profiles in a backup that have pulls, by key.
+pub fn read_backup(text: str) -> Vec<Profile> fails { NotReadable } {
+    let packed = std.text.strip_prefix(text, "srs") catch { _ => fail not_a_backup() }
+    let .Some(units) = unpack(std.sys.utf8_to_utf16_nul(packed)) else { fail not_a_backup() }
+    let json = std.sys.utf16_slice_to_utf8(units) catch { _ => fail not_a_backup() }
+    let doc = std.json.Doc.parse(json) catch { _ => fail not_a_backup() }
+    let root = doc.root()
+    let .Some(data) = root.get("data") else { fail not_a_backup() }
+    let .Some(stores) = data.get("stores") else { fail not_a_backup() }
+    if !stores.is_object() { fail not_a_backup() }
+
+    let profiles: Vec<Profile> = []
+    let it = stores.fields()
+    while it.next(stores) is .Some(store) {
+        let .Ok(key) = (try std.text.strip_suffix(store.key_str(), "_warp-v2")) else { continue }
+        let name = key.clone()
+        if root.get("profiles") is .Some(names) && names.get(key) is .Some(its) && its.get("name") is .Some(n) {
+            name = n.as_str() ?? name
+        }
+        if read_profile(store.value, key, name) is .Some(p) { profiles.push(p) }
+    }
+    profiles.sort_by({ a, b => a.key.cmp(b.key) })
+    profiles
+}
+
+priv fn read_profile(store: std.json.DocNode, key: str, name: str) -> Option<Profile> {
+    let p = Profile { key: key.clone(), name: name.clone(), pulls: [], rate_ups: Map.new(), uid_suffix: .None, corrections: [] }
+    for pool in POOLS {
+        let .Some(items) = store.get("items_${pool.gacha_type()}") else { continue }
+        for c in manual_corrections(items, pool) { p.corrections.push(c) }
+        let it = items.elems()
+        while it.next(items) is .Some(item) {
+            let .Some(pull) = read_pull(item, pool) else { continue }
+            // The site records 2 for a won 50/50 and 3 for a guaranteed one, both featured, and 4 for a
+            // lost one
+            match whole_in(item, "result") ?? 0 {
+                2 | 3 => note_featured(mut p.rate_ups, pull.gacha_id, pull.item_id, true),
+                4 => note_featured(mut p.rate_ups, pull.gacha_id, pull.item_id, false),
+                _ => {},
+            }
+            p.pulls.push(pull)
+        }
+    }
+    if p.pulls.is_empty() { return .None }
+    let suffix = id_suffix(p.pulls[0].id ?? 0)
+    if !p.pulls.any({ pull => id_suffix(pull.id ?? 0) != suffix }) { p.uid_suffix = .Some(suffix) }
+    .Some(p)
+}
+
+priv fn whole_in(item: std.json.DocNode, name: str) -> Option<i64> {
+    let .Some(n) = item.get(name) else { return .None }
+    n.as_i64()
+}
+
+/// Whether the site's user typed the pull in.
+priv fn is_manual(item: std.json.DocNode) -> bool {
+    let .Some(n) = item.get("manual") else { return false }
+    n.as_bool() == .Some(true)
+}
+
+priv fn pull_id(item: std.json.DocNode) -> Option<i64> {
+    let .Some(n) = item.get("uid") else { return .None }
+    let .Some(text) = n.as_str() else { return .None }
+    whole(text)
+}
+
+/// The pity to pin where the site's user typed in pulls by hand, for those that are missing from the
+/// history: the 50/50 they lost before the history starts, or pulls older than the game keeps.
+///
+/// The site keeps such pulls as blank 3 stars without the game's id, slotted in among the real ones, and
+/// counts them as pulls. Those aren't kept here: each run of them becomes the pity the site gives the real
+/// pull after it, and a run after the last real pull the pity after that one. The site's 4 star counter
+/// runs on through blank 3 stars, past what the game allows, so it's only taken where it could be the
+/// game's.
+fn manual_corrections(items: std.json.DocNode, pool: Pool) -> Vec<CorrectionById> {
+    let corrections: Vec<CorrectionById> = []
+    // In the order they were made: the site's own count, else its sort key, which counts down
+    let by_count: Vec<(i64, u64)> = []
+    let by_sort: Vec<(i64, u64)> = []
+    let any_manual = false
+    for i in 0..items.len() {
+        let .Some(item) = items.at(i) else { continue }
+        any_manual = any_manual || is_manual(item)
+        if whole_in(item, "pullNo") is .Some(n) { by_count.push((n, i)) }
+        by_sort.push((-(whole_in(item, "sort") ?? std.i64.MIN + 1), i))
+    }
+    if !any_manual { return corrections }
+    let ordered = if by_count.len() == by_sort.len() { by_count } else { by_sort }
+    ordered.sort_by({ a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } })
+
+    let typed_in: Option<Correction> = .None
+    let any_typed_in = false
+    let last_real: Option<i64> = .None
+    for (_, i) in ordered {
+        let .Some(item) = items.at(i) else { continue }
+        if is_manual(item) {
+            typed_in = site_pity(item)
+            any_typed_in = true
+            continue
+        }
+        let .Some(id) = pull_id(item) else { continue }
+        if any_typed_in && site_pity(item) is .Some(correction) {
+            corrections.push(CorrectionById { pool, id, place: .At, correction })
+        }
+        any_typed_in = false
+        typed_in = .None
+        last_real = .Some(id)
+    }
+    if typed_in is .Some(correction) && last_real is .Some(id) {
+        corrections.push(CorrectionById { pool, id, place: .After, correction })
+    }
+    corrections
+}
+
+priv fn site_pity(item: std.json.DocNode) -> Option<Correction> {
+    let .Some(pity5) = as_u32(whole_in(item, "pity5")) else { return .None }
+    let pity4 = as_u32(whole_in(item, "pity4")) ?? 0
+    .Some(Correction { pity5: .Some(pity5), pity4: if pity4 >= 1 && pity4 <= FOUR_STAR_PITY { .Some(pity4) } else { .None } })
+}
+
+priv fn read_pull(item: std.json.DocNode, pool: Pool) -> Option<Pull> {
+    // Pulls the user typed in themselves have no id from the game
+    if is_manual(item) { return .None }
+    let .Some(id) = pull_id(item) else { return .None }
+    let .Some(gacha_id) = as_u32(whole_in(item, "gachaId")) else { return .None }
+    let .Some(item_id) = as_u32(whole_in(item, "itemId")) else { return .None }
+    let .Some(rarity) = as_u32(whole_in(item, "rarity")) else { return .None }
+    // Unix milliseconds, kept to the second
+    let .Some(at) = whole_in(item, "timestamp") else { return .None }
+    .Some(Pull {
+        id: .Some(id), uid: 0, pool, gacha_id, item_id, rarity, time: std.i64.div_floor(at, 1000),
+        request_no: .None, batch_index: 0, sources: FROM_SRS, row: .None,
+    })
+}
+
+/// The bits of lz-string's UTF-16 form: 15 in each unit, which is kept 32 above what it says.
+@derive(Copy)
+priv struct BitReader { units: [u16], at: u64, bit: u32 }
+
+/// The next `count` bits, the first the lowest. None past the end.
+priv fn BitReader.read(mut r: BitReader, count: u32) -> Option<u32> {
+    let value: u32 = 0
+    for i in 0..count {
+        if r.at >= r.units.len() { return .None }
+        let unit = r.units[r.at].to_u32()
+        // A unit below 32 is never written
+        if unit < 32 { return .None }
+        if ((unit - 32) >> r.bit) & 1 == 1 { value = value | (1u32 << i) }
+        if r.bit == 0 {
+            r.bit = 14
+            r.at += 1
+        } else { r.bit -= 1 }
+    }
+    .Some(value)
+}
+
+/// Undoes lz-string's `compressToUTF16`. None when it isn't that.
+fn unpack(units: [u16]) -> Option<Vec<u16>> {
+    let r = BitReader { units, at: 0, bit: 14 }
+    let out: Vec<u16> = []
+    // What a code stands for is always somewhere in what's out already: where it starts and its length.
+    // The first three codes say that a new letter or the end follows
+    let known: Vec<(u64, u64)> = [(0, 0), (0, 0), (0, 0)]
+    // How many more codes fit the width
+    let room: u64 = 4
+    let width: u32 = 3
+    let first: u32 = r.read(2) ?? 2
+    if first >= 2 { return .None }
+    let .Some(letter) = r.read(if first == 0 { 8 } else { 16 }) else { return .None }
+    out.push(letter.to_u16())
+    known.push((0, 1))
+    let last: (u64, u64) = (0, 1)
+    while true {
+        let .Some(code) = r.read(width) else { return .None }
+        if code == 2 { return .Some(out) }
+        let start = out.len()
+        let length: u64 = 1
+        if code < 2 {
+            let .Some(new) = r.read(if code == 0 { 8 } else { 16 }) else { return .None }
+            out.push(new.to_u16())
+            known.push((start, 1))
+            room -= 1
+            if room == 0 {
+                room = 1u64 << width
+                width += 1
+            }
+        } else if code.to_u64() < known.len() {
+            let (from_at, n) = known[code.to_u64()]
+            for i in 0..n { out.push(out[from_at + i]) }
+            length = n
+        } else if code.to_u64() == known.len() {
+            // The one about to be made: the last with its own first letter after it
+            for i in 0..last.1 { out.push(out[last.0 + i]) }
+            out.push(out[last.0])
+            length = last.1 + 1
+        } else { return .None }
+        known.push((last.0, last.1 + 1))
+        room -= 1
+        if room == 0 {
+            room = 1u64 << width
+            width += 1
+        }
+        last = (start, length)
+    }
+    .None
+}

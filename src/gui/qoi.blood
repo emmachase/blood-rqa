@@ -1,0 +1,65 @@
+/// Writes pictures as QOI, which pictures are cached in: quick to write and to read, and about as small as png.
+namespace rqa.gui
+
+priv fn big(mut out: Vec<u8>, v: u32) {
+    for shift in [24u32, 16, 8, 0] { out.push(((v >> shift) & 255).to_u8()) }
+}
+
+pub fn qoi(p: Pixels) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(p.rgba.len() / 2 + 32)
+    out.push_bytes(std.bytes.of_str("qoif"))
+    big(mut out, p.w)
+    big(mut out, p.h)
+    out.push(4)
+    out.push(0)
+    squeeze(p.rgba.view_of(), mut out)
+    for _ in 0..7u64 { out.push(0) }
+    out.push(1)
+    out
+}
+
+@overflow(wrap)
+priv fn squeeze(rgba: [u8], mut out: Vec<u8>) {
+    // The pixels seen, by the hash QOI gives each
+    let seen: Vec<u32> = Vec.filled(64, 0u32)
+    let (pr, pg, pb, pa): (u8, u8, u8, u8) = (0, 0, 0, 255)
+    let run: u8 = 0
+    let count = rgba.len / 4
+    for i in 0..count {
+        let (r, g, b, a) = (rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2], rgba[i * 4 + 3])
+        if r == pr && g == pg && b == pb && a == pa {
+            run += 1
+            if run == 62 || i + 1 == count {
+                out.push(0xC0 | (run - 1))
+                run = 0
+            }
+            continue
+        }
+        if run > 0 {
+            out.push(0xC0 | (run - 1))
+            run = 0
+        }
+        let whole = r.to_u32() | (g.to_u32() << 8) | (b.to_u32() << 16) | (a.to_u32() << 24)
+        let slot = ((r.to_u32() * 3 + g.to_u32() * 5 + b.to_u32() * 7 + a.to_u32() * 11) % 64).to_u64()
+        // How far each color is from the last pixel's, 128 for the same
+        let (dr, dg, db) = (r - pr + 128, g - pg + 128, b - pb + 128)
+        let (rg, bg) = (dr - dg + 128, db - dg + 128)
+        if seen[slot] == whole {
+            out.push(slot.to_u8())
+        } else if a != pa {
+            for v in [0xFFu8, r, g, b, a] { out.push(v) }
+        } else if dr >= 126 && dr <= 129 && dg >= 126 && dg <= 129 && db >= 126 && db <= 129 {
+            out.push(0x40 | ((dr - 126) << 4) | ((dg - 126) << 2) | (db - 126))
+        } else if dg >= 96 && dg <= 159 && rg >= 120 && rg <= 135 && bg >= 120 && bg <= 135 {
+            out.push(0x80 | (dg - 96))
+            out.push(((rg - 120) << 4) | (bg - 120))
+        } else {
+            for v in [0xFEu8, r, g, b] { out.push(v) }
+        }
+        seen[slot] = whole
+        pr = r
+        pg = g
+        pb = b
+        pa = a
+    }
+}

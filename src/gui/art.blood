@@ -1,0 +1,1001 @@
+/// Character and light cone art for the warp screen, from hsr-warp-art: every character's and light cone's
+/// portrait, preview and icon, the passes' icons, and each limited banner's art as the game draws it, in layers
+/// cut from one canvas (backdrop, back, character, front), with where the game places each. Its `index.json`
+/// says what's there, and each file's SHA-256.
+///
+/// Art is downloaded the first time it's shown and kept in the app's cache folder, so it isn't shipped with the
+/// app and is only fetched again when its hash changes. It comes as JPEG XL and is kept decoded (as QOI) at the
+/// size the game has it, since the warp screen draws it about as large.
+///
+/// The view asks with [[ArtCache.get]], which answers at once: how large it is if it's there, `None` while it's
+/// on its way. [[ArtCache.jobs]] hands what was asked for to the art threads, see [[do_art]], and
+/// [[ArtCache.take]] takes what they made of it.
+///
+/// Decoded, the warp screen's art is hundreds of MB, so only what's on screen or about to be is held. The rest
+/// is fetched ahead into the cache folder with [[ArtCache.warm]], from where it reads in a moment, and
+/// [[ArtCache.release]] lets go of what's no longer needed.
+namespace rqa.gui
+
+/// Where the art is: hsr-warp-art's files, in an R2 bucket behind Cloudflare's cache
+pub const WARP_ART_URL: str = "https://sparxie.anemew.me"
+/// How long art that couldn't be had, or the manifest, is left before it's asked for again
+priv const RETRY_MISSING: u64 = 300_000_000_000
+/// Portraits taller than this are scaled down to it. Their source is 2048, which a high density screen shows
+/// nearly at full size, so it's kept
+priv const PORTRAIT_HEIGHT: u32 = 2048
+
+/// A piece of art, by the id of what it shows
+@derive(Copy, Eq, Hash)
+pub enum Art {
+    /// A character's or light cone's full art
+    Portrait(u32)
+    /// A character's half-length art, or a light cone's card
+    Preview(u32)
+    /// An item's icon, like a pass or Stellar Jade
+    Item(u32)
+    /// A character's round head, or a light cone's small card
+    Icon(u32)
+    /// A layer of a warp banner's art, by the banner's featured item
+    Piece { item: u32, layer: Layer }
+    /// A warp's ticket, as the game's warp screen tabs it; selected or not
+    Stub { of: Ticket, selected: bool }
+    /// The motif a banner's panel tiles, by the banner's featured item
+    Motif(u32)
+    /// What a light cone's full art is put between to make its card, the same for every one
+    Card(CardPiece)
+}
+
+/// A light cone's card is its full art over the first two, under the last
+@derive(Copy, Eq, Hash)
+pub enum CardPiece {
+    /// A soft shadow. A banner may have its own, tinted for its art ([[Layer.Front]])
+    Shadow
+    /// The sheet of glass behind the art
+    Back
+    /// The one before it
+    Front
+}
+
+/// Whose ticket
+@derive(Copy, Eq, Hash)
+pub enum Ticket {
+    /// A limited banner's, by its featured item
+    Banner(u32)
+    Standard
+    Departure
+}
+
+/// The ticket a warp shows: the banner of the 5 star `picked` for it when that's shown, else its newest
+/// banner's, or the standing warp's own
+pub fn Ticket.of(summary: rqa.warps.Summary, pool: rqa.warps.Pool, picked: Option<u32>) -> Option<Ticket> {
+    if pool is .Standard { return .Some(Ticket.Standard) }
+    if pool is .Departure { return .Some(Ticket.Departure) }
+    let shown = summary.banners_of(pool)
+    if picked is .Some(item) { for b in shown { if b.fives.contains(item) { return .Some(Ticket.Banner(item)) } } }
+    if shown.is_empty() || shown[0].fives.is_empty() { .None } else { .Some(Ticket.Banner(shown[0].fives[0])) }
+}
+
+/// The layers of a warp banner's art, back to front
+@derive(Copy, Eq, Hash)
+pub enum Layer {
+    /// A blurred backdrop for the whole screen
+    Backdrop
+    Back
+    /// A second background, over the first: 1317's banner has two
+    Back2
+    /// The character or light cone
+    Main
+    /// Before the character. For a light cone, its card's shadow
+    Front
+    /// A second front, over the first: some collab banners have two
+    Front2
+    /// The banner's ticket on the warp screen's tabs, and as it shows selected: whole pictures, not pieces of
+    /// the canvas
+    Tab
+    TabSelected
+}
+
+priv fn Layer.from_name(name: str) -> Option<Layer> {
+    match name {
+        "backdrop" => .Some(Layer.Backdrop)
+        "bg" => .Some(Layer.Back)
+        "bg2" => .Some(Layer.Back2)
+        "avatar" => .Some(Layer.Main)
+        "light_cone" => .Some(Layer.Main)
+        "front" => .Some(Layer.Front)
+        "front2" => .Some(Layer.Front2)
+        "tab" => .Some(Layer.Tab)
+        "tab_selected" => .Some(Layer.TabSelected)
+        _ => .None
+    }
+}
+
+/// A file and where it goes on a light cone's card: from the art's top left, before it's turned
+pub struct CardPart { pub file: str, pub at: sp.Rect }
+
+/// How the game lays out a light cone's card around its full art
+pub struct Card {
+    /// The art's size, whose units the pieces are placed in
+    pub size: sp.Vec2
+    /// How far the card is turned, in radians clockwise. Its shadow isn't
+    pub angle: f32
+    pub shadow: CardPart
+    pub back: CardPart
+    pub front: CardPart
+}
+
+/// A character's or light cone's own art, not a banner's
+priv struct OwnArt { light_cone: bool, portrait: Option<str>, preview: Option<str>, icon: Option<str> }
+
+/// A banner's art as the game lays it out
+pub struct BannerArt {
+    pub layers: Vec<LayerArt>
+    /// What the game puts behind the art, when it's more than the art's own back layer
+    pub surface: Option<Surface>
+}
+
+/// The panel behind a banner's art in the game: a color, a second one fading in towards the bottom, and a small
+/// motif tiled over both. A light cone's banner has only the motif, from the frame beside its art
+pub struct Surface { pub fill: Option<Paint>, pub fade: Option<Paint>, pub motif: Option<Motif> }
+
+/// A panel layer's color: one, or a gradient's two (the game's runs between them at an angle, most often top to
+/// bottom)
+@derive(Copy)
+pub struct Paint { pub start: sp.Color, pub end: sp.Color }
+
+/// A motif's file, and one copy's size on the game's 1920x1080 reference screen
+pub struct Motif { file: str, pub tile: sp.Vec2 }
+
+pub struct LayerArt {
+    pub layer: Layer
+    file: str
+    /// The canvas the banner's layers are cut from
+    pub canvas: sp.Vec2
+    /// This layer's piece of it, from the top left
+    pub rect: sp.Rect
+    /// Where the game draws the canvas on its 1920x1080 reference screen
+    pub on_screen: Option<sp.Rect>
+    /// Where the layer's visual weight sits, on its canvas like `rect`
+    pub weight: Option<Weight>
+}
+
+/// Where a character's visual weight sits, measured by hsr-warp-art from its opacity
+@derive(Copy)
+pub struct Weight {
+    /// The center of its opacity
+    pub center: sp.Vec2
+    /// The box holding most of it, without the props and effects that reach out from the figure
+    pub core: sp.Rect
+    /// The character themselves, as an anime person detector found them: without the scenery and effects drawn in
+    /// the same layer, which opacity can't tell from them
+    pub person: Option<sp.Rect>
+    /// Their head, which stays much the same size however they're posed
+    pub head: Option<sp.Rect>
+}
+
+pub fn BannerArt.layer(b: BannerArt, layer: Layer) -> Option<view LayerArt> from { b } {
+    for i in 0..b.layers.len() { if b.layers[i].layer == layer { return b.layers.get_view(i) } }
+    .None
+}
+
+pub fn BannerArt.has(b: BannerArt, layer: Layer) -> bool { b.layer(layer) is .Some(_) }
+
+/// Whether the banner's art can be drawn in layers, as the game places them
+pub fn BannerArt.placed(b: BannerArt) -> bool { if b.layer(.Main) is .Some(l) { l.on_screen is .Some(_) } else { false } }
+
+/// What the art has
+pub struct Manifest {
+    build: str
+    /// By featured item
+    banners: Map<u32, BannerArt>
+    /// The standard and departure warps' tickets, plain and selected
+    tickets: Map<Art, str>
+    /// Every character's and light cone's own art, by id
+    own: Map<u32, OwnArt>
+    /// Items' icons, by id
+    items: Map<u32, str>
+    /// What light cones' cards are made of
+    card: Option<Card>
+    /// Each file's SHA-256
+    hashes: Map<str, str>
+}
+
+// Reading the manifest
+
+/// Numbers, from a JSON array of exactly `count`
+priv fn numbers(v: std.json.DocNode, key: str, count: u64) -> Option<Vec<f32>> {
+    let .Some(list) = v.get(key) else { return .None }
+    if !list.is_array() || list.len() != count { return .None }
+    let out: Vec<f32> = []
+    let it = list.elems()
+    while it.next(list) is .Some(n) {
+        let .Some(x) = n.as_f64() else { return .None }
+        out.push(x.to_f32())
+    }
+    .Some(move out)
+}
+
+priv fn pair(v: std.json.DocNode, key: str) -> Option<sp.Vec2> { if numbers(v, key, 2) is .Some(n) { .Some(sp.vec2(n[0], n[1])) } else { .None } }
+
+priv fn area(v: std.json.DocNode, key: str) -> Option<sp.Rect> { if numbers(v, key, 4) is .Some(n) { .Some(sp.Rect { x: n[0], y: n[1], w: n[2], h: n[3] }) } else { .None } }
+
+/// A box that has an area
+priv fn box_in(v: std.json.DocNode, key: str) -> Option<sp.Rect> {
+    if area(v, key) is .Some(a) && a.w > 0.0 && a.h > 0.0 { .Some(a) } else { .None }
+}
+
+priv fn text_in(v: std.json.DocNode, key: str) -> Option<str> { if v.get(key) is .Some(n) { n.as_str() } else { .None } }
+
+/// A color as the game's UI gives it
+priv fn game_color(v: std.json.DocNode, key: str) -> Option<sp.Color> {
+    if numbers(v, key, 4) is .Some(n) { .Some(sp.Color { r: n[0], g: n[1], b: n[2], a: n[3] }) } else { .None }
+}
+
+priv fn read_id(key: str) -> Option<u32> {
+    let found: Option<i64> = try std.num.parse_i64(key)
+    let .Some(n) = found else { return .None }
+    if n < 0 || n > 4294967295 { .None } else { .Some(n.to_u32()) }
+}
+
+/// A layer's entry in a banner's
+priv fn read_layer(l: std.json.DocNode) -> Option<LayerArt> {
+    let canvas = pair(l, "canvas") ?? sp.vec2(2048.0, 2048.0)
+    let .Some(name) = text_in(l, "layer") else { return .None }
+    let .Some(layer) = Layer.from_name(name) else { return .None }
+    let .Some(file) = text_in(l, "file") else { return .None }
+    let on_screen: Option<sp.Rect> = if area(l, "canvas_on_screen") is .Some(a) && a.w > 0.0 { .Some(a) } else { .None }
+    let weight: Option<Weight> = .None
+    if l.get("weight") is .Some(w) && pair(w, "centre") is .Some(center) && box_in(w, "core") is .Some(core) {
+        weight = .Some(Weight { center, core, person: box_in(w, "person"), head: box_in(w, "head") })
+    }
+    .Some(LayerArt { layer, file, canvas, rect: area(l, "rect") ?? sp.Rect { x: 0.0, y: 0.0, w: canvas.x, h: canvas.y }, on_screen, weight })
+}
+
+/// A panel layer's paint: a gradient's colors take the place of the layer's own
+priv fn read_paint(panel: std.json.DocNode, key: str) -> Option<Paint> {
+    let .Some(v) = panel.get(key) else { return .None }
+    if v.get("gradient") is .Some(g) && g.get("colors") is .Some(stops) && stops.is_array() && stops.len() == 2 {
+        let inks: Vec<sp.Color> = []
+        let it = stops.elems()
+        while it.next(stops) is .Some(stop) {
+            if !stop.is_array() || stop.len() != 4 { continue }
+            let c: Vec<f32> = []
+            let parts = stop.elems()
+            while parts.next(stop) is .Some(n) { c.push((n.as_f64() ?? 0.0).to_f32()) }
+            inks.push(sp.Color { r: c[0], g: c[1], b: c[2], a: c[3] })
+        }
+        if inks.len() == 2 { return .Some(Paint { start: inks[0], end: inks[1] }) }
+    }
+    if game_color(v, "color") is .Some(ink) { .Some(Paint { start: ink, end: ink }) } else { .None }
+}
+
+priv fn read_motif(v: std.json.DocNode, key: str) -> Option<Motif> {
+    let .Some(m) = v.get(key) else { return .None }
+    let .Some(tile) = pair(m, "tile") else { return .None }
+    let .Some(file) = text_in(m, "pattern") else { return .None }
+    if tile.x <= 0.0 || tile.y <= 0.0 || game_color(m, "color") is .None { return .None }
+    .Some(Motif { file, tile })
+}
+
+/// The banner's panel, or for a light cone the frame's motif alone
+priv fn read_surface(entry: std.json.DocNode) -> Option<Surface> {
+    let fill: Option<Paint> = .None
+    let fade: Option<Paint> = .None
+    let motif: Option<Motif> = .None
+    if entry.get("panel") is .Some(panel) && panel.is_object() {
+        fill = read_paint(panel, "fill")
+        fade = read_paint(panel, "fade")
+        motif = read_motif(panel, "pattern")
+    }
+    if motif is .None { motif = read_motif(entry, "frame_pattern") }
+    if fill is .None && motif is .None { return .None }
+    .Some(Surface { fill, fade, motif: move motif })
+}
+
+/// A banner's entry in the manifest, `None` when nothing of it is of use
+priv fn read_banner(entry: std.json.DocNode) -> Option<BannerArt> {
+    let layers: Vec<LayerArt> = []
+    if entry.get("layers") is .Some(list) && list.is_array() {
+        let it = list.elems()
+        while it.next(list) is .Some(l) { if read_layer(l) is .Some(layer) { layers.push(move layer) } }
+    }
+    // Without its main layer placed, a banner's art isn't worth drawing in layers, but its tickets still are, and
+    // its backdrop. A light cone's never is placed: its card goes over the backdrop, on the banner's own shadow
+    if !layers.any({ l => l.layer is .Main && l.on_screen is .Some(_) }) {
+        layers = [l.clone() for l in layers if l.layer is .Backdrop || l.layer is .Front || l.layer is .Tab || l.layer is .TabSelected]
+    }
+    let surface = read_surface(entry)
+    if layers.is_empty() && surface is .None { return .None }
+    .Some(BannerArt { layers: move layers, surface: move surface })
+}
+
+priv fn read_part(card: std.json.DocNode, key: str) -> Option<CardPart> {
+    let .Some(v) = card.get(key) else { return .None }
+    let .Some(file) = text_in(v, "file") else { return .None }
+    let .Some(at) = box_in(v, "rect") else { return .None }
+    .Some(CardPart { file, at })
+}
+
+/// The manifest's `light_cone_card`
+priv fn read_card(v: std.json.DocNode) -> Option<Card> {
+    let .Some(size) = pair(v, "art") else { return .None }
+    let .Some(turned) = v.get("angle") else { return .None }
+    let .Some(angle) = turned.as_f64() else { return .None }
+    let .Some(shadow) = read_part(v, "shadow") else { return .None }
+    let .Some(back) = read_part(v, "back") else { return .None }
+    let .Some(front) = read_part(v, "front") else { return .None }
+    if size.x <= 0.0 || size.y <= 0.0 { return .None }
+    .Some(Card { size, angle: angle.to_f32() * 3.14159265 / 180.0, shadow, back, front })
+}
+
+/// Reads `index.json`.
+pub fn Manifest.parse(bytes: [u8]) -> Option<Manifest> {
+    let doc = std.json.Doc.parse_bytes(bytes) catch { _ => return .None }
+    let root = doc.root()
+    let m = Manifest { build: "0", banners: Map.new(), tickets: Map.new(), own: Map.new(), items: Map.new(), card: .None, hashes: Map.new() }
+    if root.get("game") is .Some(game) && text_in(game, "build") is .Some(build) { m.build = build }
+    if root.get("banners") is .Some(kinds) {
+        for kind in ["character", "light_cone", "collaboration_character", "collaboration_light_cone"] {
+            let .Some(all) = kinds.get(kind) else { continue }
+            let it = all.fields()
+            while it.next(all) is .Some(f) { if read_id(f.key_str()) is .Some(id) && read_banner(f.value) is .Some(banner) { m.banners.insert(id, move banner) } }
+        }
+    }
+    if root.get("tabs") is .Some(tabs) {
+        for (name, of) in [("standard", Ticket.Standard), ("departure", Ticket.Departure)] {
+            let .Some(its) = tabs.get(name) else { continue }
+            for (key, selected) in [("tab", false), ("tab_selected", true)] { if text_in(its, key) is .Some(file) { m.tickets.insert(.Stub { of, selected }, file) } }
+        }
+    }
+    if root.get("art") is .Some(art) {
+        for kind in ["character", "light_cone"] {
+            let .Some(all) = art.get(kind) else { continue }
+            let it = all.fields()
+            while it.next(all) is .Some(f) {
+                if read_id(f.key_str()) is .Some(id) {
+                    m.own.insert(id, OwnArt { light_cone: kind == "light_cone", portrait: text_in(f.value, "portrait"), preview: text_in(f.value, "preview"), icon: text_in(f.value, "icon") })
+                }
+            }
+        }
+        if art.get("item") is .Some(all) {
+            let it = all.fields()
+            while it.next(all) is .Some(f) { if read_id(f.key_str()) is .Some(id) && text_in(f.value, "icon") is .Some(file) { m.items.insert(id, file) } }
+        }
+    }
+    if root.get("files") is .Some(all) {
+        let it = all.fields()
+        while it.next(all) is .Some(f) { if text_in(f.value, "sha256") is .Some(hash) { m.hashes.insert(f.key_str(), hash) } }
+    }
+    if root.get("light_cone_card") is .Some(card) { m.card = read_card(card) }
+    .Some(move m)
+}
+
+/// A piece of art's file, as the manifest has it
+priv fn Manifest.file(m: Manifest, art: Art) -> Option<str> {
+    match art {
+        .Portrait(id) => if m.own.get_view(id) is .Some(own) { own.portrait.clone() } else { .None }
+        .Preview(id) => if m.own.get_view(id) is .Some(own) { own.preview.clone() } else { .None }
+        .Icon(id) => if m.own.get_view(id) is .Some(own) { own.icon.clone() } else { .None }
+        .Item(id) => m.items.get_cloned(id)
+        .Piece { item, layer } => m.layer_file(item, layer)
+        .Stub { of, selected } => if of is .Banner(item) { m.layer_file(item, if selected { Layer.TabSelected } else { Layer.Tab }) } else { m.tickets.get_cloned(art) }
+        .Motif(item) => if m.banners.get_view(item) is .Some(b) && b.surface is .Some(s) && s.motif is .Some(motif) { .Some(motif.file.clone()) } else { .None }
+        .Card(piece) => if m.card is .Some(card) {
+            .Some(match piece { .Shadow => card.shadow.file.clone(), .Back => card.back.file.clone(), .Front => card.front.file.clone() })
+        } else { .None }
+    }
+}
+
+priv fn Manifest.layer_file(m: Manifest, item: u32, layer: Layer) -> Option<str> {
+    if m.banners.get_view(item) is .Some(b) && b.layer(layer) is .Some(l) { .Some(l.file.clone()) } else { .None }
+}
+
+/// What a file's copy in the cache is kept as: a short form of its hash, or without one the game build the art is
+/// from
+priv fn Manifest.version(m: Manifest, file: str) -> str {
+    let .Some(hash) = m.hashes.get_cloned(file) else { return m.build.clone() }
+    if hash.len() > 16 { hash[0..16].clone() } else { hash }
+}
+
+/// The names everything it has is kept under in the cache folder ([[cache_name]])
+priv fn Manifest.cache_names(m: Manifest) -> Map<str, bool> {
+    let files: Vec<str> = []
+    for (_, own) in m.own.entries() { for file in [own.portrait.clone(), own.preview.clone(), own.icon.clone()] { if file is .Some(at) { files.push(at.clone()) } } }
+    for (_, banner) in m.banners.entries() {
+        for l in banner.layers { files.push(l.file.clone()) }
+        if banner.surface is .Some(s) && s.motif is .Some(motif) { files.push(motif.file.clone()) }
+    }
+    for (_, file) in m.tickets.entries() { files.push(file.clone()) }
+    for (_, file) in m.items.entries() { files.push(file.clone()) }
+    if m.card is .Some(card) { for file in [card.shadow.file.clone(), card.back.file.clone(), card.front.file.clone()] { files.push(file.clone()) } }
+    let names: Map<str, bool> = Map.new()
+    for file in files {
+        let version = m.version(file)
+        // A portrait's copy is named for its height, anything else's isn't: either may be kept
+        names.insert(cache_name(.Portrait(0), file, version), true)
+        names.insert(cache_name(.Item(0), file, version), true)
+    }
+    names
+}
+
+/// Only letters, digits and underscores: nothing from the manifest may reach outside the cache folder
+priv fn plain_name(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        // A character of several bytes is one dash
+        if c >= 128 && c < 192 { continue }
+        let fine = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        out.push_byte(if fine { c } else { '-' })
+    }
+    out
+}
+
+/// The name `file` is kept under in the cache folder, decoded: with its version, so a new one is fetched rather
+/// than the old one read
+priv fn cache_name(art: Art, file: str, version: str) -> str {
+    let end = file.len()
+    for i in 0..file.len() { if file.byte(i) == '.' { end = i } }
+    // Portraits are kept scaled down to this
+    let height = if art is .Portrait(_) { "-$PORTRAIT_HEIGHT" } else { "" }
+    "warp-${plain_name(version)}-${plain_name(file[0..end])}$height.qoi"
+}
+
+// What's held
+
+/// Where a piece of art is read from
+pub struct Source {
+    /// The file's version, as the manifest has it
+    version: str
+    /// What the file's SHA-256 should be, when the manifest says
+    sha256: Option<str>
+    file: str
+}
+
+/// What the art threads are asked for.
+pub enum ArtJob {
+    Index
+    Fetch { art: Art, from: Source }
+    /// Into the cache folder only, for later
+    Warm { art: Art, from: Source }
+}
+
+/// What an art thread finished
+pub enum ArtNews {
+    /// The manifest, none when it couldn't be had
+    Index(Option<Manifest>)
+    /// A piece of art, and for a banner's backdrop its color
+    Fetched { art: Art, pixels: Option<Pixels>, tint: Option<sp.Color> }
+}
+
+/// A piece of art that's here, and its size in pixels.
+@derive(Copy)
+pub struct Pic { pub id: sp.ImageId, pub size: sp.Vec2 }
+
+priv enum Slot {
+    Loading
+    Ready(Pic)
+    /// Couldn't be had when, it's asked for again after [[RETRY_MISSING]]
+    Missing(u64)
+}
+
+priv enum Index { NotAsked, Loading, Ready(Manifest), Missing(u64) }
+
+/// Art for the window.
+pub struct ArtCache {
+    slots: Map<Art, Slot>
+    tints: Map<u32, sp.Color>
+    index: Index
+    /// What the view asked for that isn't here, of which `asked` count. The view only reads the app, so these can
+    /// change under it. What doesn't fit is asked for again when it's next drawn
+    wanted: Vec<std.cell.Cell<Option<Art>>>
+    asked: std.cell.Cell<u64>
+    /// Asked to be fetched ahead this run, which isn't asked for again
+    warmed: Map<Art, bool>
+    ahead: Vec<Art>
+    clock: u64
+}
+
+/// How many pieces of art the view can ask for at a time
+priv const MOST_WANTED: u64 = 128
+
+pub fn ArtCache.new() -> ArtCache {
+    let wanted: Vec<std.cell.Cell<Option<Art>>> = []
+    for _ in 0..MOST_WANTED { wanted.push(std.cell.Cell.new(Option<Art>.None)) }
+    ArtCache { slots: Map.new(), tints: Map.new(), index: .NotAsked, wanted: move wanted, asked: std.cell.Cell.new(0u64), warmed: Map.new(), ahead: [], clock: 0 }
+}
+
+/// How a banner featuring `item` lays its art out, when the banner art has it. None while that's being found out
+pub fn ArtCache.banner(c: ArtCache, item: u32) -> Option<view BannerArt> from { c } {
+    if c.index is .Ready(m) { m.banners.get_view(item) } else { .None }
+}
+
+/// How to make `item`'s card, when it's a light cone
+pub fn ArtCache.card(c: ArtCache, item: u32) -> Option<Card> {
+    if c.index is .Ready(m) && m.own.get_view(item) is .Some(own) && own.light_cone { m.card.clone() } else { .None }
+}
+
+/// The color of a banner's backdrop, once it's here: the banner's own accent
+pub fn ArtCache.tint(c: ArtCache, item: u32) -> Option<sp.Color> { c.tints.get_cloned(item) }
+
+/// The art, if it's here. None while it's on its way or when it couldn't be had. Asks for
+/// it when it isn't
+pub fn ArtCache.get(c: ArtCache, art: Art) -> Option<Pic> {
+    if c.slots.get_view(art) is .Some(slot) {
+        match slot {
+            .Ready(p) => return .Some(p)
+            .Loading => return .None
+            .Missing(at) => { if c.clock - at < RETRY_MISSING { return .None } }
+        }
+    }
+    let n = c.asked.get()
+    for i in 0..n { if c.wanted[i].get() is .Some(had) && had == art { return .None } }
+    if n < MOST_WANTED {
+        c.wanted[n].set(.Some(art))
+        c.asked.set(n + 1)
+    }
+    .None
+}
+
+/// Whether the art is on its way: asked for and not here yet. Art that couldn't be had isn't coming
+pub fn ArtCache.coming(c: ArtCache, art: Art) -> bool { if c.slots.get_view(art) is .Some(slot) { slot is .Loading } else { false } }
+
+/// Fetches the art into the cache folder without keeping it, so that asking for it later reads it from there
+/// rather than waiting on a download and a JPEG XL decode. Comes after everything [[ArtCache.get]] asked for
+pub fn ArtCache.warm(mut c: ArtCache, art: Art) {
+    if c.slots.contains(art) || c.warmed.contains(art) || !(c.index is .Ready(_)) { return }
+    c.warmed.insert(art, true)
+    c.ahead.push(art)
+}
+
+/// Lets go of the art that isn't in `keep`. What's still on its way is let go of when it arrives. Asking for it
+/// again reads it from the cache folder
+pub fn ArtCache.release(mut c: ArtCache, mut images: sp.Images, keep: Vec<Art>) {
+    let gone: Vec<Art> = []
+    for (art, slot) in c.slots.entries() { if !(slot is .Missing(_)) && !keep.contains(art) { gone.push(art) } }
+    for art in gone {
+        if c.slots.get_view(art) is .Some(slot) && slot is .Ready(p) { images.drop(p.id) }
+        let _ = c.slots.remove(art)
+        // Its download is in the cache folder, or on its way there
+        c.warmed.insert(art, true)
+    }
+}
+
+/// What to have the art threads do, for what was asked for since. Nothing is asked for twice.
+pub fn ArtCache.jobs(mut c: ArtCache, now: u64) -> Vec<ArtJob> {
+    c.clock = now
+    let asked: Vec<Art> = []
+    for i in 0..c.asked.get() { if c.wanted[i].get() is .Some(art) { asked.push(art) } }
+    c.asked.set(0)
+    let jobs: Vec<ArtJob> = []
+    let ask = match c.index { .NotAsked => true, .Missing(at) => now - at >= RETRY_MISSING, _ => false }
+    if ask {
+        c.index = .Loading
+        jobs.push(.Index)
+    }
+    for art in asked {
+        if c.slots.get_view(art) is .Some(slot) && !(slot is .Missing(_)) { continue }
+        if c.source(art) is .Some(from) {
+            c.slots.insert(art, .Loading)
+            jobs.push(.Fetch { art, from: move from })
+        }
+    }
+    for art in std.mem.take(mut c.ahead) { if c.source(art) is .Some(from) { jobs.push(.Warm { art, from: move from }) } }
+    jobs
+}
+
+/// Where the art is read from, as the manifest says
+priv fn ArtCache.source(c: ArtCache, art: Art) -> Option<Source> {
+    if c.index is .Ready(m) && m.file(art) is .Some(file) {
+        .Some(Source { version: m.version(file), sha256: m.hashes.get_cloned(file), file: file.clone() })
+    } else { .None }
+}
+
+/// Takes what an art thread finished. True for the manifest, which more is asked for by.
+pub fn ArtCache.take(mut c: ArtCache, mut images: sp.Images, move news: ArtNews) -> bool {
+    match move news {
+        .Index(found) => {
+            c.index = match move found { .Some(m) => .Ready(move m), .None => .Missing(c.clock) }
+            true
+        }
+        .Fetched { art, pixels, tint } => {
+            if tint is .Some(ink) && art is .Piece { item, .. } { c.tints.insert(item, accent_of(ink)) }
+            // Released while it loaded
+            if !c.coming(art) { return false }
+            c.slots.insert(art, match move pixels {
+                .Some(p) => {
+                    let Pixels { w, h, rgba } = move p
+                    .Ready(Pic { id: images.add(w, h, move rgba), size: sp.vec2(w.to_f32(), h.to_f32()) })
+                }
+                .None => .Missing(c.clock)
+            })
+            false
+        }
+    }
+}
+
+/// An accent from a picture's color: its hue, at a lightness and strength that read as an accent on dark and light
+/// alike. A gray picture gives a soft gold
+fn accent_of(color: sp.Color) -> sp.Color {
+    let of = color.to_oklch()
+    if of.c < 0.02 { return lch(0.72, 0.1, 80.0) }
+    sp.oklch(0.7, std.f32.clamp(of.c, 0.1, 0.17), of.h)
+}
+
+/// Which art the warp screen shows, in the order it's best had
+pub struct WarpArt {
+    /// Everything of the warps held, first of all the one the screen opens on: its ticket and each of its
+    /// banners', and each of their art (the layers, a light cone's card, or a portrait) and preview, since its
+    /// pick switches between them. Then every warp's ticket, which the rail shows from the start, and the pass
+    /// icons
+    pub now: Vec<Art>
+    /// Every other warp's own art, and that of the other banners shown, only fetched ahead
+    pub later: Vec<Art>
+}
+
+/// The warp screen's art, held for the warps in `held`
+pub fn ArtCache.warp_art(c: ArtCache, summary: rqa.warps.Summary, held: Vec<rqa.warps.Pool>) -> WarpArt {
+    let now: Vec<Art> = []
+    let later: Vec<Art> = []
+    for pool in held {
+        if Ticket.of(summary, pool, .None) is .Some(of) { both(mut now, of) }
+        let running = summary.banners_of(pool)
+        for banner in running { for item in banner.fives { both(mut now, .Banner(item)) } }
+        if own_item(summary, pool) is .Some(item) { c.shown(mut now, item) }
+        for banner in running { for item in banner.fives { c.shown(mut now, item) } }
+    }
+    for stats in summary.pools { if Ticket.of(summary, stats.pool, .None) is .Some(of) { both(mut now, of) } }
+    for banner in summary.banners { for item in banner.fives { both(mut now, .Banner(item)) } }
+    for item in [rqa.warps.PASS, rqa.warps.SPECIAL_PASS, rqa.warps.STELLAR_JADE, rqa.warps.ONEIRIC_SHARD, rqa.warps.UNDYING_STARLIGHT] { add(mut now, .Item(item)) }
+    for stats in summary.pools { if own_item(summary, stats.pool) is .Some(item) { c.shown(mut later, item) } }
+    for banner in summary.banners { for item in banner.fives { c.shown(mut later, item) } }
+    WarpArt { later: [art for art in later if !now.contains(art)], now: move now }
+}
+
+/// A warp's own: what its newest banner features, or its last 5 star
+priv fn own_item(summary: rqa.warps.Summary, pool: rqa.warps.Pool) -> Option<u32> {
+    let running = summary.banners_of(pool)
+    if !running.is_empty() && !running[0].fives.is_empty() { return .Some(running[0].fives[0]) }
+    if summary.pool(pool) is .Some(stats) && !stats.fives.is_empty() { .Some(stats.fives[0].item_id) } else { .None }
+}
+
+priv fn add(mut order: Vec<Art>, art: Art) { if !order.contains(art) { order.push(art) } }
+
+priv fn both(mut order: Vec<Art>, of: Ticket) {
+    add(mut order, .Stub { of, selected: false })
+    add(mut order, .Stub { of, selected: true })
+}
+
+/// What the banner's place is drawn from with an item featured: its panel's motif, and its layers, its card or its
+/// portrait. Then its preview
+priv fn ArtCache.shown(c: ArtCache, mut order: Vec<Art>, item: u32) {
+    let light_cone = c.card(item) is .Some(_)
+    let placed = false
+    if c.banner(item) is .Some(banner) {
+        placed = banner.placed()
+        if banner.surface is .Some(s) && s.motif is .Some(_) { add(mut order, .Motif(item)) }
+        for layer in [Layer.Backdrop, Layer.Back, Layer.Back2, Layer.Main, Layer.Front, Layer.Front2] {
+            // A light cone's banner has only the backdrop and the card's shadow
+            let wanted = placed || layer is .Backdrop || (light_cone && layer is .Front)
+            if wanted && banner.has(layer) { add(mut order, .Piece { item, layer }) }
+        }
+    }
+    if light_cone || !placed { add(mut order, .Portrait(item)) }
+    if light_cone { for piece in [CardPiece.Shadow, CardPiece.Back, CardPiece.Front] { add(mut order, .Card(piece)) } }
+    add(mut order, .Preview(item))
+}
+
+/// Has the art the warp screen shows ready ahead, as soon as the warps and the banner art's manifest are in, in
+/// [[ArtCache.warp_art]]'s order. While the window is on screen, what the screen opens on is held, so it opens
+/// with its art in place, and on the screen so is the warp it shows and those pointed at on the rail. Everything
+/// else is only fetched into the cache folder, which it reads from in a moment when it's wanted. Asking for art
+/// that's here or on its way is free, so this runs again whenever something arrives.
+pub fn App.preload_art(mut a: App) {
+    let .Some(art) = a.art_shown() else { return }
+    if a.visible { for one in art.now { let _ = a.art.get(one) } } else { for one in art.now { a.art.warm(one) } }
+    for one in art.later { a.art.warm(one) }
+    if a.screen is .Main { a.art_rest_at = .Some(a.clock + ART_RESTS_AFTER) }
+}
+
+/// Lets go of the warp screen's art the window doesn't need: on the warp screen nothing, since what isn't on screen
+/// there is a click away; elsewhere all but what the screen opens on, and off screen all of it.
+pub fn App.release_art(mut a: App, mut images: sp.Images) {
+    if a.screen is .Warps && a.visible { return }
+    a.warps.art_pools.clear()
+    let keep: Vec<Art> = if a.visible && a.art_shown() is .Some(art) { art.now.clone() } else { [] }
+    a.art.release(mut images, keep)
+}
+
+/// How long after the warp screen closes its art is let go of
+const ART_RESTS_AFTER: u64 = 5_000_000_000
+
+priv fn App.art_shown(a: App) -> Option<WarpArt> {
+    let .Some(summary) = a.warps_summary() else { return .None }
+    // The warp it shows when it's open, else the one it will open on
+    let held: Vec<rqa.warps.Pool> = [if a.screen is .Warps { a.warps.pool } else { opening_pool(summary) ?? a.warps.pool }]
+    if a.screen is .Warps { for pool in a.warps.art_pools { held.push(pool) } }
+    .Some(a.art.warp_art(summary, held))
+}
+
+/// How many threads fetch art. Most of the time they wait on downloads
+pub const ART_HANDS: u64 = 12
+
+/// Work for the art threads: what's asked for now goes before what's fetched ahead.
+pub struct ArtDesk {
+    now: std.sync.Channel<ArtJob>
+    later: std.sync.Channel<ArtJob>
+    /// One for each job in either
+    work: std.sync.Channel<bool>
+    /// One for each picture that may be decoded at once
+    slots: std.sync.Channel<bool>
+}
+
+/// `cores` is how many the computer has: one is left for the window.
+pub fn ArtDesk.new(cores: u64) -> ArtDesk {
+    let slots: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+    for _ in 0..std.num.clamp(cores, 3, 9) - 1 { let _ = slots.try_send(true) }
+    ArtDesk { now: std.sync.Channel.unbounded(), later: std.sync.Channel.unbounded(), work: std.sync.Channel.unbounded(), slots: move slots }
+}
+
+pub fn ArtDesk.ask(d: ArtDesk, move jobs: Vec<ArtJob>) {
+    for job in move jobs {
+        let _ = if job is .Warm { .. } { d.later.try_send(move job) } else { d.now.try_send(move job) }
+        let _ = d.work.try_send(true)
+    }
+}
+
+/// Does what's asked for until the desk is closed, or `going` says to stop.
+pub fn ArtDesk.run(d: ArtDesk, place: ArtPlace, going: || -> bool, tell: |move ArtNews|) needs { http.Client, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    while (try d.work.recv()) is .Ok(_) {
+        if !going() { return }
+        let job: Option<ArtJob> = .None
+        if d.now.try_recv() is .Ok(first) { job = .Some(move first) } else if d.later.try_recv() is .Ok(next) { job = .Some(move next) }
+        let .Some(doing) = move job else { continue }
+        let made = do_art(doing, place, d.slots, going)
+        if move made is .Some(news) { tell(move news) }
+    }
+}
+
+pub fn ArtDesk.close(d: ArtDesk) { std.sync.Channel.close(d.work) }
+
+pub fn ArtDesk.release(move d: ArtDesk) {
+    let ArtDesk { now, later, work, slots } = move d
+    std.sync.Channel.release(move now)
+    std.sync.Channel.release(move later)
+    std.sync.Channel.release(move work)
+    std.sync.Channel.release(move slots)
+}
+
+// Fetching
+
+/// Where the art comes from and is kept.
+pub struct ArtPlace {
+    /// A folder or an address
+    pub base: str
+    /// Where decoded art is kept
+    pub kept: Option<str>
+}
+
+/// The place from `RQA_WARP_ART` when it's set, else the art's own, and in the app's cache folder.
+pub fn ArtPlace.of(other: Option<str>, cache: Option<str>) -> ArtPlace {
+    let base = WARP_ART_URL.clone()
+    if other is .Some(at) && !at.trim().is_empty() {
+        base = at.trim().clone()
+        while base.ends_with("/") || base.ends_with("\\") { base = base[0..base.len() - 1].clone() }
+    }
+    ArtPlace { base: move base, kept: if cache is .Some(dir) { .Some("$dir\\art") } else { .None } }
+}
+
+/// Does a job for the art. `slots` has as many tokens in it as pictures may be decoded at once, all art threads
+/// together: one holds its pixels and the decoder's working copies, tens of MB. `going` is asked now and then
+/// whether to go on.
+pub fn do_art(job: ArtJob, place: ArtPlace, slots: std.sync.Channel<bool>, going: || -> bool) -> Option<ArtNews>
+    needs { http.Client, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+{
+    match job {
+        .Index => .Some(.Index(place.fetch_index(going)))
+        .Fetch { art, from } => {
+            let (pixels, tint) = place.fetch(art, from, false, slots, going)
+            .Some(.Fetched { art, pixels: move pixels, tint })
+        }
+        .Warm { art, from } => {
+            let _ = place.fetch(art, from, true, slots, going)
+            .None
+        }
+    }
+}
+
+/// A file under the art's base. From an address it's asked for with its `version`, when it has one: the bucket's
+/// edge cache keeps files a year, and a new version is then a new address rather than a stale copy
+priv fn ArtPlace.read(p: ArtPlace, file: str, version: Option<str>, going: || -> bool) -> Option<Vec<u8>> needs { http.Client, std.Log, std.sys.Fs } {
+    if p.base.starts_with("https://") || p.base.starts_with("http://") {
+        let url = if version is .Some(v) { "${p.base}/$file?v=$v" } else { "${p.base}/$file" }
+        let answer = rqa.fetch(rqa.Ask { url: url.clone(), timeout_ms: 30000, redirects: true }, { _p => going() }) catch { e => {
+            std.Log.debug("no art: ${e.text}", [.Str("url", url)])
+            return .None
+        } }
+        if answer.status != 200 {
+            std.Log.debug("no art: status ${answer.status}", [.Str("url", url)])
+            return .None
+        }
+        return .Some(move answer.body)
+    }
+    let data = std.sys.Fs.read("${p.base}\\${std.text.replace(file, "/", "\\")}") catch { e => {
+        std.Log.debug("no art: ${e.kind.message()}", [.Str("file", file)])
+        return .None
+    } }
+    .Some(move data)
+}
+
+/// The warp banner art's manifest, fresh, or as kept last time when it can't be had
+priv fn ArtPlace.fetch_index(p: ArtPlace, going: || -> bool) -> Option<Manifest> needs { http.Client, std.Log, std.sys.Fs } {
+    // Never cached at the edge, it's how a new version is found out
+    let fresh = p.read("index.json", .None, going)
+    if fresh is .Some(data) {
+        if p.kept is .Some(dir) { keep_art("$dir\\warp-index.json", data) }
+        let found = Manifest.parse(data)
+        // Art from elsewhere shares the cache folder: its manifest doesn't name the bucket's art
+        if found is .Some(m) && p.base == WARP_ART_URL && p.kept is .Some(dir) { prune_art(dir, m) }
+        return found
+    }
+    let .Some(dir) = p.kept else { return .None }
+    let data = std.sys.Fs.read("$dir\\warp-index.json") catch { _ => return .None }
+    Manifest.parse(data)
+}
+
+/// Removes the art in the cache folder that the manifest doesn't name: older versions of what it has, and what it
+/// no longer has
+priv fn prune_art(dir: str, m: Manifest) needs { std.Log, std.sys.Fs } {
+    let wanted = m.cache_names()
+    let entries = std.sys.Fs.list(dir) catch { _ => return }
+    let removed: u64 = 0
+    for entry in entries {
+        if !entry.name.starts_with("warp-") || !entry.name.ends_with(".qoi") || wanted.contains(entry.name) { continue }
+        if (try std.sys.Fs.remove("$dir\\${entry.name}")) is .Ok(_) { removed += 1 }
+    }
+    if removed > 0 { std.Log.debug("removed old art from the cache", [.Uint("removed", removed)]) }
+}
+
+priv fn keep_art(at: str, data: [u8]) needs { std.Log, std.sys.Fs } {
+    if (try rqa.write_whole(at, data)) is .Err(e) { std.Log.debug("couldn't keep art: ${e.kind.message()}") }
+}
+
+/// The art from the cache folder, or downloaded into it, and for a banner's backdrop its color. With `only_keep`,
+/// only into the cache folder, and nothing comes back
+priv fn ArtPlace.fetch(p: ArtPlace, art: Art, from: Source, only_keep: bool, slots: std.sync.Channel<bool>, going: || -> bool) -> (Option<Pixels>, Option<sp.Color>)
+    needs { http.Client, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+{
+    let cached: Option<str> = if p.kept is .Some(dir) { .Some("$dir\\${cache_name(art, from.file, from.version)}") } else { .None }
+    let backdrop = art is .Piece { layer: .Backdrop, .. }
+    if cached is .Some(at) {
+        if only_keep {
+            if (try std.sys.Fs.stat(at)) is .Ok(_) {
+                // Fetched ahead counts as used, or the startup prune would have it downloaded again
+                rqa.mark_used(at)
+                return (.None, .None)
+            }
+        } else if (try std.sys.Fs.read(at)) is .Ok(data) {
+            rqa.mark_used(at)
+            let _ = try slots.recv()
+            let found = decode_picture(data)
+            let _ = slots.try_send(true)
+            if move found is .Some(pixels) {
+                let tint: Option<sp.Color> = if backdrop { .Some(mean_color(pixels)) } else { .None }
+                return (.Some(move pixels), tint)
+            }
+        }
+    }
+    // The version is a hash or a build: letters, digits and dashes, safe in an address
+    let version: Option<str> = if plain_name(from.version) == from.version || !from.version.contains("&") && !from.version.contains("/") { .Some(from.version.clone()) } else { .None }
+    let .Some(data) = p.read(from.file, version, going) else { return (.None, .None) }
+    // A cut-off download, or a bad copy at the edge, would otherwise be kept as this version for good
+    if from.sha256 is .Some(expected) && !std.text.eq_ignore_ascii_case(expected, std.enc.hex_32(std.crypto.sha256(data))) {
+        std.Log.warn("downloaded art doesn't match its hash, leaving it", [.Str("file", from.file)])
+        return (.None, .None)
+    }
+    // Downloads run side by side freely; from here on it's held until the decoded copy is kept
+    let _ = try slots.recv()
+    let made = decode_art(data, art is .Portrait(_), from.file)
+    if made is .Some(pixels) && cached is .Some(at) { keep_art(at, qoi(pixels)) }
+    let _ = slots.try_send(true)
+    if only_keep { return (.None, .None) }
+    let tint: Option<sp.Color> = if backdrop && made is .Some(pixels) { .Some(mean_color(pixels)) } else { .None }
+    (move made, tint)
+}
+
+/// A picture from the art: JPEG XL, or anything else that's read. A portrait is scaled down to a height the screen
+/// can use; the rest are kept as the game has them, banner layers since they're drawn as large as the window
+priv fn decode_art(data: [u8], portrait: bool, file: str) -> Option<Pixels> needs { std.Log, std.tasks.Tasks } {
+    let found: Option<Pixels> = .None
+    if rqa.jxl.is_jxl(data) {
+        let read = try rqa.jxl.decode(data)
+        match move read {
+            .Ok(picture) => found = .Some(Pixels { w: picture.w.to_u32(), h: picture.h.to_u32(), rgba: move picture.px })
+            .Err(e) => std.Log.debug("couldn't decode art: ${e.text()}", [.Str("file", file)])
+        }
+    } else { found = decode_picture(data) }
+    let .Some(p) = move found else { return .None }
+    if !portrait || p.h <= PORTRAIT_HEIGHT { return .Some(move p) }
+    let w = std.f32.max(std.f32.round(p.w.to_f32() * PORTRAIT_HEIGHT.to_f32() / p.h.to_f32()), 1.0).to_u32()
+    .Some(resample(p, 0.0, 0.0, p.w.to_f32(), p.h.to_f32(), w, PORTRAIT_HEIGHT, .Extend))
+}
+
+/// The image's color, its saturated pixels counting most
+priv fn mean_color(p: Pixels) -> sp.Color {
+    // From the mean of each of up to 32 by 32 parts
+    let most = std.num.max(p.w, p.h).to_f32()
+    let (w, h) = (std.f32.max(std.f32.round(p.w.to_f32() * 32.0 / most), 1.0).to_u64(), std.f32.max(std.f32.round(p.h.to_f32() * 32.0 / most), 1.0).to_u64())
+    let (wide, high) = (p.w.to_u64(), p.h.to_u64())
+    let (sr, sg, sb, sum): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+    for j in 0..h {
+        for i in 0..w {
+            let (x0, x1, y0, y1) = (i * wide / w, std.num.max((i + 1) * wide / w, i * wide / w + 1), j * high / h, std.num.max((j + 1) * high / h, j * high / h + 1))
+            let (r, g, b, n): (u64, u64, u64, u64) = (0, 0, 0, 0)
+            for y in y0..std.num.min(y1, high) {
+                for x in x0..std.num.min(x1, wide) {
+                    let q = (y * wide + x) * 4
+                    r += p.rgba[q].to_u64()
+                    g += p.rgba[q + 1].to_u64()
+                    b += p.rgba[q + 2].to_u64()
+                    n += 1
+                }
+            }
+            if n == 0 { continue }
+            let all = n.to_f32() * 255.0
+            let (r, g, b) = (r.to_f32() / all, g.to_f32() / all, b.to_f32() / all)
+            let saturation = std.f32.max(r, std.f32.max(g, b)) - std.f32.min(r, std.f32.min(g, b))
+            let weight = 0.05 + saturation * saturation
+            sr += r * weight
+            sg += g * weight
+            sb += b * weight
+            sum += weight
+        }
+    }
+    let sum = std.f32.max(sum, 0.000001)
+    sp.Color { r: sr / sum, g: sg / sum, b: sb / sum, a: 1.0 }
+}
+
+const TEST_INDEX: str = "{\"game\":{\"build\":\"b\"},\"banners\":{\"character\":{\"1511\":{\"layers\":[{\"layer\":\"backdrop\",\"file\":\"characters/1511/backdrop.jxl\"},{\"layer\":\"avatar\",\"file\":\"characters/1511/avatar.jxl\",\"canvas\":[2048,2048],\"rect\":[2,191,1958,1715],\"canvas_on_screen\":[585.8,-161.2,1382.4,1382.4]},{\"layer\":\"tab_selected\",\"file\":\"characters/1511/tab_selected.jxl\"},{\"layer\":\"bg2\",\"file\":\"characters/1511/bg2.jxl\",\"canvas\":[2048,2048],\"rect\":[147,12,1739,1842],\"canvas_on_screen\":[539.0,-184.0,1290.0,1290.0]},{\"layer\":\"one of a later version\",\"file\":\"characters/1511/later.jxl\"}],\"panel\":{\"fill\":{\"color\":[0.16,0.11,0.41,1],\"gradient\":{\"colors\":[[0.75,0.01,0,1],[0.2,0,0,1]],\"angle\":-110}},\"fade\":{\"color\":[0.06,0.94,1,1]},\"pattern\":{\"color\":[0.06,0.04,0.16,0.05],\"pattern\":\"patterns/decopatternpixeleater.jxl\",\"tile\":[69.33,61.33]}},\"frame_pattern\":{\"color\":[0,0,0,0.035],\"pattern\":\"patterns/single.jxl\",\"tile\":[26.67,55.76]}}},\"light_cone\":{\"23048\":{\"layers\":[{\"layer\":\"backdrop\",\"file\":\"light_cones/23048/backdrop.jxl\"},{\"layer\":\"bg\",\"file\":\"light_cones/23048/bg.jxl\"},{\"layer\":\"tab\",\"file\":\"light_cones/23048/tab.jxl\"}],\"frame_pattern\":{\"color\":[0,0,0,0.035],\"pattern\":\"patterns/decopatterncross.jxl\",\"tile\":[20,20]}},\"23049\":{\"layers\":[{\"layer\":\"bg\",\"file\":\"light_cones/23049/bg.jxl\"}]}}},\"tabs\":{\"standard\":{\"tab\":\"tabs/standard_tab.jxl\",\"tab_selected\":\"tabs/standard_tab_selected.jxl\"}},\"art\":{\"character\":{\"1511\":{\"portrait\":\"characters/1511/portrait.jxl\",\"preview\":\"characters/1511/preview.jxl\",\"icon\":\"characters/1511/icon.jxl\"}},\"light_cone\":{\"23048\":{\"portrait\":\"light_cones/23048/portrait.jxl\",\"preview\":\"light_cones/23048/preview.jxl\",\"icon\":\"light_cones/23048/icon.jxl\"}},\"item\":{\"102\":{\"icon\":\"items/102.jxl\"}}},\"light_cone_card\":{\"art\":[904,1260],\"angle\":7,\"back\":{\"file\":\"light_cones/card/back.jxl\",\"rect\":[25.8,17.2,947,1334.5]},\"front\":{\"file\":\"light_cones/card/front.jxl\",\"rect\":[-68.7,-80.2,944.1,1325.9]},\"shadow\":{\"file\":\"light_cones/card/shadow.jxl\",\"rect\":[-316.4,-230.6,1428,1764]}},\"files\":{\"characters/1511/portrait.jxl\":{\"bytes\":1,\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"},\"items/102.jxl\":{\"bytes\":1,\"sha256\":\"../../evil\"}}}"
+
+test "art comes from where the manifest says" {
+    let .Some(m) = Manifest.parse(std.bytes.of_str(TEST_INDEX)) else { assert false }
+    let want: [(Art, str); 11] = [
+        (Art.Portrait(1511), "characters/1511/portrait.jxl"), (.Preview(23048), "light_cones/23048/preview.jxl"), (.Icon(1511), "characters/1511/icon.jxl"),
+        (.Icon(23048), "light_cones/23048/icon.jxl"), (.Item(102), "items/102.jxl"), (.Item(101), ""), (.Piece { item: 1511, layer: .Main }, "characters/1511/avatar.jxl"),
+        (.Stub { of: .Banner(1511), selected: true }, "characters/1511/tab_selected.jxl"), (.Stub { of: .Standard, selected: false }, "tabs/standard_tab.jxl"),
+        (.Motif(1511), "patterns/decopatternpixeleater.jxl"), (.Card(.Front), "light_cones/card/front.jxl"),
+    ]
+    for (art, file) in want { assert((m.file(art) ?? "") == file) }
+}
+
+test "art is cached by its hash, and only what the manifest names is kept" {
+    let .Some(m) = Manifest.parse(std.bytes.of_str(TEST_INDEX)) else { assert false }
+    let portrait = cache_name(.Portrait(1511), "characters/1511/portrait.jxl", m.version("characters/1511/portrait.jxl"))
+    assert(portrait == "warp-0123456789abcdef-characters-1511-portrait-2048.qoi")
+    // Without a hash, by the game build
+    let layer = cache_name(.Item(0), "characters/1511/avatar.jxl", m.version("characters/1511/avatar.jxl"))
+    assert(layer == "warp-b-characters-1511-avatar.qoi")
+    // Nothing from the manifest reaches outside the cache folder
+    assert(cache_name(.Item(102), "items/102.jxl", m.version("items/102.jxl")) == "warp-------evil-items-102.qoi")
+    let names = m.cache_names()
+    assert(names.contains(portrait) && names.contains(layer) && !names.contains("warp-0ld-characters-1511-portrait-2048.qoi"))
+}
+
+test "the banner art manifest reads" {
+    let .Some(m) = Manifest.parse(std.bytes.of_str(TEST_INDEX)) else { assert false }
+    let .Some(banner) = m.banners.get_view(1511) else { assert false }
+    // A layer it doesn't know is left out
+    assert(banner.layers.len() == 4 && banner.placed())
+    let .Some(main) = banner.layer(.Main) else { assert false }
+    assert(main.rect == sp.Rect { x: 2.0, y: 191.0, w: 1958.0, h: 1715.0 })
+    let .Some(panel) = banner.surface else { assert false }
+    let .Some(fill) = panel.fill else { assert false }
+    assert(fill.start.r == 0.75 && fill.end.r == 0.2)
+    // Without its main layer placed, only a banner's backdrop and tickets are kept
+    let .Some(cone) = m.banners.get_view(23048) else { assert false }
+    assert(!cone.placed() && !cone.has(.Back) && cone.has(.Tab) && cone.has(.Backdrop))
+    let .Some(its) = cone.surface else { assert false }
+    assert(its.fill is .None && its.motif is .Some(_))
+    // A banner with nothing of use isn't kept
+    assert(!m.banners.contains(23049))
+}

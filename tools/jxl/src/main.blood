@@ -1,0 +1,95 @@
+/// `jxl LIST REFERENCE` decodes every file LIST names, a line each, and tells how far apart the
+/// pixels are from `REFERENCE/<line>.rgba`: the width and height (4 bytes each, lowest first),
+/// then red, green, blue and alpha. It prints for each file the largest difference, how many
+/// bytes are off by more than 1 and by more than 3, and how long it took. With a folder after
+/// that, it writes there what it decoded, the same way.
+///
+/// `jxl damage LIST SEED ROUNDS` decodes the files with some of their bytes changed or cut off,
+/// which has to end in an error or a picture. It prints what it's about to do on stderr, so when
+/// it crashes the last line says what did it.
+namespace jxl
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 2 { return 2 }
+    if args[0] == "damage" { return damage(args) }
+    let list = std.sys.Fs.read(args[0]) catch { std.sys.IoError { .. } => return 2 }
+    let paths: Vec<str> = []
+    for line in std.text.from_utf8_lossy(list).split("\n") { if line.trim().len() > 0 { paths.push(line.trim()) } }
+    let numbers: Vec<u64> = []
+    for i in 0..paths.len() { numbers.push(i) }
+    let folder = args[1]
+    let says = provide { std.tasks.PoolTasks } {
+        std.tasks.par_map_dynamic(numbers.view_of(), 1, |i: u64| -> str { one(paths[i], "$folder/$i.rgba", if args.len() > 2 { "${args[2]}/$i.rgba" } else { "" }) })
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..says.len() { out.push_str("$i ${says[i]} ${paths[i]}\n") }
+    std.sys.Stdio.write_out(out.view_of()) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv fn damage(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let list = std.sys.Fs.read(args[1]) catch { std.sys.IoError { .. } => return 2 }
+    let first: Option<u64> = try std.num.parse_u64(args[2])
+    let count: Option<u64> = try std.num.parse_u64(args[3])
+    let (.Some(seed), .Some(rounds)) = (first, count) else { return 2 }
+    let fine: u64 = 0
+    let refused: u64 = 0
+    for line in std.text.from_utf8_lossy(list).split("\n") {
+        if line.trim().len() == 0 { continue }
+        let data = std.sys.Fs.read(line.trim()) catch { std.sys.IoError { .. } => return 2 }
+        for round in 0..rounds {
+            std.sys.Stdio.eprintln("${line.trim()} $seed $round")
+            let s = seed * 1000003 + round * 7919 + data.len() + 1
+            let bad = data.clone()
+            for _ in 0..1 + round % 4 {
+                s = next(s)
+                // Some near the start, where what matters most is
+                let at = (s >> 8) % (if s & 7 != 0 { bad.len() } else { std.num.min(bad.len(), 400) })
+                bad[at] = ((s >> 40) & 255).to_u8()
+            }
+            if round % 5 == 4 { bad.truncate((s >> 20) % bad.len()) }
+            match provide { std.tasks.Tasks.Deterministic } { try rqa.jxl.decode(bad) } {
+                .Ok(_) => { fine += 1 },
+                .Err(e) => {
+                    refused += 1
+                    std.sys.Stdio.eprintln("  ${e.text()}")
+                },
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("$fine decoded, $refused refused")
+    0
+}
+
+@overflow(wrap)
+priv fn next(s: u64) -> u64 {
+    let v = s ^ (s << 13)
+    v = v ^ (v >> 7)
+    v ^ (v << 17)
+}
+
+priv fn one(path: str, reference: str, to: str) -> str needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return "unreadable" }
+    let want = std.sys.Fs.read(reference) catch { std.sys.IoError { .. } => return "no-reference" }
+    let start = std.sys.Clock.now()
+    let got = rqa.jxl.decode(data) catch { e => return "failed: ${e.text()}" }
+    let took = std.sys.Clock.now() - start
+    if want.len() < 8 || std.bytes.load_u32_le(want, 0).to_u64() != got.w || std.bytes.load_u32_le(want, 4).to_u64() != got.h { return "size" }
+    if to.len() > 0 {
+        let all = want[0..8].to_vec()
+        all.push_bytes(got.px)
+        std.sys.Fs.write(to, all) catch { std.sys.IoError { .. } => return "unwritable" }
+    }
+    let worst: u8 = 0
+    let some: u64 = 0
+    let many: u64 = 0
+    for i in 0..got.px.len() {
+        let (a, b) = (got.px[i], want[i + 8])
+        let gap = if a > b { a - b } else { b - a }
+        if gap > worst { worst = gap }
+        if gap > 1 { some += 1 }
+        if gap > 3 { many += 1 }
+    }
+    "$worst $some $many ${took / 1000000}"
+}

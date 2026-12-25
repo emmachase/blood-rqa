@@ -1,0 +1,753 @@
+/// The warp database: an SQLite file in the app's data folder, the same one reliquary-archiver keeps.
+///
+/// SQLite because the history is a few thousand rows per account that change a few at a time (a live
+/// pull, a sync that gives live pulls their ids), and every change has to land whole: a crash halfway
+/// through a sync must not leave pulls counted twice. A transaction gives that, where a JSON file would
+/// be rewritten in full for every pull.
+namespace rqa.warps
+
+priv const SCHEMA_VERSION: i64 = 2
+
+priv const SCHEMA: str = r#"
+CREATE TABLE pulls (
+    uid         INTEGER NOT NULL,
+    -- The game's id, null until the history has the pull. Ids end in the uid's last two digits,
+    -- so two accounts can share one
+    id          INTEGER,
+    pool        INTEGER NOT NULL,
+    gacha_id    INTEGER NOT NULL,
+    item_id     INTEGER NOT NULL,
+    rarity      INTEGER NOT NULL,
+    -- Unix seconds
+    time        INTEGER NOT NULL,
+    -- The account's warp request counter, for pulls seen live
+    request_no  INTEGER,
+    -- Where it came in its request, 0 for a single pull
+    batch_index INTEGER NOT NULL DEFAULT 0,
+    sources     INTEGER NOT NULL,
+    UNIQUE (uid, id),
+    UNIQUE (uid, request_no, batch_index)
+);
+CREATE INDEX pulls_by_account ON pulls (uid, pool, time);
+
+CREATE TABLE accounts (
+    uid             INTEGER PRIMARY KEY,
+    request_counter INTEGER,
+    -- Unix seconds
+    last_sync       INTEGER,
+    last_error      TEXT
+);
+
+CREATE TABLE authkeys (
+    uid         INTEGER PRIMARY KEY,
+    authkey     TEXT NOT NULL,
+    game_biz    TEXT NOT NULL,
+    -- capture, cache or link
+    origin      TEXT NOT NULL,
+    -- Unix seconds
+    obtained_at INTEGER NOT NULL
+);
+
+CREATE TABLE banners (
+    gacha_id INTEGER PRIMARY KEY,
+    -- JSON arrays of item ids: what it features, and what it gives on a lost 50/50
+    rate_up  TEXT NOT NULL,
+    off      TEXT NOT NULL DEFAULT '[]',
+    -- From the game, null when pieced together from outcomes
+    begin    INTEGER,
+    end      INTEGER
+);
+"#
+
+/// What version 2 adds: the user's corrections to the pity and 50/50s.
+priv const CORRECTIONS: str = r#"
+CREATE TABLE corrections (
+    uid        INTEGER NOT NULL,
+    pool       INTEGER NOT NULL,
+    -- The rowid of the pull it's pinned to, 0 for before the pool's first pull
+    anchor     INTEGER NOT NULL,
+    -- 'at' the pull, or 'after' it
+    place      TEXT NOT NULL,
+    pity5      INTEGER,
+    pity4      INTEGER,
+    guarantee5 INTEGER,
+    guarantee4 INTEGER,
+    -- 'won', 'lost' or 'guaranteed'
+    outcome    TEXT,
+    PRIMARY KEY (uid, pool, anchor, place)
+);
+"#
+
+/// How far apart in time the same live request can be seen twice. A counter that comes again further
+/// apart than this is the counter starting over, not the same request.
+const SAME_REQUEST_WITHIN: i64 = 24 * 3600
+
+/// Where an authkey came from.
+@derive(Copy, Eq, Show)
+pub enum KeyOrigin {
+    /// The capture saw the game ask for it
+    Capture,
+    /// The game's web cache
+    Cache,
+    /// A link the user pasted
+    Link,
+}
+
+/// As the database keeps it.
+fn KeyOrigin.text(o: KeyOrigin) -> str {
+    match o { .Capture => "capture", .Cache => "cache", .Link => "link" }
+}
+
+/// An authkey and where it came from.
+pub struct StoredKey { pub key: HistoryKey, pub origin: KeyOrigin, pub obtained_at: i64 }
+
+/// What syncing knows about an account.
+@derive(Eq)
+pub struct AccountState {
+    pub request_counter: Option<u32> = Option<u32>.None
+    pub last_sync: Option<i64> = Option<i64>.None
+    pub last_error: Option<str> = Option<str>.None
+}
+
+/// What a merge did.
+@derive(Copy, Eq, Show)
+pub struct Merged {
+    /// Pulls that weren't known at all
+    pub added: u64
+    /// Live pulls that got their ids
+    pub confirmed: u64
+}
+
+/// A correction pinned to a pull by the game's id, as an import has it.
+@derive(Copy, Eq, Show)
+pub struct CorrectionById { pub pool: Pool, pub id: i64, pub place: Place, pub correction: Correction }
+
+/// Why the database couldn't be read or written.
+@derive(Eq, Show)
+pub struct StoreError { pub text: str }
+
+/// The open database. Has to be closed.
+pub struct Store { priv db: bsqlite.Database }
+
+priv fn told(e: bsqlite.Error) -> StoreError {
+    StoreError { text: match e {
+        .Busy => "it's in use by another program",
+        .Io => "the disk couldn't be read or written",
+        .Truncated | .Corrupt | .InvalidHeader => "it's damaged",
+        .Full => "the disk is full",
+        .Constraint => "a row didn't fit the ones already there",
+        _ => "$e",
+    } }
+}
+
+fn int(v: i64) -> bsqlite.OwnedVal { .Int(v) }
+fn uint(v: u32) -> bsqlite.OwnedVal { .Int(v.to_i64()) }
+fn opt_int(v: Option<i64>) -> bsqlite.OwnedVal { match v { .Some(n) => .Int(n), .None => .Null } }
+fn opt_uint(v: Option<u32>) -> bsqlite.OwnedVal { match v { .Some(n) => .Int(n.to_i64()), .None => .Null } }
+fn opt_bool(v: Option<bool>) -> bsqlite.OwnedVal { match v { .Some(b) => bsqlite.OwnedVal.bool(b), .None => .Null } }
+fn opt_text(v: Option<str>) -> bsqlite.OwnedVal { match v { .Some(t) => bsqlite.OwnedVal.text(t), .None => .Null } }
+
+fn as_u32(v: Option<i64>) -> Option<u32> {
+    let .Some(n) = v else { return .None }
+    if n < 0 || n > 4294967295 { .None } else { .Some(n.to_u32()) }
+}
+fn as_bool(v: Option<i64>) -> Option<bool> { match v { .Some(n) => .Some(n != 0), .None => .None } }
+
+fn cell_int(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<i64> {
+    let .Some(v) = rows.cell(row, column) else { return .None }
+    v.as_i64()
+}
+fn cell_text(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<str> {
+    let .Some(v) = rows.cell(row, column) else { return .None }
+    v.as_str()
+}
+
+/// Opens the database at `path`, making it if there isn't one.
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { StoreError } {
+    let db = bsqlite.Database.open_rw(path) catch { e => fail told(e) }
+    // Another copy of the app may hold the file a moment
+    db.set_busy_timeout(std.time.seconds(5))
+    Store.set_up(move db, true)?
+}
+
+/// A database that's gone once it's closed, for tests.
+pub fn Store.in_memory() -> Store needs { std.sys.Fs } fails { StoreError } {
+    let db = bsqlite.Database.open_memory_rw() catch { e => fail told(e) }
+    Store.set_up(move db, false)?
+}
+
+fn Store.set_up(move db: bsqlite.Database, wal: bool) -> Store needs { std.sys.Fs } fails { StoreError } {
+    let s = Store { db: move db }
+    if (try s.prepare(wal)) is .Err(e) {
+        s.close()
+        fail e
+    }
+    s
+}
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { db } = move s
+    bsqlite.Database.close(move db)
+}
+
+priv fn Store.prepare(mut s: Store, wal: bool) needs { std.sys.Fs } fails { StoreError } {
+    if wal { s.script("PRAGMA journal_mode = WAL")? }
+    let version = s.version()?
+    if version == 0 {
+        s.script("BEGIN; $SCHEMA $CORRECTIONS COMMIT; PRAGMA user_version = $SCHEMA_VERSION;")?
+    } else if version == 1 {
+        s.script("BEGIN; $CORRECTIONS COMMIT; PRAGMA user_version = $SCHEMA_VERSION;")?
+    } else if version != SCHEMA_VERSION {
+        // Writing to it could undo what the newer version keeps
+        fail StoreError { text: "The warp database is from a newer version of the archiver" }
+    }
+}
+
+/// Which version of the schema the file has, 0 when it's new. A pragma can only be read by stepping it.
+priv fn Store.version(mut s: Store) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    let statement = s.db.prepare("PRAGMA user_version") catch { e => fail told(e) }
+    let read = try step_int(mut statement, mut s.db)
+    match move (bsqlite.Statement.finish(move statement, mut s.db)) {
+        .Closed => {},
+        .Failed(e) => fail told(e),
+        .WrongOwner(other) => {
+            bsqlite.internal.release_statement(move other)
+            fail StoreError { text: "it couldn't be read" }
+        },
+    }
+    match read {
+        .Ok(n) => n,
+        .Err(e) => fail told(e),
+    }
+}
+
+priv fn step_int(mut statement: bsqlite.Statement, mut db: bsqlite.Database) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if statement.step(mut db)? != .Row { return 0 }
+    statement.column(0)?.as_i64() ?? 0
+}
+
+fn Store.script(mut s: Store, sql: str) needs { std.sys.Fs } fails { StoreError } {
+    let _ = s.db.exec(sql) catch { e => fail told(e) }
+}
+
+/// Runs one statement and says how many rows it changed.
+fn Store.run(mut s: Store, sql: str, params: Vec<bsqlite.OwnedVal>) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    let changed = s.db.exec_params(sql, params) catch { e => fail told(e) }
+    changed.to_u64()
+}
+
+fn Store.rows(mut s: Store, sql: str, params: Vec<bsqlite.OwnedVal>) -> bsqlite.RowSet
+    needs { std.sys.Fs } fails { StoreError } {
+    s.db.query_params(sql, params) catch { e => fail told(e) }
+}
+
+/// The first column of the first row, when it's a number.
+fn Store.first_int(mut s: Store, sql: str, params: Vec<bsqlite.OwnedVal>) -> Option<i64>
+    needs { std.sys.Fs } fails { StoreError } {
+    let rows = s.rows(sql, params)?
+    cell_int(rows, 0, 0)
+}
+
+priv fn Store.begin(mut s: Store) needs { std.sys.Fs } fails { StoreError } { s.script("BEGIN IMMEDIATE")? }
+
+/// Keeps what was done since [[Store]].begin when it all worked, and none of it otherwise.
+priv fn Store.finish<T>(mut s: Store, move done: Result<T, StoreError>) -> T needs { std.sys.Fs } fails { StoreError } {
+    match move done {
+        .Ok(value) => {
+            if (try s.script("COMMIT")) is .Err(e) {
+                s.roll_back()
+                fail e
+            }
+            move value
+        },
+        .Err(e) => {
+            s.roll_back()
+            fail e
+        },
+    }
+}
+
+priv fn Store.roll_back(mut s: Store) needs { std.sys.Fs } {
+    if s.db.is_in_transaction() { let _ = try s.script("ROLLBACK") }
+}
+
+/// Accounts with anything kept, the one with the newest pull first.
+pub fn Store.accounts(mut s: Store) -> Vec<u32> needs { std.sys.Fs } fails { StoreError } {
+    let rows = s.rows("SELECT uid FROM (SELECT uid, MAX(time) AS latest FROM pulls GROUP BY uid
+         UNION ALL SELECT uid, 0 FROM accounts UNION ALL SELECT uid, 0 FROM authkeys)
+         GROUP BY uid ORDER BY MAX(latest) DESC", [])?
+    let accounts: Vec<u32> = []
+    for i in 0..rows.len() {
+        if as_u32(cell_int(rows, i, 0)) is .Some(uid) { accounts.push(uid) }
+    }
+    accounts
+}
+
+/// The account's pulls. A pull from a warp type this version doesn't know is left out.
+pub fn Store.pulls(mut s: Store, uid: u32) -> Vec<Pull> needs { std.Log, std.sys.Fs } fails { StoreError } {
+    let rows = s.rows("SELECT id, pool, gacha_id, item_id, rarity, time, request_no, batch_index, sources, rowid
+         FROM pulls WHERE uid = ?1", [uint(uid)])?
+    let pulls: Vec<Pull> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let .Some(pool) = known_pool(rows, i, 1) else { continue }
+        pulls.push(Pull {
+            id: cell_int(rows, i, 0),
+            uid,
+            pool,
+            gacha_id: as_u32(cell_int(rows, i, 2)) ?? 0,
+            item_id: as_u32(cell_int(rows, i, 3)) ?? 0,
+            rarity: as_u32(cell_int(rows, i, 4)) ?? 0,
+            time: cell_int(rows, i, 5) ?? 0,
+            request_no: as_u32(cell_int(rows, i, 6)),
+            batch_index: as_u32(cell_int(rows, i, 7)) ?? 0,
+            sources: as_u32(cell_int(rows, i, 8)) ?? 0,
+            row: cell_int(rows, i, 9),
+        })
+    }
+    pulls
+}
+
+/// A column's pool. None, with a warning, for a warp type this version doesn't know.
+priv fn known_pool(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<Pool> needs { std.Log } {
+    let gacha_type = cell_int(rows, row, column) ?? 0
+    let pool = Pool.from_gacha_type(as_u32(.Some(gacha_type)) ?? 0)
+    if pool is .None { std.Log.warn("left out a pull from a warp type this version doesn't know", [.Int("gacha_type", gacha_type)]) }
+    pool
+}
+
+/// Ids the game's history already gave, so a sync can stop where it reaches them.
+pub fn Store.history_ids(mut s: Store, uid: u32) -> Set<i64> needs { std.sys.Fs } fails { StoreError } {
+    let rows = s.rows("SELECT id FROM pulls WHERE uid = ?1 AND id IS NOT NULL AND sources & ?2 != 0",
+        [uint(uid), uint(FROM_API)])?
+    let ids: Set<i64> = Set.new()
+    for i in 0..rows.len() {
+        if cell_int(rows, i, 0) is .Some(id) { let _ = ids.insert(id) }
+    }
+    ids
+}
+
+/// Live pulls still waiting for their ids.
+pub fn Store.unconfirmed(mut s: Store, uid: u32) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    (s.first_int("SELECT COUNT(*) FROM pulls WHERE uid = ?1 AND id IS NULL", [uint(uid)])? ?? 0).to_u64()
+}
+
+/// When the oldest live pull still waiting for its id was made.
+pub fn Store.oldest_unconfirmed(mut s: Store, uid: u32) -> Option<i64> needs { std.sys.Fs } fails { StoreError } {
+    s.first_int("SELECT MIN(time) FROM pulls WHERE uid = ?1 AND id IS NULL", [uint(uid)])?
+}
+
+/// The pools that have live pulls waiting for their ids, of those this version knows.
+pub fn Store.unconfirmed_pools(mut s: Store, uid: u32) -> Vec<Pool> needs { std.Log, std.sys.Fs } fails { StoreError } {
+    let rows = s.rows("SELECT DISTINCT pool FROM pulls WHERE uid = ?1 AND id IS NULL", [uint(uid)])?
+    let pools: Vec<Pool> = []
+    for i in 0..rows.len() {
+        if known_pool(rows, i, 0) is .Some(pool) { pools.push(pool) }
+    }
+    pools
+}
+
+/// Keeps a warp request the capture saw the account `uid` make, and says whether it was new. Seeing the
+/// same request again changes nothing. An item the game data doesn't know is kept as a 3 star until the
+/// history gives its rarity.
+pub fn Store.record_live(mut s: Store, uid: u32, request: rqa.Pull) -> bool
+    needs { std.Log, std.sys.Fs } fails { StoreError } {
+    let .Some(pool) = Pool.from_gacha_id(request.gacha_id) else { return false }
+    s.begin()?
+    let done = try s.record_live_in(uid, pool, request)
+    s.finish(move done)?
+}
+
+priv fn Store.record_live_in(mut s: Store, uid: u32, pool: Pool, request: rqa.Pull) -> bool
+    needs { std.Log, std.sys.Fs } fails { StoreError } {
+    let time = std.i64.div_floor(request.captured_at, 1_000_000_000)
+    let first_item: u32 = if request.items.is_empty() { 0 } else { request.items[0].item }
+
+    // The counter only ever goes up. A request at or below it that isn't one already kept means the
+    // counter can't be trusted: it's kept without it, rather than taken for a kept one
+    let request_no = request.request_no
+    if request_no is .Some(n) {
+        let again = s.first_int("SELECT 1 FROM pulls WHERE uid = ?1 AND request_no = ?2 AND batch_index = 0
+             AND gacha_id = ?3 AND item_id = ?4 AND ABS(time - ?5) < ?6 LIMIT 1",
+            [uint(uid), uint(n), uint(request.gacha_id), uint(first_item), int(time), int(SAME_REQUEST_WITHIN)])?
+        if again is .Some(_) { return false }
+        let counter = as_u32(s.first_int("SELECT request_counter FROM accounts WHERE uid = ?1", [uint(uid)])?)
+        // An imported CSV can have the number too, without the counter having been seen
+        let taken = s.first_int("SELECT 1 FROM pulls WHERE uid = ?1 AND request_no = ?2 LIMIT 1", [uint(uid), uint(n)])? is .Some(_)
+        let went_back = match counter { .Some(c) => n <= c, .None => false }
+        if taken || went_back {
+            std.Log.warn("the warp request counter went back, keeping the request without it", [
+                .Uint("uid", uid.to_u64()), .Uint("n", n.to_u64()), .Bool("taken", taken),
+            ])
+            request_no = .None
+        }
+    }
+    match request_no {
+        .Some(n) => {
+            let _ = s.run("INSERT INTO accounts (uid, request_counter) VALUES (?1, ?2)
+                 ON CONFLICT (uid) DO UPDATE SET request_counter = ?2", [uint(uid), uint(n)])?
+        },
+        // Without a counter, a request is known by its banner and second, as `LiveKey` tells them apart
+        .None => {
+            let seen = s.first_int("SELECT 1 FROM pulls
+                 WHERE uid = ?1 AND gacha_id = ?2 AND time = ?3 AND request_no IS NULL AND sources & ?4 != 0 LIMIT 1",
+                [uint(uid), uint(request.gacha_id), int(time), uint(FROM_LIVE)])?
+            if seen is .Some(_) { return false }
+        },
+    }
+    for i in 0..request.items.len() {
+        let item = request.items[i]
+        let _ = s.run("INSERT INTO pulls (uid, pool, gacha_id, item_id, rarity, time, request_no, batch_index, sources)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            [uint(uid), uint(pool.gacha_type()), uint(request.gacha_id), uint(item.item), uint(item.rarity ?? 3),
+             int(time), opt_uint(request_no), int(i.to_i64()), uint(FROM_LIVE)])?
+    }
+    true
+}
+
+/// Adds pulls from the game's history or a backup. Live pulls they turn out to be get their ids, pulls
+/// already kept only note the new source, and the request they were made in if that wasn't known (a CSV
+/// has it for pulls the capture saw).
+pub fn Store.merge_history(mut s: Store, uid: u32, pulls: [Pull], from_source: u32) -> Merged
+    needs { std.Log, std.sys.Fs } fails { StoreError } {
+    s.begin()?
+    let done = try s.merge_history_in(uid, pulls, from_source)
+    s.finish(move done)?
+}
+
+priv fn Store.merge_history_in(mut s: Store, uid: u32, pulls: [Pull], from_source: u32) -> Merged
+    needs { std.Log, std.sys.Fs } fails { StoreError } {
+    let fresh: Vec<Pull> = []
+    for pull in pulls {
+        let .Some(id) = pull.id else { continue }
+        // Another account's pull, from a backup profile or history that isn't this account's
+        if !owns(uid, id) { continue }
+        let updated = s.run("UPDATE pulls SET sources = sources | ?3 WHERE uid = ?1 AND id = ?2",
+            [uint(uid), int(id), uint(from_source)])?
+        if updated == 0 { fresh.push(pull) }
+    }
+
+    let (confirmed, rest) = s.confirm_live(uid, fresh, from_source)?
+    let added: u64 = 0
+    for pull in rest {
+        added += s.run("INSERT OR IGNORE INTO pulls (uid, id, pool, gacha_id, item_id, rarity, time, sources)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            [uint(uid), opt_int(pull.id), uint(pull.pool.gacha_type()), uint(pull.gacha_id), uint(pull.item_id),
+             uint(pull.rarity), int(pull.time), uint(from_source)])?
+    }
+
+    // A number another pull has already can't be this one's, it's left out
+    for pull in pulls {
+        let .Some(id) = pull.id else { continue }
+        let .Some(n) = pull.request_no else { continue }
+        let _ = s.run("UPDATE OR IGNORE pulls SET request_no = ?3, batch_index = ?4
+             WHERE uid = ?1 AND id = ?2 AND request_no IS NULL",
+            [uint(uid), int(id), uint(n), uint(pull.batch_index)])?
+    }
+    s.number_batches(uid)?
+    Merged { added, confirmed }
+}
+
+/// Numbers the pulls of each request by their ids, where the capture didn't: neither the game's history
+/// nor a backup says where a pull came in its request. All of the account's pulls are looked at, since a
+/// request can be split over two imports, and earlier versions left them at 0.
+priv fn Store.number_batches(mut s: Store, uid: u32) needs { std.Log, std.sys.Fs } fails { StoreError } {
+    let pulls = s.pulls(uid)?
+    for group in group_requests(pulls) {
+        for index in 0..group.len() {
+            let pull = pulls[group[index]]
+            if pull.request_no is .None && pull.batch_index.to_u64() != index {
+                let _ = s.run("UPDATE pulls SET batch_index = ?2 WHERE rowid = ?1", [opt_int(pull.row), int(index.to_i64())])?
+            }
+        }
+    }
+}
+
+/// Gives live pulls that `fresh` history pulls turn out to be their ids. Returns how many live pulls were
+/// confirmed, and the pulls left over.
+priv fn Store.confirm_live(mut s: Store, uid: u32, fresh: [Pull], from_source: u32) -> (u64, Vec<Pull>)
+    needs { std.sys.Fs } fails { StoreError } {
+    if fresh.is_empty() { return (0, []) }
+    // Live pulls without an id, in the order they were made: by counter, those without one last
+    let rows = s.rows("SELECT rowid, gacha_id, item_id, time, request_no FROM pulls WHERE uid = ?1 AND id IS NULL
+         ORDER BY request_no IS NULL, request_no, time, batch_index", [uint(uid)])?
+    let live: Vec<LiveRow> = [LiveRow {
+        rowid: cell_int(rows, i, 0) ?? 0,
+        gacha_id: as_u32(cell_int(rows, i, 1)) ?? 0,
+        item_id: as_u32(cell_int(rows, i, 2)) ?? 0,
+        time: cell_int(rows, i, 3) ?? 0,
+        request_no: as_u32(cell_int(rows, i, 4)),
+    } for i in 0..rows.len()]
+
+    let pairs = confirm(live, fresh)
+    let used: Set<u64> = Set.new()
+    for (l, h) in pairs {
+        let pull = fresh[h]
+        let _ = s.run("UPDATE pulls SET id = ?2, time = ?3, rarity = ?4, sources = sources | ?5 WHERE rowid = ?1",
+            [int(live[l].rowid), opt_int(pull.id), int(pull.time), uint(pull.rarity), uint(from_source)])?
+        let _ = used.insert(h)
+    }
+    (pairs.len(), [fresh[i] for i in 0..fresh.len() if !used.contains(i)])
+}
+
+pub fn Store.set_authkey(mut s: Store, uid: u32, key: HistoryKey, origin: KeyOrigin, obtained_at: i64)
+    needs { std.sys.Fs } fails { StoreError } {
+    let _ = s.run("INSERT OR REPLACE INTO authkeys (uid, authkey, game_biz, origin, obtained_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        [uint(uid), bsqlite.OwnedVal.text(key.authkey), bsqlite.OwnedVal.text(key.game_biz()),
+         bsqlite.OwnedVal.text(origin.text()), int(obtained_at)])?
+}
+
+pub fn Store.authkey(mut s: Store, uid: u32) -> Option<StoredKey> needs { std.sys.Fs } fails { StoreError } {
+    let rows = s.rows("SELECT authkey, game_biz, origin, obtained_at FROM authkeys WHERE uid = ?1", [uint(uid)])?
+    if rows.is_empty() { return .None }
+    let named = cell_text(rows, 0, 2) ?? ""
+    let origin: KeyOrigin = match named {
+        "capture" => .Capture,
+        "cache" => .Cache,
+        "link" => .Link,
+        _ => fail StoreError { text: "no authkey origin is called \"$named\"" },
+    }
+    .Some(StoredKey {
+        key: HistoryKey { authkey: cell_text(rows, 0, 0) ?? "", mainland: (cell_text(rows, 0, 1) ?? "") == "hkrpg_cn" },
+        origin,
+        obtained_at: cell_int(rows, 0, 3) ?? 0,
+    })
+}
+
+/// Forgets the account's key once it's no use, rather than keep a secret on disk for nothing.
+pub fn Store.delete_authkey(mut s: Store, uid: u32) needs { std.sys.Fs } fails { StoreError } {
+    let _ = s.run("DELETE FROM authkeys WHERE uid = ?1", [uint(uid)])?
+}
+
+/// Drops the account's live pulls in `pools` that were made before `before` (on the clock that saw them)
+/// and still have no id. A sync after that has the history of then, so the pull is in it and wasn't
+/// recognized (with the clock far off, say): it's been kept from the history already, and would otherwise
+/// count twice. Returns how many were dropped.
+///
+/// A correction after a dropped pull moves to the pull before it, so the pity set there still holds. One
+/// at a dropped pull goes with it.
+pub fn Store.drop_stale_live(mut s: Store, uid: u32, pools: [Pool], before: i64) -> u64
+    needs { std.sys.Fs } fails { StoreError } {
+    s.begin()?
+    let done = try s.drop_stale_live_in(uid, pools, before)
+    s.finish(move done)?
+}
+
+priv fn Store.drop_stale_live_in(mut s: Store, uid: u32, pools: [Pool], before: i64) -> u64
+    needs { std.sys.Fs } fails { StoreError } {
+    let dropped: u64 = 0
+    for p in pools {
+        let pool = p.gacha_type()
+        let stale = s.rows("SELECT rowid, time FROM pulls
+             WHERE uid = ?1 AND pool = ?2 AND id IS NULL AND time < ?3 ORDER BY time, rowid",
+            [uint(uid), uint(pool), int(before)])?
+        for i in 0..stale.len() {
+            let row = cell_int(stale, i, 0) ?? 0
+            let time = cell_int(stale, i, 1) ?? 0
+            let _ = s.run("DELETE FROM pulls WHERE rowid = ?1", [int(row)])?
+            let _ = s.run("DELETE FROM corrections WHERE uid = ?1 AND pool = ?2 AND anchor = ?3 AND place = 'at'",
+                [uint(uid), uint(pool), int(row)])?
+            let earlier = s.first_int("SELECT rowid FROM pulls
+                 WHERE uid = ?1 AND pool = ?2 AND (time < ?3 OR (time = ?3 AND rowid < ?4))
+                 ORDER BY time DESC, rowid DESC LIMIT 1", [uint(uid), uint(pool), int(time), int(row)])? ?? POOL_START
+            // One already there is the user's own, and newer
+            let _ = s.run("UPDATE OR IGNORE corrections SET anchor = ?4
+                 WHERE uid = ?1 AND pool = ?2 AND anchor = ?3 AND place = 'after'",
+                [uint(uid), uint(pool), int(row), int(earlier)])?
+            let _ = s.run("DELETE FROM corrections WHERE uid = ?1 AND pool = ?2 AND anchor = ?3",
+                [uint(uid), uint(pool), int(row)])?
+        }
+        dropped += stale.len()
+    }
+    dropped
+}
+
+/// The account's corrections, by pool.
+pub fn Store.corrections(mut s: Store, uid: u32) -> Map<Pool, Map<(i64, Place), Correction>>
+    needs { std.Log, std.sys.Fs } fails { StoreError } {
+    let rows = s.rows("SELECT pool, anchor, place, pity5, pity4, guarantee5, guarantee4, outcome
+         FROM corrections WHERE uid = ?1", [uint(uid)])?
+    let all: Map<Pool, Map<(i64, Place), Correction>> = Map.new()
+    for i in 0..rows.len() {
+        let .Some(pool) = known_pool(rows, i, 0) else { continue }
+        let place: Place = if (cell_text(rows, i, 2) ?? "") == "at" { .At } else { .After }
+        let outcome: Option<Outcome> = match cell_text(rows, i, 7) ?? "" {
+            "won" => .Some(.Won),
+            "lost" => .Some(.Lost),
+            "guaranteed" => .Some(.Guaranteed),
+            _ => .None,
+        }
+        let its: Map<(i64, Place), Correction> = all.get_cloned(pool) ?? Map.new()
+        its.insert((cell_int(rows, i, 1) ?? 0, place), Correction {
+            pity5: as_u32(cell_int(rows, i, 3)),
+            pity4: as_u32(cell_int(rows, i, 4)),
+            guarantee5: as_bool(cell_int(rows, i, 5)),
+            guarantee4: as_bool(cell_int(rows, i, 6)),
+            outcome,
+        })
+        all.insert(pool, its)
+    }
+    all
+}
+
+priv fn place_text(place: Place) -> str { match place { .At => "at", .After => "after" } }
+
+priv fn outcome_text(outcome: Option<Outcome>) -> Option<str> {
+    match outcome {
+        .Some(.Won) => .Some("won"),
+        .Some(.Lost) => .Some("lost"),
+        .Some(.Guaranteed) => .Some("guaranteed"),
+        _ => .None,
+    }
+}
+
+priv fn correction_values(uid: u32, pool: Pool, anchor: i64, place: Place, c: Correction) -> Vec<bsqlite.OwnedVal> {
+    [uint(uid), uint(pool.gacha_type()), int(anchor), bsqlite.OwnedVal.text(place_text(place)), opt_uint(c.pity5),
+     opt_uint(c.pity4), opt_bool(c.guarantee5), opt_bool(c.guarantee4), opt_text(outcome_text(c.outcome))]
+}
+
+/// Keeps a correction pinned to the pull in row `anchor` ([[POOL_START]] for before the first), in place
+/// of any there. An empty one removes it.
+pub fn Store.set_correction(mut s: Store, uid: u32, pool: Pool, anchor: i64, place: Place, correction: Correction)
+    needs { std.sys.Fs } fails { StoreError } {
+    if correction.is_empty() {
+        let _ = s.run("DELETE FROM corrections WHERE uid = ?1 AND pool = ?2 AND anchor = ?3 AND place = ?4",
+            [uint(uid), uint(pool.gacha_type()), int(anchor), bsqlite.OwnedVal.text(place_text(place))])?
+        return
+    }
+    let _ = s.run("INSERT OR REPLACE INTO corrections (uid, pool, anchor, place, pity5, pity4, guarantee5, guarantee4, outcome)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", correction_values(uid, pool, anchor, place, correction))?
+}
+
+/// Keeps corrections pinned to pulls by the game's id, as an import has them. A pull that isn't kept is
+/// passed over, and one the user corrected already keeps the user's. Returns how many were kept.
+pub fn Store.add_corrections_by_id(mut s: Store, uid: u32, corrections: [CorrectionById]) -> u64
+    needs { std.sys.Fs } fails { StoreError } {
+    s.begin()?
+    let done = try s.add_corrections_in(uid, corrections)
+    s.finish(move done)?
+}
+
+priv fn Store.add_corrections_in(mut s: Store, uid: u32, corrections: [CorrectionById]) -> u64
+    needs { std.sys.Fs } fails { StoreError } {
+    let kept: u64 = 0
+    for c in corrections {
+        let .Some(anchor) = s.first_int("SELECT rowid FROM pulls WHERE uid = ?1 AND id = ?2", [uint(uid), int(c.id)])? else { continue }
+        kept += s.run("INSERT OR IGNORE INTO corrections (uid, pool, anchor, place, pity5, pity4, guarantee5, guarantee4, outcome)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", correction_values(uid, c.pool, anchor, c.place, c.correction))?
+    }
+    kept
+}
+
+pub fn Store.account(mut s: Store, uid: u32) -> AccountState needs { std.sys.Fs } fails { StoreError } {
+    let rows = s.rows("SELECT request_counter, last_sync, last_error FROM accounts WHERE uid = ?1", [uint(uid)])?
+    AccountState {
+        request_counter: as_u32(cell_int(rows, 0, 0)),
+        last_sync: cell_int(rows, 0, 1),
+        last_error: cell_text(rows, 0, 2),
+    }
+}
+
+pub fn Store.set_synced(mut s: Store, uid: u32, at: i64, error: Option<str>) needs { std.sys.Fs } fails { StoreError } {
+    let when: Option<i64> = if error is .None { .Some(at) } else { .None }
+    let _ = s.run("INSERT INTO accounts (uid, last_sync, last_error) VALUES (?1, ?2, ?3)
+         ON CONFLICT (uid) DO UPDATE SET last_sync = COALESCE(?2, last_sync), last_error = ?3",
+        [uint(uid), opt_int(when), opt_text(error)])?
+}
+
+/// Keeps what banners feature. A banner's list from the game replaces one pieced together.
+pub fn Store.save_banners(mut s: Store, banners: [rqa.Banner]) needs { std.sys.Fs } fails { StoreError } {
+    s.write_banners(banners, "")?
+}
+
+/// Adds banners from a list made elsewhere ([[baked_banners]]). They don't replace what the game
+/// described, only banners pieced together from outcomes, keeping what those give on a lost 50/50.
+pub fn Store.add_known_banners(mut s: Store, banners: [rqa.Banner]) needs { std.sys.Fs } fails { StoreError } {
+    s.write_banners(banners, " WHERE begin IS NULL")?
+}
+
+priv fn Store.write_banners(mut s: Store, banners: [rqa.Banner], only: str) needs { std.sys.Fs } fails { StoreError } {
+    s.begin()?
+    let done = try s.write_banners_in(banners, only)
+    s.finish(move done)?
+}
+
+priv fn Store.write_banners_in(mut s: Store, banners: [rqa.Banner], only: str) needs { std.sys.Fs } fails { StoreError } {
+    for b in banners {
+        // An end of 0 for one that doesn't
+        let _ = s.run("INSERT INTO banners (gacha_id, rate_up, begin, end) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (gacha_id) DO UPDATE SET rate_up = ?2, begin = ?3, end = ?4$only",
+            [uint(b.gacha_id), bsqlite.OwnedVal.text(id_list(b.rate_up)), int(b.begin), int(b.end ?? 0)])?
+    }
+}
+
+/// Item ids as the database keeps them: a JSON array.
+priv fn id_list(ids: [u32]) -> str {
+    let out = "["
+    for i in 0..ids.len() {
+        if i > 0 { out.push(",") }
+        out.push("${ids[i]}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn read_id_list(text: str) -> Vec<u32> { std.json.decode<Vec<u32>>(text) catch { _ => [] } }
+
+/// Two lists as one, sorted and without repeats.
+fn joined(a: [u32], b: [u32]) -> Vec<u32> {
+    let all = a.to_vec()
+    for id in b { all.push(id) }
+    all.sort()
+    all.dedup()
+    all
+}
+
+/// Adds what outcomes in a backup tell about banners. A banner the game described keeps its own list of
+/// what it features, but learns what it gives on a lost 50/50.
+pub fn Store.add_rate_ups(mut s: Store, rate_ups: Map<u32, Featured>) needs { std.sys.Fs } fails { StoreError } {
+    let known = s.rate_ups()?
+    s.begin()?
+    let done = try s.add_rate_ups_in(rate_ups, known)
+    s.finish(move done)?
+}
+
+priv fn Store.add_rate_ups_in(mut s: Store, rate_ups: Map<u32, Featured>, known: Map<u32, Featured>)
+    needs { std.sys.Fs } fails { StoreError } {
+    for (gacha_id, learned) in rate_ups.entries() {
+        let before = known.get_cloned(gacha_id) ?? Featured { items: [], off: [] }
+        let _ = s.run("INSERT INTO banners (gacha_id, rate_up, off) VALUES (?1, ?2, ?3)
+             ON CONFLICT (gacha_id) DO UPDATE SET off = ?3, rate_up = CASE WHEN begin IS NULL THEN ?2 ELSE rate_up END",
+            [uint(gacha_id), bsqlite.OwnedVal.text(id_list(joined(before.items, learned.items))),
+             bsqlite.OwnedVal.text(id_list(joined(before.off, learned.off)))])?
+    }
+}
+
+/// Banners the game or the baked list described that began by `now`, ended or not.
+pub fn Store.begun_banners(mut s: Store, now: i64) -> Vec<rqa.Banner> needs { std.sys.Fs } fails { StoreError } {
+    let rows = s.rows("SELECT gacha_id, rate_up, begin, end FROM banners
+         WHERE begin IS NOT NULL AND begin <= ?1 ORDER BY gacha_id", [int(now)])?
+    let banners: Vec<rqa.Banner> = []
+    for i in 0..rows.len() {
+        let end = cell_int(rows, i, 3) ?? 0
+        banners.push(rqa.Banner {
+            gacha_id: as_u32(cell_int(rows, i, 0)) ?? 0,
+            rate_up: read_id_list(cell_text(rows, i, 1) ?? ""),
+            begin: cell_int(rows, i, 2) ?? 0,
+            end: if end == 0 { .None } else { .Some(end) },
+        })
+    }
+    banners
+}
+
+pub fn Store.rate_ups(mut s: Store) -> Map<u32, Featured> needs { std.sys.Fs } fails { StoreError } {
+    let rows = s.rows("SELECT gacha_id, rate_up, off FROM banners", [])?
+    let all: Map<u32, Featured> = Map.new()
+    for i in 0..rows.len() {
+        all.insert(as_u32(cell_int(rows, i, 0)) ?? 0, Featured {
+            items: joined(read_id_list(cell_text(rows, i, 1) ?? ""), []),
+            off: joined(read_id_list(cell_text(rows, i, 2) ?? ""), []),
+        })
+    }
+    all
+}

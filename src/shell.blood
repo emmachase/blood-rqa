@@ -1,0 +1,256 @@
+/// What the program asks of Windows itself. The crash log is native/crash.c.
+namespace rqa
+
+shareable extern service Shell {
+    fn full_path(@ptr path: [u16], size: u32, @ptr mut into: [u16], name: u64) -> u32 = "GetFullPathNameW"
+    fn execute(info: u64) -> i32 = "ShellExecuteExW"
+    fn set_variable(@ptr name: [u16], @ptr value: [u16]) -> i32 = "SetEnvironmentVariableW"
+    fn start(
+        @ptr program: [u16], @ptr mut line: [u16], process: u64, thread: u64, inherit: i32, flags: u32, variables: u64,
+        folder: u64, startup: u64, started: u64,
+    ) -> i32 = "CreateProcessW"
+    fn save_name(info: u64) -> i32 = "GetSaveFileNameW"
+
+    fn console() -> u64 = "GetConsoleWindow"
+    fn attach_console(process: u32) -> i32 = "AttachConsole"
+    fn new_console() -> i32 = "AllocConsole"
+    fn free_console() -> i32 = "FreeConsole"
+    fn window(of: u64, which: u32) -> u64 = "GetWindow"
+    fn standard(which: u32) -> u64 = "GetStdHandle"
+    fn set_standard(which: u32, handle: u64) -> i32 = "SetStdHandle"
+    fn kind(handle: u64) -> u32 = "GetFileType"
+    fn open(@ptr name: [u16], access: u32, sharing: u32, security: u64, how: u32, flags: u32, like: u64) -> u64 = "CreateFileW"
+
+    fn crash_note(line: [u8]) = "rqa_crash_note"
+    fn crash_arm() = "rqa_crash_arm"
+    fn crash_disarm() = "rqa_crash_disarm"
+}
+
+/// The most UTF-16 units a path or command line has in Windows.
+priv const LONGEST_PATH: u64 = 32768
+
+/// Why Windows didn't do what it was asked.
+@derive(Eq, Show)
+pub struct ShellError { pub text: str }
+
+/// What Windows last said went wrong.
+priv fn last_error() -> ShellError needs { Kernel } {
+    let text = windows_error(Kernel.last_error())
+    ShellError { text: if text.ends_with(".") { text[0..text.len() - 1].clone() } else { text } }
+}
+
+/// Where this program is.
+pub fn exe_path() -> Option<str> needs { std.os.Libc } {
+    let path: Option<str> = try std.os.self_path()
+    path
+}
+
+/// A path taken from the working directory.
+pub fn full_path(path: str) -> str needs { Shell } {
+    let into: Vec<u16> = Vec.filled(LONGEST_PATH, 0u16)
+    let length = Shell.full_path(wide(path), LONGEST_PATH.to_u32(), mut into, 0).to_u64()
+    if length == 0 || length >= LONGEST_PATH { return path.clone() }
+    std.utf16.utf16_to_utf8_lossy(into[0..length])
+}
+
+/// Suggests a name that isn't taken over, keeps the working directory, and only takes folders that exist.
+priv const SAVE_OPTIONS: u32 = 0x0008_080E
+
+/// Asks where to save a file, in the window `owner`, or none for 0.
+pub fn ask_where_to_save(title: str, name: str, kind: str, extension: str, owner: u64) -> Option<str> needs { Shell, Kernel, std.Unsafe } {
+    let .Some(m) = Memory.new(LONGEST_PATH * 2 + 65536) else { return .None }
+    defer m.free()
+    // What it's called and what it matches, each with a zero at its end and one more after
+    let filter = m.set_wide(1024, kind)
+    let _ = m.set_wide(1024 + wide(kind).len() * 2, "*.$extension")
+    // OPENFILENAMEW
+    m.set(0, 152u32)
+    m.set(8, owner)
+    m.set(24, filter)
+    m.set(44, 1u32)
+    m.set(48, m.set_wide(65536, name))
+    m.set(56, LONGEST_PATH.to_u32())
+    m.set(88, m.set_wide(8192, title))
+    m.set(96, SAVE_OPTIONS)
+    m.set(104, m.set_wide(16384, extension))
+    if Shell.save_name(m.at) == 0 { return .None }
+    .Some(m.wide_at(65536, LONGEST_PATH))
+}
+
+/// The argument that tells an instance it was started for administrator rights.
+priv const ELEVATED: str = "--elevated"
+
+priv const OWNER: u32 = 4
+priv const SHOW: u32 = 1
+/// Gives its process, and doesn't make a console for it
+priv const ELEVATE_OPTIONS: u32 = 0x8040
+
+/// Starts the program again with administrator rights and the same arguments. This one goes on, for the
+/// caller to end.
+pub fn restart_as_admin() needs { Shell, Kernel, std.Unsafe, std.os.Libc, std.sys.Env } fails { ShellError } {
+    // First, as `--ui` takes everything after it
+    let arguments: Vec<str> = [ELEVATED.clone()]
+    for a in std.os.args() { if a != ELEVATED { arguments.push(a.clone()) } }
+    let line = command_line(arguments)
+    let .Some(exe) = exe_path() else { fail ShellError { text: "couldn't find where the archiver is" } }
+    if line.len() > LONGEST_PATH || exe.len() > LONGEST_PATH { fail ShellError { text: "the command line is too long" } }
+    let .Some(m) = Memory.new(4096 + LONGEST_PATH * 4 + 16) else { fail ShellError { text: "there's not enough memory" } }
+    defer m.free()
+    let console = Shell.console()
+    let owner = if console == 0 { 0 } else { Shell.window(console, OWNER) }
+    // SHELLEXECUTEINFOW
+    m.set(0, 112u32)
+    m.set(4, ELEVATE_OPTIONS)
+    m.set(8, if owner == 0 { console } else { owner })
+    m.set(16, m.set_wide(1024, "runas"))
+    m.set(24, m.set_wide(4096, exe))
+    m.set(32, m.set_wide(4096 + LONGEST_PATH * 2 + 8, line))
+    m.set(48, SHOW)
+    if Shell.execute(m.at) == 0 { fail last_error() }
+    let process: u64 = m.get(104)
+    if process != 0 { let _ = Kernel.close(process) }
+}
+
+/// Starts the program again with the same arguments, after an update. This one goes on.
+///
+/// The new one doesn't look for updates: a release that isn't the version it's tagged as would otherwise
+/// update over and over.
+pub fn restart_updated() needs { Shell, Kernel, std.Unsafe, std.os.Libc, std.sys.Env } fails { ShellError } {
+    let _ = Shell.set_variable(wide("NO_SELF_UPDATE"), wide("1"))
+    restart()?
+}
+
+/// Starts the program again with the same arguments. This one goes on.
+pub fn restart() needs { Shell, Kernel, std.Unsafe, std.os.Libc, std.sys.Env } fails { ShellError } {
+    let .Some(exe) = exe_path() else { fail ShellError { text: "couldn't find where the archiver is" } }
+    let line = wide("${command_line([exe.clone()])} ${command_line(std.os.args())}")
+    if line.len() > LONGEST_PATH { fail ShellError { text: "the command line is too long" } }
+    let .Some(m) = Memory.new(256) else { fail ShellError { text: "there's not enough memory" } }
+    defer m.free()
+    // STARTUPINFOW, and PROCESS_INFORMATION after it: the process and its thread
+    m.set(0, 104u32)
+    if Shell.start(wide(exe), mut line, 0, 0, 1, 0, 0, 0, m.at, m.at + 128) == 0 { fail last_error() }
+    let _ = Kernel.close(m.get(128))
+    let _ = Kernel.close(m.get(136))
+}
+
+priv const PARENT: u32 = 0xFFFF_FFFF
+priv const ACCESS_DENIED: u32 = 5
+priv const READ_AND_WRITE: u32 = 0xC000_0000
+priv const SHARED: u32 = 3
+priv const EXISTING: u32 = 3
+priv const NO_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// A windowed program has no console of its own. This takes the one it was started from, if there is one,
+/// and says whether there was.
+pub fn attach_console() -> bool needs { Shell, Kernel } {
+    if Shell.console() != 0 { return true }
+    // Already having one that has no window is refused
+    if Shell.attach_console(PARENT) == 0 { return Kernel.last_error() == ACCESS_DENIED }
+    use_console()
+    true
+}
+
+pub fn open_console() needs { Shell } { if Shell.new_console() != 0 { use_console() } }
+
+pub fn leave_console() needs { Shell } { let _ = Shell.free_console() }
+
+/// Points stdin, stdout and stderr at the console, those that weren't already sent somewhere.
+priv fn use_console() needs { Shell } {
+    for (which, name) in [(0xFFFF_FFF6u32, "CONIN$"), (0xFFFF_FFF5u32, "CONOUT$"), (0xFFFF_FFF4u32, "CONOUT$")] {
+        let now = Shell.standard(which)
+        // 0 is none, 2 a console
+        let kind = if now == 0 || now == NO_HANDLE { 0 } else { Shell.kind(now) }
+        if kind != 0 && kind != 2 { continue }
+        let console = Shell.open(wide(name), READ_AND_WRITE, SHARED, 0, EXISTING, 0, 0)
+        if console != NO_HANDLE { let _ = Shell.set_standard(which, console) }
+    }
+}
+
+/// Explains why administrator rights are needed and offers to start the program again with them.
+pub fn prompt_for_admin() needs { Shell, Kernel, std.Log, std.Unsafe, std.os.Libc, std.sys.Env, std.sys.Stdio } {
+    let rule = "==========================================================================================================="
+    say("\n$rule\n                          Administrator rights are needed to capture packets\n$rule\n\n")
+    say("Without Npcap, the archiver captures with Windows's own pktmon, which only works for administrators.\n\n")
+    say("If you'd rather not, install Npcap from https://npcap.com and start the archiver again.\n\n")
+    if !confirm("Restart as administrator? (Y/n): ") { return }
+    restart_as_admin() catch { e => std.Log.error("couldn't restart as administrator: ${e.text}") }
+}
+
+/// Writes to the console, which may not be there.
+pub fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text)) }
+
+/// Asks on the console. Enter means yes, no answer at all means no.
+pub fn confirm(question: str) -> bool needs { std.sys.Stdio } {
+    say(question)
+    let line = std.bytes.Bytes.new()
+    while !ends_line(line.view_of()) {
+        let got = std.sys.Stdio.read_in_max(mut line, 256) catch { _ => return false }
+        if got == 0 {
+            if line.is_empty() { return false }
+            break
+        }
+    }
+    let answer = std.text.ascii_lower_str(line.into_str_lossy().trim().clone())
+    answer.is_empty() || answer.starts_with("y")
+}
+
+priv fn ends_line(said: [u8]) -> bool {
+    for b in said { if b == '\n' { return true } }
+    false
+}
+
+/// Joins arguments into a command line that Windows splits back into the same arguments.
+pub fn command_line(arguments: [str]) -> str {
+    let line = std.bytes.Bytes.new()
+    for i in 0..arguments.len {
+        if i > 0 { line.push_byte(' ') }
+        quote_argument(arguments[i], mut line)
+    }
+    line.into_str_lossy()
+}
+
+/// Quotes an argument if it needs it. Backslashes only escape when they come right before a quote, so
+/// only those, and the ones before the closing quote, are doubled.
+priv fn quote_argument(argument: str, mut line: std.bytes.Bytes) {
+    let bytes = std.bytes.of_str(argument)
+    let plain = !argument.is_empty()
+    for b in bytes { if b == ' ' || b == '\t' || b == '\n' || b == 11 || b == '"' { plain = false } }
+    if plain {
+        line.push_bytes(bytes)
+        return
+    }
+    line.push_byte('"')
+    let slashes: u64 = 0
+    for b in bytes {
+        if b == '\\' {
+            slashes += 1
+            continue
+        }
+        let written = if b == '"' { slashes * 2 + 1 } else { slashes }
+        for _ in 0..written { line.push_byte('\\') }
+        line.push_byte(b)
+        slashes = 0
+    }
+    for _ in 0..slashes * 2 { line.push_byte('\\') }
+    line.push_byte('"')
+}
+
+test "arguments are quoted the way Windows reads them" {
+    assert command_line(["--etl", "capture.etl", "-v"]) == "--etl capture.etl -v"
+    assert command_line(["--log-path", "C:\\My Logs\\log.json"]) == "--log-path \"C:\\My Logs\\log.json\""
+    assert command_line([""]) == "\"\""
+    // Backslashes are doubled only where they end up before a quote
+    assert command_line(["C:\\My Folder\\"]) == "\"C:\\My Folder\\\\\""
+    assert command_line(["a\\\\b"]) == "a\\\\b"
+    assert command_line(["say \"hi\""]) == "\"say \\\"hi\\\"\""
+    assert command_line(["a\\\"b"]) == "\"a\\\\\\\"b\""
+}
+
+test "a path is taken from the working directory" {
+    provide { Shell } {
+        assert full_path("C:\\a\\..\\b") == "C:\\b"
+        let here = full_path("x.txt")
+        assert here.len() > 6 && here.ends_with("\\x.txt")
+    }
+}

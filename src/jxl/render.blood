@@ -1,0 +1,375 @@
+/// From a frame's values to what's shown: the smoothing filters, patches copied from another
+/// frame, and the colors.
+namespace rqa.jxl
+
+/// Room on each side of a row, and rows above and below, that the filters read past the edge
+priv const SIDE: u64 = 8
+priv const ROWS: u64 = 4
+/// Rows a thread takes at a time
+priv const STRIP: u64 = 64
+
+/// Three planes of colors, a row of each in turn.
+pub struct Field {
+    w: u64
+    h: u64
+    /// From a row of one color to the next color's
+    step: u64
+    px: Vec<f32>
+}
+
+pub fn Field.new(w: u64, h: u64) -> Field {
+    let step = (w + 7) / 8 * 8 + 2 * SIDE + 8
+    Field { w, h, step, px: Vec.filled(step * 3 * (h + 2 * ROWS), 0.0f32) }
+}
+
+@inline
+pub fn Field.at(f: Field, color: u64, y: u64) -> u64 { ((y + ROWS) * 3 + color) * f.step + SIDE }
+
+/// Where `x` lands when the picture is mirrored at its edges.
+priv fn mirror(x: i64, size: u64) -> u64 {
+    let n = size.to_i64()
+    let v = x
+    while v < 0 || v >= n { v = if v < 0 { 0 - v - 1 } else { 2 * n - 1 - v } }
+    v.to_u64()
+}
+
+/// Fills what's past the edges with the picture mirrored.
+priv fn Field.mirror_edges(mut f: Field) {
+    for y in 0..f.h { for c in 0..3u64 {
+        let row = f.at(c, y)
+        for i in 0..SIDE {
+            f.px[row - 1 - i] = f.px[row + mirror(-1 - i.to_i64(), f.w)]
+            f.px[row + f.w + i] = f.px[row + mirror((f.w + i).to_i64(), f.w)]
+        }
+    } }
+    let band = f.step * 3
+    for i in 0..ROWS {
+        let above = mirror(-1 - i.to_i64(), f.h) + ROWS
+        let below = mirror((f.h + i).to_i64(), f.h) + ROWS
+        for k in 0..band {
+            f.px[(ROWS - 1 - i) * band + k] = f.px[above * band + k]
+            f.px[(ROWS + f.h + i) * band + k] = f.px[below * band + k]
+        }
+    }
+}
+
+/// The same size, for a filter to write to.
+priv fn Field.alike(f: Field) -> Field { Field { w: f.w, h: f.h, step: f.step, px: Vec.filled(f.px.len(), 0.0f32) } }
+
+// ---- the filters --------------------------------------------------------------------------------
+
+/// Runs the filters a frame asks for. `sigma` is how strongly each block is smoothed, `across` of
+/// them to a row, or nothing when it's the same everywhere.
+pub fn Field.smooth(mut f: Field, head: FrameHeader, sigma: Vec<f32>, across: u64) needs { std.tasks.Tasks } {
+    let rounds = head.edges.rounds
+    if head.blur is .None && rounds == 0 { return }
+    let spare = f.alike()
+    f.mirror_edges()
+    if head.blur is .Some(w) {
+        blur(f, w, mut spare)
+        std.mem.swap(mut f, mut spare)
+        f.mirror_edges()
+    }
+    for round in 0..3u32 {
+        // The first is only for three rounds, the last for two or more
+        if rounds == 0 || round == 0 && rounds < 3 || round == 2 && rounds < 2 { continue }
+        keep_edges(f, head.edges, round, sigma, across, mut spare)
+        std.mem.swap(mut f, mut spare)
+        f.mirror_edges()
+    }
+}
+
+priv fn blur(from: Field, w: [f32; 6], mut to: Field) needs { std.tasks.Tasks } {
+    let band = from.step * 3
+    std.tasks.par_for_chunks_mut(mut to.px[ROWS * band..(ROWS + from.h) * band], band * STRIP, |i: u64, mut out: [f32]| {
+        for y in 0..out.len() / band { for c in 0..3u64 {
+            blur_row(from.px, from.at(c, i * STRIP + y), band, w[c * 2], w[c * 2 + 1], mut out, (y * 3 + c) * from.step + SIDE, from.w)
+        } }
+    })
+}
+
+@inline(always)
+priv fn load(px: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(px, at) }
+
+priv fn blur_row(px: [f32], from: u64, band: u64, side: f32, corner: f32, mut out: [f32], to: u64, w: u64) {
+    let whole = std.simd.f32x8.splat(1.0 / (1.0 + 4.0 * side + 4.0 * corner))
+    let x: u64 = 0
+    while x < w {
+        let i = from + x
+        let sides = load(px, i - 1) + load(px, i + 1) + load(px, i - band) + load(px, i + band)
+        let corners = load(px, i - band - 1) + load(px, i - band + 1) + load(px, i + band - 1) + load(px, i + band + 1)
+        let v = load(px, i) + sides * std.simd.f32x8.splat(side) + corners * std.simd.f32x8.splat(corner)
+        std.simd.f32x8.store_slice(v * whole, mut out, to + x)
+        x += 8
+    }
+}
+
+/// Averages each pixel with those around it, less the more their surroundings differ.
+priv fn keep_edges(from: Field, e: EdgeFilter, round: u32, sigma: Vec<f32>, across: u64, mut to: Field) needs { std.tasks.Tasks } {
+    let band = from.step * 3
+    std.tasks.par_for_chunks_mut(mut to.px[ROWS * band..(ROWS + from.h) * band], band * STRIP, |i: u64, mut out: [f32]| {
+        for y in 0..out.len() / band { keep_edges_row(from, e, round, sigma, across, i * STRIP + y, mut out, y * band + SIDE) }
+    })
+}
+
+/// How much the plus of pixels at `i` differs from the one `by` away.
+@inline(always) @overflow(wrap)
+priv fn plus_gap(px: [f32], i: u64, by: u64, band: u64) -> simd<f32, 8> {
+    let k = i + by
+    std.simd.f32x8.abs(load(px, k) - load(px, i)) + std.simd.f32x8.abs(load(px, k - 1) - load(px, i - 1))
+        + std.simd.f32x8.abs(load(px, k + 1) - load(px, i + 1)) + std.simd.f32x8.abs(load(px, k - band) - load(px, i - band))
+        + std.simd.f32x8.abs(load(px, k + band) - load(px, i + band))
+}
+
+@overflow(wrap)
+priv fn keep_edges_row(from: Field, e: EdgeFilter, round: u32, sigma: Vec<f32>, across: u64, y: u64, mut out: [f32], to: u64) {
+    let band = from.step * 3
+    let step = from.step
+    let row = from.at(0, y)
+    let px = from.px.view_of()
+    // Up, down, left and right, then for the first round those a step further
+    let near: [u64; 12] = [
+        0 - band, band, 0 - 1u64, 1,
+        0 - 2 * band, 0 - band - 1, 0 - band + 1, 0 - 2u64, 2, band - 1, band + 1, 2 * band,
+    ]
+    let count: u64 = if round == 0 { 12 } else { 4 }
+    let strength = match round { 0 => e.first_scale, 1 => 1.0f32, _ => e.last_scale }
+    let weaker = strength * e.border_mul
+    let edge = y % 8 == 0 || y % 8 == 7
+    let strengths = if edge { std.simd.f32x8.splat(weaker) } else {
+        std.simd.f32x8.from_array([weaker, strength, strength, strength, strength, strength, strength, weaker])
+    }
+    let one = std.simd.f32x8.splat(1.0)
+    let none = std.simd.f32x8.splat(0.0)
+    let cx = std.simd.f32x8.splat(e.channels[0])
+    let cy = std.simd.f32x8.splat(e.channels[1])
+    let cb = std.simd.f32x8.splat(e.channels[2])
+    let x: u64 = 0
+    while x < from.w {
+        let i = row + x
+        let j = i + step
+        let k = j + step
+        let s = if across == 0 { e.flat } else { sigma[y / 8 * across + x / 8] }
+        let sx = load(px, i)
+        let sy = load(px, j)
+        let sb = load(px, k)
+        if s < 0.3 {
+            std.simd.f32x8.store_slice(sx, mut out, to + x)
+            std.simd.f32x8.store_slice(sy, mut out, to + step + x)
+            std.simd.f32x8.store_slice(sb, mut out, to + 2 * step + x)
+            x += 8
+            continue
+        }
+        let fall = strengths * std.simd.f32x8.splat(6.6 * (0.7071067811865476 - 1.0) / s)
+        let total = one
+        for n in 0..count {
+            let by = near[n]
+            let ax = load(px, i + by)
+            let ay = load(px, j + by)
+            let ab = load(px, k + by)
+            let gap = if round == 2 {
+                std.simd.f32x8.abs(ax - load(px, i)) * cx + std.simd.f32x8.abs(ay - load(px, j)) * cy + std.simd.f32x8.abs(ab - load(px, k)) * cb
+            } else {
+                plus_gap(px, i, by, band) * cx + plus_gap(px, j, by, band) * cy + plus_gap(px, k, by, band) * cb
+            }
+            let much = std.simd.f32x8.max(one + gap * fall, none)
+            total = total + much
+            sx = sx + ax * much
+            sy = sy + ay * much
+            sb = sb + ab * much
+        }
+        std.simd.f32x8.store_slice(sx / total, mut out, to + x)
+        std.simd.f32x8.store_slice(sy / total, mut out, to + step + x)
+        std.simd.f32x8.store_slice(sb / total, mut out, to + 2 * step + x)
+        x += 8
+    }
+}
+
+// ---- patches ------------------------------------------------------------------------------------
+
+/// A piece of an earlier frame that's put somewhere in this one.
+pub struct Patch {
+    from: u64
+    priv x0: u64
+    priv y0: u64
+    priv w: u64
+    priv h: u64
+    priv x: i64
+    priv y: i64
+    /// How for the colors, then for each other channel: 0 not at all, 1 over it, 2 added,
+    /// 3 multiplied, and whether to keep that in 0 to 1
+    priv how: Vec<(u32, bool)>
+}
+
+pub fn read_patches(mut b: Bits, image: ImageHeader, f: FrameHeader) -> Vec<Patch> fails { JxlError } {
+    let code = Code.read(mut b, 10)?
+    let s = code.begin(mut b)
+    let most = std.num.min(f.w * f.h / 16, 0x1000000)
+    let pieces = code.number(mut b, mut s, 0).to_u64()
+    if pieces > most { fail .Broken("too many patches") }
+    let out: Vec<Patch> = []
+    for _ in 0..pieces {
+        let from = code.number(mut b, mut s, 1).to_u64()
+        if from > 3 { fail .Broken("a patch") }
+        let x0 = code.number(mut b, mut s, 3).to_u64()
+        let y0 = code.number(mut b, mut s, 3).to_u64()
+        let w = code.number(mut b, mut s, 2).to_u64() + 1
+        let h = code.number(mut b, mut s, 2).to_u64() + 1
+        let count = code.number(mut b, mut s, 7).to_u64() + 1
+        b.check()?
+        if out.len() + count > most * 4 { fail .Broken("too many patches") }
+        let x: i64 = 0
+        let y: i64 = 0
+        for i in 0..count {
+            if i == 0 {
+                x = code.number(mut b, mut s, 4).to_i64()
+                y = code.number(mut b, mut s, 4).to_i64()
+            } else {
+                x += signed(code.number(mut b, mut s, 6)).to_i64()
+                y += signed(code.number(mut b, mut s, 6)).to_i64()
+            }
+            let how: Vec<(u32, bool)> = []
+            for _ in 0..image.extras.len() + 1 {
+                let mode = code.number(mut b, mut s, 5)
+                if mode > 3 { fail .Unsupported("see-through patches") }
+                how.push((mode, mode == 3 && code.number(mut b, mut s, 9) != 0))
+            }
+            b.check()?
+            out.push(Patch { from, x0, y0, w, h, x, y, how: move how })
+        }
+    }
+    code.finish(s)?
+    move out
+}
+
+/// The part of a patch that's inside both frames: how far in it starts, and its size.
+priv fn Patch.inside(p: Patch, from_w: u64, from_h: u64, w: u64, h: u64) -> (u64, u64, u64, u64) {
+    let dx = std.num.max(0 - p.x, 0).to_u64()
+    let dy = std.num.max(0 - p.y, 0).to_u64()
+    let x1 = std.num.min(std.num.min(p.w.to_i64(), w.to_i64() - p.x), from_w.to_i64() - p.x0.to_i64())
+    let y1 = std.num.min(std.num.min(p.h.to_i64(), h.to_i64() - p.y), from_h.to_i64() - p.y0.to_i64())
+    (dx, dy, std.num.max(x1 - dx.to_i64(), 0).to_u64(), std.num.max(y1 - dy.to_i64(), 0).to_u64())
+}
+
+pub fn Field.patch(mut f: Field, p: Patch, from: Field) {
+    let (mode, bounded) = p.how[0]
+    if mode == 0 { return }
+    let (dx, dy, w, h) = p.inside(from.w, from.h, f.w, f.h)
+    if w == 0 { return }
+    for y in dy..dy + h { for c in 0..3u64 {
+        let to = f.at(c, (p.y + y.to_i64()).to_u64()) + (p.x + dx.to_i64()).to_u64()
+        let of = from.at(c, p.y0 + y) + p.x0 + dx
+        for x in 0..w {
+            let v = from.px[of + x]
+            f.px[to + x] = match mode {
+                1 => v,
+                2 => f.px[to + x] + v,
+                _ => f.px[to + x] * (if bounded { std.f32.clamp(v, 0.0, 1.0) } else { v }),
+            }
+        }
+    } }
+}
+
+/// The same for another channel, whose whole numbers go up to `top`.
+pub fn Channel.patch(mut c: Channel, p: Patch, i: u64, from: Channel, top: i32) {
+    let (mode, _) = p.how[1 + i]
+    if mode == 0 { return }
+    let (dx, dy, w, h) = p.inside(from.w, from.h, c.w, c.h)
+    if w == 0 { return }
+    for y in dy..dy + h {
+        let to = (p.y + y.to_i64()).to_u64() * c.w + (p.x + dx.to_i64()).to_u64()
+        let of = (p.y0 + y) * from.w + p.x0 + dx
+        for x in 0..w {
+            let v = from.px[of + x]
+            c.px[to + x] = match mode {
+                1 => v,
+                2 => c.px[to + x] + v,
+                _ => (c.px[to + x].to_i64() * v.to_i64() / top.to_i64()).to_i32(),
+            }
+        }
+    }
+}
+
+// ---- colors -------------------------------------------------------------------------------------
+
+/// Turns the colors into red, green, blue and alpha, a byte each.
+pub fn Field.to_rgba(f: Field, image: ImageHeader, alpha: Option<Channel>, top: i64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out = Vec.filled(f.w * f.h * 4, 255u8)
+    let across = f.w * 4
+    std.tasks.par_for_chunks_mut(mut out[0..f.w * f.h * 4], across * STRIP, |i: u64, mut rows: [u8]| {
+        for y in 0..rows.len() / across {
+            f.show_row(image, i * STRIP + y, mut rows, y * across)
+            if alpha is .Some(a) {
+                let from = (i * STRIP + y) * f.w
+                for x in 0..f.w { rows[y * across + x * 4 + 3] = to_byte(a.px[from + x], top) }
+            }
+        }
+    })
+    move out
+}
+
+/// A whole number up to `top` as a byte.
+@inline
+pub fn to_byte(v: i32, top: i64) -> u8 {
+    let n = std.num.min(std.num.max(v.to_i64(), 0), top)
+    if top == 255 { n.to_u8() } else { ((n * 255 + top / 2) / top).to_u8() }
+}
+
+/// The brightness curve of sRGB, for values already between 0 and 1.
+@inline(always)
+priv fn curve(v: simd<f32, 8>) -> simd<f32, 8> {
+    let r = std.simd.f32x8.sqrt(v)
+    let up = std.simd.f32x8.splat(7.352629620e-01)
+    up = up * r + std.simd.f32x8.splat(1.474205315)
+    up = up * r + std.simd.f32x8.splat(3.903842876e-01)
+    up = up * r + std.simd.f32x8.splat(5.287254571e-03)
+    up = up * r + std.simd.f32x8.splat(-5.135152395e-04)
+    let down = std.simd.f32x8.splat(2.424867759e-02)
+    down = down * r + std.simd.f32x8.splat(9.258482155e-01)
+    down = down * r + std.simd.f32x8.splat(1.340816930)
+    down = down * r + std.simd.f32x8.splat(3.036675394e-01)
+    down = down * r + std.simd.f32x8.splat(1.004519624e-02)
+    std.simd.f32x8.select(v <= std.simd.f32x8.splat(0.0031308), v * std.simd.f32x8.splat(12.92), up / down)
+}
+
+@inline(always)
+priv fn within(v: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.min(std.simd.f32x8.max(v, std.simd.f32x8.splat(0.0)), std.simd.f32x8.splat(1.0))
+}
+
+priv fn Field.show_row(f: Field, image: ImageHeader, y: u64, mut out: [u8], to: u64) {
+    let o = image.opsin
+    let roots: [f32; 3] = [std.f32.cbrt(o.bias[0]), std.f32.cbrt(o.bias[1]), std.f32.cbrt(o.bias[2])]
+    let i = f.at(0, y)
+    let x: u64 = 0
+    while x < f.w {
+        let r = load(f.px, i + x)
+        let g = load(f.px, i + f.step + x)
+        let b = load(f.px, i + 2 * f.step + x)
+        if image.xyb {
+            let l = g + r - std.simd.f32x8.splat(roots[0])
+            let m = g - r - std.simd.f32x8.splat(roots[1])
+            let s = b - std.simd.f32x8.splat(roots[2])
+            l = l * l * l + std.simd.f32x8.splat(o.bias[0])
+            m = m * m * m + std.simd.f32x8.splat(o.bias[1])
+            s = s * s * s + std.simd.f32x8.splat(o.bias[2])
+            r = l * std.simd.f32x8.splat(o.matrix[0]) + m * std.simd.f32x8.splat(o.matrix[1]) + s * std.simd.f32x8.splat(o.matrix[2])
+            g = l * std.simd.f32x8.splat(o.matrix[3]) + m * std.simd.f32x8.splat(o.matrix[4]) + s * std.simd.f32x8.splat(o.matrix[5])
+            b = l * std.simd.f32x8.splat(o.matrix[6]) + m * std.simd.f32x8.splat(o.matrix[7]) + s * std.simd.f32x8.splat(o.matrix[8])
+        }
+        let curved = image.xyb || image.linear
+        let full = std.simd.f32x8.splat(255.0)
+        let half = std.simd.f32x8.splat(0.5)
+        let rs = std.simd.i32x8.to_array(std.simd.f32x8.to_i32((if curved { curve(within(r)) } else { within(r) }) * full + half))
+        let gs = std.simd.i32x8.to_array(std.simd.f32x8.to_i32((if curved { curve(within(g)) } else { within(g) }) * full + half))
+        let bs = std.simd.i32x8.to_array(std.simd.f32x8.to_i32((if curved { curve(within(b)) } else { within(b) }) * full + half))
+        let n = std.num.min(f.w - x, 8)
+        for k in 0..n {
+            let at = to + (x + k) * 4
+            out[at] = std.num.min(rs[k], 255).to_u8()
+            out[at + 1] = std.num.min(gs[k], 255).to_u8()
+            out[at + 2] = std.num.min(bs[k], 255).to_u8()
+        }
+        x += 8
+    }
+}

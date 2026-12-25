@@ -1,0 +1,180 @@
+/// Frames, KCP, encryption, recordings, and merging what several sources see.
+namespace rqa
+
+priv const CONV: u32 = 7
+
+priv fn frame(source: u16, target: u16, payload: [u8]) -> Vec<u8> {
+    let f: Vec<u8> = []
+    for _ in 0..12 { f.push(0) }
+    f.push_u16_be(0x0800)
+    f.push_bytes([0x45, 0])
+    f.push_u16_be((28 + payload.len()).to_u16())
+    f.push_bytes([0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2])
+    f.push_u16_be(source)
+    f.push_u16_be(target)
+    f.push_u16_be((8 + payload.len()).to_u16())
+    f.push_bytes([0, 0])
+    f.push_bytes(payload)
+    f
+}
+
+priv fn push_le(mut v: Vec<u8>, x: u32) { v.push_u32_be(x.swap_bytes()) }
+
+/// A segment that carries data, `left` more of its message follow.
+priv fn segment(number: u32, left: u8, data: [u8]) -> Vec<u8> {
+    let s: Vec<u8> = []
+    push_le(mut s, CONV)
+    push_le(mut s, 0)
+    s.push_bytes([81, left, 0, 1])
+    push_le(mut s, 0)
+    push_le(mut s, number)
+    push_le(mut s, 0)
+    push_le(mut s, data.len().to_u32())
+    s.push_bytes(data)
+    s
+}
+
+priv fn handshake(code: u32) -> Vec<u8> {
+    let p: Vec<u8> = []
+    p.push_u32_be(code)
+    p.push_u32_be(CONV)
+    for _ in 0..12 { p.push(0) }
+    p
+}
+
+test "a datagram's direction comes from its ports" {
+    let sent = find_datagram(frame(50000, 23301, [1, 2, 3]))?
+    assert sent.direction == .Sent && sent.end - sent.start == 3
+    assert find_datagram(frame(23302, 50000, [1]))?.direction == .Received
+    let other = try find_datagram(frame(80, 50000, [1]))
+    assert other is .Err(.WrongPorts)
+}
+
+test "a frame that's cut off is refused" {
+    let f = frame(50000, 23301, [1, 2, 3])
+    for length in 0..f.len() {
+        let found = try find_datagram(f[0..length])
+        assert found is .Err(_)
+    }
+}
+
+test "segments are put back in order, once each" {
+    let k = Kcp { conv: CONV }
+    assert k.receive(segment(2, 0, [3]))?.is_empty()
+    assert k.receive(segment(1, 0, [2]))?.is_empty()
+    assert k.receive(segment(2, 0, [3]))?.is_empty()
+    let messages = k.receive(segment(0, 0, [1]))?
+    assert messages.len() == 3
+    for i in 0..3 { assert messages[i].len() == 1 && messages[i][0].to_u64() == i + 1 }
+    assert k.receive(segment(1, 0, [2]))?.is_empty()
+}
+
+test "a split command is joined" {
+    let k = Kcp { conv: CONV }
+    assert k.receive(segment(0, 2, [1]))?.is_empty()
+    assert k.receive(segment(1, 1, [2]))?.is_empty()
+    let messages = k.receive(segment(2, 0, [3]))?
+    assert messages.len() == 1 && messages[0].len() == 3 && messages[0][2] == 3
+}
+
+test "a damaged packet isn't used at all" {
+    let k = Kcp { conv: CONV }
+    let packet = segment(0, 0, [1])
+    packet.push_bytes([1, 2, 3])
+    let cut = try k.receive(packet)
+    assert cut is .Err(.SegmentCutOff)
+    assert k.receive(segment(0, 0, [1]))?.len() == 1
+}
+
+test "the session key is a 64-bit Mersenne Twister's output" {
+    // Its reference implementation's first number for this seed
+    let key = session_key(5489)
+    assert key.len() == 4096
+    assert be32(key, 0).to_u64() << 32 | be32(key, 4).to_u64() == 14514284786278117030
+}
+
+test "a pcapng block whose two lengths differ ends the recording" {
+    let f: Vec<u8> = []
+    f.push_bytes([0x0A, 0x0D, 0x0D, 0x0A, 28, 0, 0, 0, 0x4D, 0x3C, 0x2B, 0x1A, 1, 0, 0, 0])
+    for _ in 0..8 { f.push(0xFF) }
+    f.push_bytes([28, 0, 0, 0])
+    // An Ethernet interface, then the same empty packet twice
+    f.push_bytes([1, 0, 0, 0, 20, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0])
+    for end in [32u8, 33] {
+        f.push_bytes([6, 0, 0, 0, 32, 0, 0, 0])
+        for _ in 0..20 { f.push(0) }
+        f.push_bytes([end, 0, 0, 0])
+    }
+    let r = CaptureReader.new()
+    r.feed(f)
+    // Neither is the game's, the first is stepped over
+    assert r.next()? is .None
+    assert r.is_open() && r.is_damaged()
+}
+
+test "raw IP becomes an Ethernet frame" {
+    let ip4 = ethernet_frame(101, [0x45, 0, 0, 20])
+    assert ip4 is .Some(f) && f.len() == 18 && be16(f, 12) == 0x0800
+    let ip6 = ethernet_frame(12, [0x60, 0, 0, 0])
+    assert ip6 is .Some(f) && be16(f, 12) == 0x86DD
+    assert ethernet_frame(101, [0x10]) is .None
+    assert ethernet_frame(101, []) is .None
+    assert ethernet_frame(0, [0x45]) is .None
+}
+
+test "the first source to produce a message wins, repeats count" {
+    let m = Merger.new(0)
+    assert m.accept(1, .Disconnected, 0)
+    assert !m.accept(2, .Disconnected, 0)
+    // The game really sent it again
+    assert m.accept(2, .Disconnected, 0)
+    assert !m.accept(1, .Disconnected, 0)
+    assert m.accept(1, .Established(1), 0) && m.accept(1, .Established(2), 0)
+}
+
+test "messages are forgotten after a while" {
+    let m = Merger.new(0)
+    assert m.accept(1, .Disconnected, 0)
+    assert !m.accept(2, .Disconnected, 50_000_000_000)
+    assert m.accept(3, .Disconnected, 111_000_000_000)
+}
+
+test "traffic without commands stalls once, and a command recovers it" {
+    let d = StallDetector.new()
+    assert d.traffic(STALL_THRESHOLD * 9) is .None
+    assert d.progressed(0) is .None
+    assert d.traffic(STALL_THRESHOLD - 1) is .None
+    assert d.traffic(STALL_THRESHOLD) == .Some(.Stalled)
+    assert d.traffic(STALL_THRESHOLD + 1) is .None
+    assert d.progressed(STALL_THRESHOLD + 2) == .Some(.Recovered)
+    assert d.disconnected() is .None
+    assert d.traffic(STALL_THRESHOLD * 9) is .None
+}
+
+test "what several sources see is reported once" {
+    provide { std.Log.Null } {
+        let s = Session.new(0)
+        let hello = frame(23301, 50000, handshake(0x145))
+        let bye = frame(23301, 50000, handshake(404))
+        assert s.handle(1, hello, 0, 0).any({ e => e is .Established })
+        assert !s.handle(2, hello, 0, 0).any({ e => e is .Established })
+        assert s.handle(1, bye, 0, 0).any({ e => e is .Disconnected })
+        assert !s.handle(2, bye, 0, 0).any({ e => e is .Disconnected })
+        assert s.handle(2, hello, 0, 0).any({ e => e is .Established })
+    }
+}
+
+test "traffic that isn't the game's doesn't cost a source the rest" {
+    provide { std.Log.Null } {
+        let hello = frame(23301, 50000, handshake(0x145))
+        let tcp = hello.clone()
+        tcp[23] = 6
+        let fragment = hello.clone()
+        fragment[20] = 0x20
+        for other in [frame(80, 50000, [1]), move tcp, move fragment, [1, 2, 3]] {
+            let s = Session.new(0)
+            assert s.handle(1, other, 0, 0).is_empty()
+            assert s.handle(1, hello, 0, 0).any({ e => e is .Established })
+        }
+    }
+}

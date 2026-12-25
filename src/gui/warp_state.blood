@@ -1,0 +1,478 @@
+/// The warp tracker's part of the window's state: what the warp database reports, and the warp screen's own.
+namespace rqa.gui
+
+/// How long a ticket picked on the warp screen's rail shines: the shine's delay and sweep, and a little over
+pub const SHINE_FOR: u64 = 600_000_000
+
+pub struct Warps {
+    /// Why the database couldn't be opened
+    pub unavailable: Option<str>
+    /// Accounts with warps kept, the latest first
+    pub accounts: Vec<u32>
+    pub summaries: Map<u32, rqa.warps.Summary>
+    /// What the database is busy with, e.g. a sync
+    pub busy: Option<str>
+    /// The command `busy` is for, which alone ends it
+    pub busy_job: Option<u64>
+    /// The pool the warp screen shows
+    pub pool: rqa.warps.Pool
+    /// The warp screen's view of it: its banner, or turned to its history, or further to where the
+    /// history comes from
+    pub page: WarpPage
+    /// A link to the warp history, pasted in
+    pub link_edit: str
+    /// A backup with several profiles waiting for the user to pick one
+    pub choose: Option<ProfilePick>
+    /// The account picked on the warp screen, in place of the one logged in
+    pub viewing: Option<u32>
+    /// The warp screen's account switcher is open
+    pub switcher_open: bool
+    /// The warps popover is open
+    pub funds_open: bool
+    /// The account imports go into, as typed or picked. Filled in with the account shown, see
+    /// [[App.refill_import_uid]]
+    pub import_uid: str
+    /// The account `import_uid` was last filled in with
+    pub import_uid_for: Option<u32>
+    /// A correction to the pity being made, while its sheet is open
+    pub editing: Option<Editing>
+    /// The featured 5 star picked on the banners each pool shows
+    pub featured: Map<rqa.warps.Pool, u32>
+    /// What each account owns, from its login this run
+    pub rosters: Map<u32, Roster>
+    /// When this run started: pulls seen live since make up the session
+    pub session_start: i64
+    /// The ticket last picked on the warp screen's rail, and when: its shine plays for a moment after
+    pub picked: Option<Picked>
+    /// Warps whose art is held besides the one the screen shows: pointed at on the rail, so that picking them
+    /// shows it at once. Let go of once the screen is left
+    pub art_pools: Vec<rqa.warps.Pool>
+}
+
+@derive(Copy)
+pub struct Picked { pub pool: rqa.warps.Pool, pub at: u64 }
+
+/// The warp screen's views of a warp, one over the other: what its banner is and what the warps in hand buy,
+/// below it the whole history, and below that importing and exporting it
+@derive(Copy, Eq)
+pub enum WarpPage { Banner, History, ImportExport }
+
+pub const PAGES: [WarpPage; 3] = [WarpPage.Banner, WarpPage.History, WarpPage.ImportExport]
+
+/// Where a page is among them, from the top.
+pub fn WarpPage.index(p: WarpPage) -> u64 { match p { .Banner => 0, .History => 1, .ImportExport => 2 } }
+
+/// Shows the warp screen's history from its banner, and its banner from anywhere else: what the header's
+/// button and the warp card's history do
+pub fn App.turn_page(mut a: App) { a.warps.page = if a.warps.page is .Banner { .History } else { .Banner } }
+
+/// Picks a warp on the warp screen's rail: it shows, and its ticket shines for a moment
+pub fn App.pick_warp(mut a: App, pool: rqa.warps.Pool) {
+    a.warps.pool = pool
+    a.warps.picked = .Some(Picked { pool, at: a.clock })
+    a.order(.Preload)
+}
+
+/// The characters and light cones an account owns
+@derive(Eq)
+pub struct Roster {
+    /// Character id to eidolon
+    pub eidolons: Map<u32, u32>
+    /// Light cone id to its highest superimposition
+    pub superimpositions: Map<u32, u32>
+}
+
+/// Copies owned: a character at E2 is 3, a light cone at S1 is 1
+pub fn Roster.copies(r: Roster, item: u32) -> u32 {
+    if r.eidolons.get_cloned(item) is .Some(e) { return e + 1 }
+    r.superimpositions.get_cloned(item) ?? 0
+}
+
+pub struct ProfilePick {
+    pub path: str
+    pub uid: u32
+    pub profiles: Vec<rqa.warps.ProfileChoice>
+}
+
+pub fn Warps.new(now: i64) -> Warps {
+    Warps {
+        unavailable: .None
+        accounts: []
+        summaries: Map.new()
+        busy: .None
+        busy_job: .None
+        pool: .Character
+        page: .Banner
+        link_edit: ""
+        choose: .None
+        viewing: .None
+        switcher_open: false
+        funds_open: false
+        import_uid: ""
+        import_uid_for: .None
+        editing: .None
+        featured: Map.new()
+        rosters: Map.new()
+        session_start: now
+        picked: .None
+        art_pools: []
+    }
+}
+
+/// A correction to the pity being made in its sheet
+pub struct Editing {
+    pub pool: rqa.warps.Pool
+    /// The row of the pull it's pinned to, or [[rqa.warps.POOL_START]]
+    pub anchor: i64
+    pub place: rqa.warps.Place
+    /// What the sheet says it's for, e.g. the item's name
+    pub subject: str
+    /// The pull's star rating, at a pull: which counter its pity is, and whether it has a 50/50
+    pub rarity: u32
+    /// Its warp has 50/50s
+    pub rate_up: bool
+    /// The correction there already, if any
+    pub existing: Option<rqa.warps.Correction>
+    /// What the pulls work out to now: the pity (5 star, 4 star) and the guarantee or outcome
+    pub shown5: u32
+    pub shown4: u32
+    pub shown_guarantee: Option<bool>
+    pub shown_outcome: rqa.warps.Outcome
+    pub pity5: str
+    pub pity4: str
+    pub guarantee5: Option<bool>
+    pub outcome: Option<rqa.warps.Outcome>
+}
+
+/// Why a correction can't be saved as it's typed.
+@derive(Eq)
+pub struct BadPity { pub text: str }
+
+priv fn parse_number(text: str) -> Option<u32> {
+    if text.is_empty() || text.len() > 9 { return .None }
+    let n: u32 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u32()
+    }
+    .Some(n)
+}
+
+/// A pity as typed, none when it's as shown and wasn't corrected before.
+priv fn typed_pity(text: str, shown: u32, was: Option<u32>, most: u32, zero: bool) -> Option<u32> fails { BadPity } {
+    let text: str = text.trim().clone()
+    if text.is_empty() { return .None }
+    let .Some(value) = parse_number(text) else { fail BadPity { text: "$text isn't a number" } }
+    if !(zero && value == 0) && (value == 0 || value > most) { fail BadPity { text: "A pity is from 1 to $most" } }
+    if value != shown || was is .Some(_) { .Some(value) } else { .None }
+}
+
+/// The correction the sheet's fields make. A field left as the pulls work it out isn't kept, unless it was
+/// corrected already
+pub fn Editing.correction(e: Editing) -> rqa.warps.Correction fails { BadPity } {
+    let existing = e.existing ?? rqa.warps.Correction {}
+    let hard = e.pool.hard_pity()
+    let c = rqa.warps.Correction {}
+    if e.place is .At {
+        // A pull's pity is its own counter's: the 4 star one for a 4 star
+        if e.rarity == 4 {
+            c.pity4 = typed_pity(e.pity5, e.shown4, existing.pity4, 10, false)?
+        } else {
+            c.pity5 = typed_pity(e.pity5, e.shown5, existing.pity5, hard, false)?
+        }
+        c.outcome = e.outcome
+    } else {
+        // After a pull, the counters count the pulls since: 0 straight after a 5 star
+        c.pity5 = typed_pity(e.pity5, e.shown5, existing.pity5, hard - 1, true)?
+        c.pity4 = typed_pity(e.pity4, e.shown4, existing.pity4, 9, true)?
+        if e.guarantee5 is .Some(g) && (e.shown_guarantee != .Some(g) || existing.guarantee5 is .Some(_)) { c.guarantee5 = .Some(g) }
+    }
+    c
+}
+
+/// The account the warp tracker shows: the one picked on the warp screen, the selected one, or the one with
+/// the latest warps
+pub fn App.warps_uid(a: App) -> Option<u32> {
+    if a.warps.viewing is .Some(uid) { return .Some(uid) }
+    if a.selected is .Some(uid) { return .Some(uid) }
+    if a.warps.accounts.is_empty() { .None } else { .Some(a.warps.accounts[0]) }
+}
+
+/// What the warp tracker shows. Without an account, the banners shown with no warps
+pub fn App.warps_summary(a: App) -> Option<view rqa.warps.Summary> from { a } {
+    a.warps.summaries.get_view(a.warps_uid() ?? rqa.warps.NO_ACCOUNT)
+}
+
+/// The accounts the warp screen can switch between and import into: those with warps kept, and those logged
+/// in this run
+pub fn App.warp_accounts(a: App) -> Vec<u32> {
+    let uids = a.warps.accounts.clone()
+    for account in a.accounts { if !uids.any({ u => u == account.uid }) { uids.push(account.uid) } }
+    uids
+}
+
+/// Shows an account's warps on the warp screen
+pub fn App.view_warps_of(mut a: App, uid: u32) {
+    a.warps.viewing = .Some(uid)
+    a.warps.switcher_open = false
+    if !a.warps.summaries.contains(uid) { a.warp_command(.Show(uid)) }
+    a.refill_import_uid()
+    a.order(.Preload)
+}
+
+/// A UID as typed: 9 or 10 digits
+pub fn parse_uid(text: str) -> Option<u32> {
+    let text: str = text.trim().clone()
+    if text.len() != 9 && text.len() != 10 { return .None }
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n > 4294967295 { .None } else { .Some(n.to_u32()) }
+}
+
+/// The account imports go into, as typed
+pub fn App.import_target(a: App) -> Option<u32> { parse_uid(a.warps.import_uid) }
+
+/// Fills the import's UID in with the account shown, unless the user typed another
+pub fn App.refill_import_uid(mut a: App) {
+    let shown = a.warps_uid()
+    let text: str = a.warps.import_uid.trim().clone()
+    let typed = parse_uid(text)
+    // The account typed in is shown now (it was imported into): the field follows it again
+    if typed is .Some(_) && typed == shown {
+        a.warps.import_uid_for = shown
+        return
+    }
+    let untouched = text.is_empty() || (typed is .Some(_) && typed == a.warps.import_uid_for)
+    if untouched && shown != a.warps.import_uid_for {
+        let filled: str = if shown is .Some(uid) { "$uid" } else { "" }
+        a.warps.import_uid = move filled
+        a.warps.import_uid_for = shown
+    }
+}
+
+/// Opens the sheet that corrects the pity at the pull in `row`, or how its 50/50 went
+pub fn App.edit_pull(mut a: App, pool: rqa.warps.Pool, row: i64) {
+    let made: Option<Editing> = .None
+    if a.warps_summary() is .Some(summary) && summary.pool(pool) is .Some(stats) {
+        // A 5 star older than the latest pulls is among the 5 stars
+        for r in stats.recent {
+            if r.pull.row == .Some(row) && made is .None {
+                made = .Some(editing_at(pool, row, summary.name(r.pull.item_id), r.pull.rarity, r.pity, r.outcome, r.correction))
+            }
+        }
+        for f in stats.fives {
+            if f.row == .Some(row) && made is .None {
+                made = .Some(editing_at(pool, row, summary.name(f.item_id), 5, f.pity, f.outcome, f.correction))
+            }
+        }
+    }
+    if made is .Some(_) { a.warps.editing = move made }
+}
+
+priv fn editing_at(
+    pool: rqa.warps.Pool, row: i64, subject: str, rarity: u32, pity: u32, outcome: rqa.warps.Outcome, existing: Option<rqa.warps.Correction>,
+) -> Editing {
+    Editing {
+        pool
+        anchor: row
+        place: .At
+        subject: subject.clone()
+        rarity
+        rate_up: pool.has_rate_up() && (rarity == 4 || rarity == 5)
+        existing
+        shown5: if rarity == 4 { 0 } else { pity }
+        shown4: if rarity == 4 { pity } else { 0 }
+        shown_guarantee: .None
+        shown_outcome: outcome
+        pity5: "$pity"
+        pity4: ""
+        guarantee5: .None
+        outcome: if existing is .Some(c) { c.outcome } else { .None }
+    }
+}
+
+/// Opens the sheet that sets the pity now: after the latest pull, or before the first when `carried_in`, for
+/// what came before the history
+pub fn App.edit_counters(mut a: App, pool: rqa.warps.Pool, carried_in: bool) {
+    let made: Option<Editing> = .None
+    if a.warps_summary() is .Some(summary) && summary.pool(pool) is .Some(stats) {
+        let latest: Option<i64> = if stats.recent.is_empty() || carried_in { .None } else { stats.recent[0].pull.row }
+        let existing = if latest is .Some(_) { stats.recent[0].set_after } else { stats.carried_in }
+        let carried = existing ?? rqa.warps.Correction {}
+        let (five, four, guarantee) = if latest is .Some(_) {
+            (stats.pity5, stats.pity4, stats.guarantee5)
+        } else {
+            (carried.pity5 ?? 0, carried.pity4 ?? 0, carried.guarantee5)
+        }
+        made = .Some(Editing {
+            pool
+            anchor: latest ?? rqa.warps.POOL_START
+            place: .After
+            subject: if latest is .Some(_) { "Pity now" } else { "Before the first pull" }
+            rarity: 0
+            rate_up: pool.has_rate_up()
+            existing
+            shown5: five
+            shown4: four
+            shown_guarantee: guarantee
+            shown_outcome: .Nothing
+            pity5: "$five"
+            pity4: "$four"
+            guarantee5: if carried.guarantee5 is .Some(g) { .Some(g) } else { guarantee }
+            outcome: .None
+        })
+    }
+    if made is .Some(_) { a.warps.editing = move made }
+}
+
+/// Keeps the correction the sheet makes
+pub fn App.save_correction(mut a: App) {
+    let .Some(uid) = a.warps_uid() else { return }
+    let command: Option<rqa.warps.WarpCommand> = .None
+    if a.warps.editing is .Some(e) {
+        let .Ok(correction) = (try e.correction()) else { return }
+        command = .Some(.Correct { uid, pool: e.pool, anchor: e.anchor, place: e.place, correction })
+    }
+    a.warps.editing = .None
+    if move command is .Some(c) { a.warp_command(move c) }
+}
+
+/// Removes the correction to the counters after a pull
+pub fn App.remove_mark(mut a: App, pool: rqa.warps.Pool, anchor: i64) {
+    let .Some(uid) = a.warps_uid() else { return }
+    a.warps.editing = .None
+    a.warp_command(.Correct { uid, pool, anchor, place: .After, correction: rqa.warps.Correction {} })
+}
+
+/// Closes what's open over the warp screen
+pub fn App.close_popovers(mut a: App) {
+    a.warps.funds_open = false
+    a.warps.switcher_open = false
+}
+
+/// Removes the correction the sheet is for
+pub fn App.remove_correction(mut a: App) {
+    let command: Option<rqa.warps.WarpCommand> = .None
+    if a.warps_uid() is .Some(uid) && a.warps.editing is .Some(e) {
+        command = .Some(.Correct { uid, pool: e.pool, anchor: e.anchor, place: e.place, correction: rqa.warps.Correction {} })
+    }
+    a.warps.editing = .None
+    if move command is .Some(c) { a.warp_command(move c) }
+}
+
+/// What the account the warp tracker shows has to warp with, when it logged in this run
+pub fn App.warp_funds(a: App) -> Option<Purse> {
+    let .Some(account) = a.selected_among(a.warps_uid()) else { return .None }
+    if account.inventory is .Some(i) { .Some(i.funds) } else { .None }
+}
+
+pub fn App.open_warps(mut a: App) {
+    a.screen = .Warps
+    a.panel = .None
+    a.warps.page = .Banner
+    let opening: Option<rqa.warps.Pool> = if a.warps_summary() is .Some(summary) { opening_pool(summary) } else { .None }
+    if opening is .Some(pool) { a.warps.pool = pool }
+    a.order(.Preload)
+}
+
+pub fn App.close_warps(mut a: App) {
+    a.screen = .Main
+    a.warps.funds_open = false
+    // What it opens on next, which may not be the warp it showed
+    a.order(.Preload)
+}
+
+/// The warp the warp screen opens on: the one pulled on last. None with no pulls
+pub fn opening_pool(summary: rqa.warps.Summary) -> Option<rqa.warps.Pool> {
+    let best: Option<u64> = .None
+    for i in 0..summary.pools.len() {
+        if summary.pools[i].recent.is_empty() { continue }
+        let later = if best is .Some(b) { summary.pools[b].recent[0].pull.is_before(summary.pools[i].recent[0].pull) } else { true }
+        if later { best = .Some(i) }
+    }
+    if best is .Some(b) { .Some(summary.pools[b].pool) } else { .None }
+}
+
+/// What the account the warp screen shows owns, when it logged in this run
+pub fn App.warp_roster(a: App) -> Option<view Roster> from { a } {
+    let .Some(uid) = a.warps_uid() else { return .None }
+    a.warps.rosters.get_view(uid)
+}
+
+/// The pointer is on a warp's ticket on the rail: its art loads, to show at once if it's picked
+pub fn App.point_at_warp(mut a: App, pool: rqa.warps.Pool) {
+    if pool == a.warps.pool || a.warps.art_pools.any({ p => p == pool }) { return }
+    a.warps.art_pools.push(pool)
+    a.order(.Preload)
+}
+
+pub fn App.warp_command(mut a: App, move command: rqa.warps.WarpCommand) { a.order(.Warp { command: move command, busy: false }) }
+
+/// Shows `what` as busy until the command it's for says it's done
+priv fn App.warp_command_busy(mut a: App, move command: rqa.warps.WarpCommand, what: str) {
+    a.warps.busy = .Some(what.clone())
+    a.warps.busy_job = .None
+    a.order(.Warp { command: move command, busy: true })
+}
+
+/// Takes what the warp database reports
+pub fn App.warp_update(mut a: App, move update: rqa.warps.WarpUpdate) {
+    match move update {
+        .Unavailable(error) => a.warps.unavailable = .Some(move error)
+        .Accounts(accounts) => {
+            a.warps.accounts = move accounts
+            let uid = a.warps_uid() ?? rqa.warps.NO_ACCOUNT
+            if !a.warps.summaries.contains(uid) { a.warp_command(.Show(uid)) }
+            a.refill_import_uid()
+        }
+        .Summary(summary) => {
+            let uid = summary.uid
+            // An account found without one shown (from a link, or the game's cache) is shown
+            if a.warps_uid() is .None && uid != rqa.warps.NO_ACCOUNT {
+                a.warps.viewing = .Some(uid)
+                a.refill_import_uid()
+            }
+            // A pool the account never pulled on drops out of the tabs
+            if uid == (a.warps_uid() ?? uid) && summary.pool(a.warps.pool) is .None { a.warps.pool = .Character }
+            a.warps.summaries.insert(uid, move summary)
+            a.order(.Preload)
+        }
+        // What was imported is shown, whichever account was before
+        .Imported(uid) => a.view_warps_of(uid)
+        .Busy { job, what } => {
+            // Only the command the busy state is for ends it or says what it's doing: one queued ahead of it
+            // ending doesn't
+            if a.warps.busy_job is .Some(current) && current != job { return }
+            a.warps.busy_job = if what is .Some(_) { .Some(job) } else { .None }
+            a.warps.busy = move what
+        }
+        .Notice(notice) => a.notify(notice.title(), notice.detail(), notice.is_error(), .None)
+        .ChooseProfile { path, uid, profiles } => {
+            a.warps.choose = .Some(ProfilePick { path: move path, uid, profiles: move profiles })
+            // The pick is on the warp screen's import and export page, under where backups are imported
+            a.screen = .Warps
+            a.warps.page = .ImportExport
+        }
+    }
+}
+
+pub fn App.sync_warps(mut a: App) { if a.warps_uid() is .Some(uid) { a.warp_command_busy(.Sync(uid), "Syncing…") } }
+
+pub fn App.find_cached_key(mut a: App) { a.warp_command_busy(.FindCachedKey, "Looking in the game's cache…") }
+
+pub fn App.use_history_link(mut a: App) {
+    let link: str = a.warps.link_edit.trim().clone()
+    if link.is_empty() { return }
+    a.warps.link_edit = ""
+    a.warp_command_busy(.UseLink(move link), "Checking the link…")
+}
+
+pub fn App.choose_profile(mut a: App, move key: Option<str>) {
+    let pick = std.mem.take(mut a.warps.choose)
+    if move pick is .Some(p) && key is .Some(_) { a.warp_command(.ImportSrs { path: p.path.clone(), uid: p.uid, profile: move key }) }
+}

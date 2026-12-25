@@ -1,0 +1,28 @@
+/// The warp banners built in, from Star Rail Station's list. They show the running banners before the
+/// capture has seen them, without an account, and tell which 5 stars past banners featured. What the
+/// capture sees of a banner takes their place.
+namespace rqa.warps
+
+/// Every banner the game had run when the list was made.
+pub fn baked_banners() -> Vec<rqa.Banner> {
+    let banners: Vec<rqa.Banner> = []
+    for line in rqa.data.WARP_BANNERS.lines() {
+        let columns = std.text.split(line, "\t")
+        if columns.len() < 4 { continue }
+        let end = whole(columns[2]) ?? 0
+        let rate_up: Vec<u32> = []
+        for item in std.text.split(columns[3], ",") {
+            if whole(item) is .Some(id) { rate_up.push(id.to_u32()) }
+        }
+        banners.push(rqa.Banner {
+            gacha_id: (whole(columns[0]) ?? 0).to_u32(),
+            begin: whole(columns[1]) ?? 0,
+            end: if end == 0 { .None } else { .Some(end) },
+            rate_up,
+        })
+    }
+    banners
+}
+
+/// A whole number, if that's all `text` is.
+fn whole(text: str) -> Option<i64> { (try std.num.parse_i64(text)).ok() }

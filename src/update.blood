@@ -1,0 +1,203 @@
+/// Installing newer releases from GitHub over this program.
+namespace rqa
+
+priv const REPO: str = "IceDynamix/reliquary-archiver"
+/// What a release file's name has to contain to be installed: any exe will do, a release has one build.
+priv const TARGET_FILE: str = ".exe"
+priv const TIMEOUT_MS: u64 = 30_000
+priv const MOST_PROGRAM: u64 = 512 * 1024 * 1024
+
+/// A release that can be installed.
+@derive(Eq, Show)
+pub struct Release {
+    pub version: str
+    pub url: str
+    /// The file's SHA-256 in hex, when GitHub gives it
+    pub sha256: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct UpdateError { pub text: str }
+
+/// The numbers and the pre-release part of a version.
+priv struct Version { numbers: [u64; 3], pre: Vec<str> }
+
+priv fn whole_number(text: str) -> Option<i64> {
+    let n: Option<i64> = try std.num.parse_i64(text)
+    n
+}
+
+priv fn json_text(n: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(value) = n.get(key) else { return .None }
+    value.as_str()
+}
+
+priv fn read_version(text: str) -> Option<Version> {
+    // What comes after a plus doesn't count
+    let whole = try std.text.split_once(text, "+")
+    let main: str = if whole is .Ok(p) { p.before.clone() } else { text.clone() }
+    let cut = try std.text.split_once(main, "-")
+    let core: str = if cut is .Ok(p) { p.before.clone() } else { main.clone() }
+    let pre: Vec<str> = []
+    if cut is .Ok(p) { for part in std.text.split(p.after, ".") { pre.push(part.clone()) } }
+    let numbers = [0u64; 3]
+    let at: u64 = 0
+    for part in std.text.split(core, ".") {
+        if at == 3 { return .None }
+        let n = whole_number(part) ?? -1
+        if n < 0 { return .None }
+        numbers[at] = n.to_u64()
+        at += 1
+    }
+    if at != 3 { return .None }
+    .Some(Version { numbers, pre })
+}
+
+/// Whether `latest` is a newer version than `current`. False when either isn't a version.
+pub fn is_newer(current: str, latest: str) -> bool {
+    let .Some(a) = read_version(current) else { return false }
+    let .Some(b) = read_version(latest) else { return false }
+    for i in 0..3 { if a.numbers[i] != b.numbers[i] { return b.numbers[i] > a.numbers[i] } }
+    // A release comes after its own pre-releases
+    if a.pre.is_empty() || b.pre.is_empty() { return b.pre.is_empty() && !a.pre.is_empty() }
+    for i in 0..std.num.min(a.pre.len(), b.pre.len()) {
+        if a.pre[i] == b.pre[i] { continue }
+        let x = whole_number(a.pre[i])
+        let y = whole_number(b.pre[i])
+        return match (x, y) {
+            (.Some(m), .Some(n)) => n > m,
+            (.Some(_), .None) => true,
+            (.None, .Some(_)) => false,
+            (.None, .None) => b.pre[i].cmp(a.pre[i]) is .Greater,
+        }
+    }
+    b.pre.len() > a.pre.len()
+}
+
+/// The latest release with a file to install, of GitHub's list, the newest first.
+priv fn latest_release(list: [u8]) -> Option<Release> fails { UpdateError } {
+    let doc = std.json.Doc.parse_bytes(list) catch { _ => fail UpdateError { text: "GitHub's answer couldn't be read" } }
+    let root = doc.root()
+    let releases = root.elems()
+    while releases.next(root) is .Some(release) {
+        let .Some(tag) = json_text(release, "tag_name") else { continue }
+        let .Some(assets) = release.get("assets") else { continue }
+        let files = assets.elems()
+        while files.next(assets) is .Some(file) {
+            let .Some(name) = json_text(file, "name") else { continue }
+            if !name.contains(TARGET_FILE) { continue }
+            let .Some(url) = json_text(file, "browser_download_url") else { continue }
+            let version: str = if tag.starts_with("v") { tag[1..tag.len()].clone() } else { tag }
+            let digest: Option<str> = json_text(file, "digest")
+            let sha256: Option<str> = match digest {
+                .Some(d) => if d.starts_with("sha256:") { .Some(d[7..d.len()].clone()) } else { .None },
+                .None => .None,
+            }
+            return .Some(Release { version, url, sha256 })
+        }
+    }
+    .None
+}
+
+/// The latest release, if it's newer than this version.
+pub fn check_for_update(token: Option<str>) -> Option<Release> needs { http.Client } fails { UpdateError } {
+    // The token only ever goes to GitHub's API: redirects are off, and the download doesn't take it
+    let headers: Vec<(str, str)> = [("Accept", "application/vnd.github+json")]
+    if token is .Some(t) { headers.push(("Authorization", "Bearer $t")) }
+    let ask = Ask { url: "https://api.github.com/repos/$REPO/releases?per_page=100", headers: move headers, timeout_ms: TIMEOUT_MS }
+    let answer = fetch(ask, { _ => true }) catch { e => fail UpdateError { text: e.text } }
+    if answer.status != 200 { fail UpdateError { text: "GitHub answered with ${answer.status}" } }
+    let .Some(release) = latest_release(answer.body)? else { return .None }
+    if is_newer(VERSION, release.version) { .Some(release) } else { .None }
+}
+
+/// Downloads a release and puts it where this program is. The running one is moved aside, Windows doesn't
+/// let it be deleted until it has ended: [[remove_replaced]] does that.
+pub fn install_update(release: Release, exe: str, progress: |Progress| -> bool) needs { http.Client, std.sys.Fs } fails { UpdateError } {
+    let ask = Ask { url: release.url.clone(), timeout_ms: TIMEOUT_MS, redirects: true, most: MOST_PROGRAM }
+    let answer = fetch(ask, { p => progress(p) }) catch { e => fail UpdateError { text: e.text } }
+    if answer.status != 200 { fail UpdateError { text: "the download answered with ${answer.status}" } }
+    check_program(answer.body, release.sha256)?
+    let new = "$exe.new"
+    let old = "$exe.old"
+    std.sys.Fs.write_atomic(new, answer.body) catch { e => fail UpdateError { text: "couldn't write $new: ${e.kind.message()}" } }
+    let _ = try std.sys.Fs.remove(old)
+    std.sys.Fs.rename(exe, old) catch {
+        e => {
+            let _ = try std.sys.Fs.remove(new)
+            fail UpdateError { text: "couldn't replace $exe: ${e.kind.message()}" }
+        }
+    }
+    std.sys.Fs.rename(new, exe) catch {
+        e => {
+            let _ = try std.sys.Fs.rename(old, exe)
+            let _ = try std.sys.Fs.remove(new)
+            fail UpdateError { text: "couldn't replace $exe: ${e.kind.message()}" }
+        }
+    }
+}
+
+/// Refuses a download that isn't a program, or not the one GitHub has.
+priv fn check_program(data: [u8], sha256: Option<str>) fails { UpdateError } {
+    if data.len < 2 || data[0] != 'M' || data[1] != 'Z' { fail UpdateError { text: "the download isn't a program" } }
+    let .Some(expected) = sha256 else { return }
+    if !std.text.eq_ignore_ascii_case(std.enc.hex_32(std.crypto.sha256(data)), expected) {
+        fail UpdateError { text: "the download was damaged on its way" }
+    }
+}
+
+/// Deletes the version an update replaced, once it has ended.
+pub fn remove_replaced() needs { std.os.Libc, std.sys.Fs } {
+    let .Some(exe) = exe_path() else { return }
+    if (try std.sys.Fs.exists("$exe.old")) is .Ok(true) { let _ = try std.sys.Fs.remove("$exe.old") }
+}
+
+/// Updates from the command line, asking first unless `always`. Returns whether the new version was
+/// started, and this one is to end.
+pub fn update_from_console(token: Option<str>, always: bool) -> bool
+    needs { Kernel, Shell, http.Client, std.Log, std.Unsafe, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { UpdateError } {
+    std.Log.info("checking for updates")
+    let .Some(release) = check_for_update(token)? else {
+        std.Log.info("already up-to-date")
+        return false
+    }
+    say("\nA new version is out: $VERSION -> ${release.version}\n  ${release.url}\n\nIt's downloaded and replaces the archiver you're running.\n")
+    if !always && !confirm("Do you want to continue? [Y/n] ") { fail UpdateError { text: "the update was declined" } }
+    let shown: u64 = 101
+    let .Some(exe) = exe_path() else { fail UpdateError { text: "couldn't find where the archiver is" } }
+    install_update(release, exe, { p =>
+        if p.total is .Some(total) && total > 0 {
+            let percent = p.got * 100 / total
+            if percent != shown {
+                shown = percent
+                say("\rDownloading… $percent%")
+            }
+        }
+        true
+    })?
+    say("\n")
+    std.Log.info("updated to ${release.version}")
+    restart_updated() catch { e => fail UpdateError { text: "couldn't start the new version: ${e.text}" } }
+    true
+}
+
+test "newer versions are told from older ones" {
+    assert is_newer("0.20.0", "0.21.0") && is_newer("0.20.0", "1.0.0") && is_newer("0.9.9", "0.10.0")
+    assert !is_newer("0.20.0", "0.20.0") && !is_newer("0.20.1", "0.20.0") && !is_newer("0.20.0", "soon")
+    assert is_newer("1.0.0-beta.2", "1.0.0-beta.10") && is_newer("1.0.0-beta", "1.0.0") && !is_newer("1.0.0", "1.0.0-beta")
+    assert is_newer("1.0.0-1", "1.0.0-alpha") && is_newer("1.0.0-alpha", "1.0.0-alpha.1") && !is_newer("1.0.0", "1.0.0+build")
+}
+
+test "any exe in a release is an update" {
+    let list = "[{\"tag_name\":\"v0.22.0\",\"assets\":[{\"name\":\"reliquary-archiver-linux-x64\",\"browser_download_url\":\"l\"}]},{\"tag_name\":\"v0.21.0\",\"assets\":[{\"name\":\"reliquary-archiver-linux-x64\",\"browser_download_url\":\"l\"},{\"name\":\"reliquary-archiver.exe\",\"browser_download_url\":\"w\",\"digest\":\"sha256:ab\"}]}]"
+    assert latest_release(std.bytes.of_str(list))? == .Some(Release { version: "0.21.0", url: "w", sha256: .Some("ab") })
+    assert latest_release(b"[]")? is .None
+}
+
+test "a download that isn't the program is refused" {
+    let page = try check_program(b"<html>", .None)
+    assert page is .Err(_)
+    let other = try check_program(b"MZ", .Some("00"))
+    assert other is .Err(_)
+    check_program(b"MZ", .Some(std.enc.hex_32(std.crypto.sha256(b"MZ"))))?
+}

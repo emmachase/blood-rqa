@@ -1,0 +1,437 @@
+/// The settings sheet. Every change applies and saves at once, except the port, which is only saved once the
+/// server could open it.
+namespace rqa.gui
+
+/// The narrowest window the sheet has the background beside the other settings in
+priv const SPLIT: f32 = 900.0
+/// The sheet's width in a narrower window
+priv const NARROW: f32 = 420.0
+/// The width of the other settings beside the background
+priv const LEFT: f32 = 400.0
+
+/// The sheet's width in a window, and the room the background's settings have in it.
+pub fn settings_width(page: f32) -> (f32, f32) {
+    if page < SPLIT { return (std.f32.min(NARROW, page - 36.0), std.f32.min(NARROW, page - 36.0) - 44.0) }
+    let width = std.f32.min(page - 36.0, 1040.0)
+    (width, width - LEFT - 1.0 - 44.0)
+}
+
+fn settings_sheet(mut a: App, mut ui: sp.Ui, t: Theme) {
+    let was = a.panel == .Some(Panel.Settings)
+    // As tall as the window leaves room for under the sheet's title
+    let tall = std.f32.clamp(ui.size.y - TITLE_STRIP - 170.0, 320.0, 900.0)
+    let (width, room) = settings_width(ui.size.x)
+    let split = ui.size.x >= SPLIT
+    let open = sheet(mut ui, t, "Settings", was, width) { ui =>
+        // A wide window has the background on the right, with room for its preview, and the rest on the left; a
+        // narrow one has them all in one column, the background after the appearance
+        if split {
+            ui.row(w: .Fill, align: .Stretch) { ui =>
+                ui.col(key: "settings-general", scroll_y: true, w: .Px(LEFT), max_h: tall, pad_t: 16.0, fade_ends: 12.0) { ui =>
+                    appearance(mut a, mut ui, t)
+                    other_settings(mut a, mut ui, t)
+                }
+                ui.block(w: .Px(1.0), bg: t.line)
+                ui.col(key: "settings-background", scroll_y: true, w: .Fill, min_w: 0.0, max_h: tall, pad_t: 16.0, fade_ends: 12.0) { ui => background_settings(mut a, mut ui, room, t) }
+            }
+        } else {
+            ui.col(key: "settings-body", scroll_y: true, w: .Fill, max_h: tall, pad_t: 16.0, fade_ends: 12.0) { ui =>
+                appearance(mut a, mut ui, t)
+                background_settings(mut a, mut ui, room, t)
+                other_settings(mut a, mut ui, t)
+            }
+        }
+    }
+    if was && !open {
+        a.panel = .None
+        a.background.trial = .None
+    }
+}
+
+priv fn other_settings(mut a: App, mut ui: sp.Ui, t: Theme) {
+    live_sync_settings(mut a, mut ui, t)
+    window_settings(mut a, mut ui, t)
+    if a.updates_supported { update_settings(mut a, mut ui, t) }
+}
+
+priv fn section(mut ui: sp.Ui, t: Theme, title: str, body: (mut sp.Ui) -> ()) {
+    ui.col(key: title.clone(), w: .Fill, pad_x: 22.0, pad_b: 22.0, gap: 12.0) { ui =>
+        ui.text(title, .{ role: .Heading, ..GROUP.ink(t.accent) })
+        body(mut ui)
+    }
+}
+
+/// A setting: its name, and under it what it means if there's more to say, on the left; its control on the right.
+priv fn setting_row(mut ui: sp.Ui, t: Theme, label: str, detail: str, control: (mut sp.Ui) -> ()) {
+    ui.row(key: label.clone(), w: .Fill, gap: 12.0, align: .Center) { ui =>
+        ui.col(w: .Fill, min_w: 0.0, gap: 2.0) { ui =>
+            ui.text(label, BODY.ink(t.text))
+            if !detail.is_empty() { note(mut ui, t, detail) }
+        }
+        control(mut ui)
+    }
+}
+
+/// A setting that's on or off. True when it was just changed.
+priv fn toggle(mut ui: sp.Ui, t: Theme, label: str, detail: str, mut on: bool) -> bool {
+    let changed = false
+    setting_row(mut ui, t, label, detail) { ui => changed = switch(mut ui, t, label, mut on) }
+    changed
+}
+
+/// A line of small print under a setting.
+priv fn note(mut ui: sp.Ui, t: Theme, content: str) { ui.text(content, SMALL.ink(t.faint)) }
+
+/// A [[note]] that something went wrong.
+priv fn error_note(mut ui: sp.Ui, t: Theme, content: str) { ui.text(content, .{ role: .Alert, ..SMALL.ink(t.bad) }) }
+
+priv fn live_sync_settings(mut a: App, mut ui: sp.Ui, t: Theme) {
+    section(mut ui, t, "Live sync") { ui =>
+        setting_row(mut ui, t, "Port", "") { ui =>
+            ui.row(gap: 8.0, align: .Center) { ui =>
+                let _ = ui.text_field("Port", mut a.port.edit, hint: "23313", style: field_style(t, .Px(120.0), a.port.error is .Some(_)))
+                let entered = ui.submitted()
+                if pill(mut ui, t, "Apply", off: !(a.port_edited() && a.port.pending is .None)) || entered { a.apply_port() }
+            }
+        }
+        if a.port.error is .Some(error) { error_note(mut ui, t, error) } else if a.port.pending is .Some(port) { note(mut ui, t, "Switching to port $port…") } else { note(mut ui, t, "Port 0 picks a free port.") }
+    }
+}
+
+priv fn window_settings(mut a: App, mut ui: sp.Ui, t: Theme) {
+    section(mut ui, t, "Window") { ui =>
+        if a.has_tray && toggle(mut ui, t, "Close to tray", "Live sync keeps running", mut a.settings.close_to_tray) { a.save_settings() }
+        if toggle(mut ui, t, "Start minimized", "", mut a.settings.start_minimized) { a.save_settings() }
+        // Saved once Windows took it
+        let on = a.settings.run_on_start
+        if toggle(mut ui, t, "Start with Windows", "", mut on) { a.order(.RunOnStart(on)) }
+        if a.run_on_start_error is .Some(error) { error_note(mut ui, t, "Couldn't update: $error") }
+        if toggle(mut ui, t, "Start as administrator", "Works without Npcap, but Windows asks every time", mut a.settings.start_as_admin) { a.save_settings() }
+    }
+}
+
+/// The fit modes in the order the settings offer them, with their labels.
+priv const FIT_CHOICES: [(ImageFit, str); 5] = [(ImageFit.Cover, "Cover"), (ImageFit.Contain, "Fit"), (ImageFit.Fill, "Stretch"), (ImageFit.ScaleDown, "Shrink"), (ImageFit.None, "Original")]
+
+priv fn appearance(mut a: App, mut ui: sp.Ui, t: Theme) {
+    section(mut ui, t, "Appearance") { ui =>
+        setting_row(mut ui, t, "Theme", "") { ui =>
+            let names: Vec<str> = [m.name() for m in THEMES]
+            let now: u64 = 0
+            for i in 0..THEMES.len { if THEMES[i] == a.settings.theme { now = i } }
+            if segments(mut ui, t, "Theme", now, names) is .Some(i) {
+                a.settings.theme = THEMES[i]
+                a.save_settings()
+            }
+        }
+        setting_row(mut ui, t, "Accent", a.settings.accent.name()) { ui => accent_picker(mut a, mut ui, t) }
+        setting_row(mut ui, t, "Card position", a.settings.card_anchor.label()) { ui => anchor_picker(mut a, mut ui, t) }
+    }
+}
+
+/// A face down tile from each accent's set, its back in that set's color. The chosen one stands a little
+/// taller, with a mark under it.
+priv fn accent_picker(mut a: App, mut ui: sp.Ui, t: Theme) {
+    let accent = a.settings.accent
+    ui.choices("Accent", flow: .Row, gap: 2.0, align: .End) { ui =>
+        for i in 0..ACCENTS.len {
+            let one = ACCENTS[i]
+            let on = one == a.settings.accent
+            ui.choice(key: one.name(), label: one.name(), w: .Px(26.0), h: .Px(40.0), flow: .Column, gap: 4.0, align: .Center, justify: .End, radius: 4.0, hover: .{ bg: t.text.alpha(0.08) }) { ui =>
+                let _ = ui.choose(mut accent, one)
+                let (back, edge) = tile_back(one, t.dark)
+                if on { tile(mut ui, 18.0, 23.0, face_down(back, edge, t)) } else { tile(mut ui, 16.0, 20.0, face_down(back, edge, t)) }
+                ui.block(w: .Px(12.0), h: .Px(2.0), radius: 1.0, bg: t.text.alpha(if on { 1.0 } else { 0.0 }))
+                ui.tip(one.name())
+            }
+        }
+    }
+    if accent != a.settings.accent {
+        a.settings.accent = accent
+        a.save_settings()
+    }
+}
+
+/// A small window with nine spots to put the cards in. The chosen spot shows the cards as a tile, the others are dots
+/// to click.
+priv fn anchor_picker(mut a: App, mut ui: sp.Ui, t: Theme) {
+    let anchor = a.settings.card_anchor
+    ui.choices("Card position", flow: .Grid, cols: 3, w: .Px(102.0), pad: 4.0, gap: 2.0, radius: 4.0, bg: t.well, border: 1.0, border_color: t.accent_line) { ui =>
+        for i in 0..ANCHORS.len {
+            let one = ANCHORS[i]
+            let on = one == a.settings.card_anchor
+            ui.choice(key: one.label(), label: one.label(), w: .Fill, h: .Px(22.0), align: .Center, justify: .Center, radius: 4.0, hover: .{ bg: t.accent.alpha(0.12) }) { ui =>
+                let _ = ui.choose(mut anchor, one)
+                // The cards, as the tile they are
+                if on {
+                    ui.stack(shadow: sp.Shadow { blur: 8.0, color: t.accent.alpha(0.5) }) { ui => tile(mut ui, 12.0, 15.0, face_up(t)) }
+                } else { ui.block(w: .Px(5.0), h: .Px(5.0), radius: 2.5, bg: t.faint) }
+            }
+        }
+    }
+    if anchor != a.settings.card_anchor {
+        a.settings.card_anchor = anchor
+        a.save_settings()
+    }
+}
+
+priv fn background_settings(mut a: App, mut ui: sp.Ui, room: f32, t: Theme) {
+    section(mut ui, t, "Background") { ui =>
+        image_row(mut a, mut ui, t)
+        if a.settings.background_image.is_empty() {
+            note(mut ui, t, "Shown faded behind the window.")
+            return
+        }
+        if a.background.loading is .Some(_) { note(mut ui, t, "Loading…") }
+        if a.background.error is .Some(error) { error_note(mut ui, t, "Couldn't load that image: $error") }
+        placement(mut a, mut ui, t)
+        setting_row(mut ui, t, "Fit", "") { ui =>
+            let names: Vec<str> = [f.1.clone() for f in FIT_CHOICES]
+            let now: u64 = 0
+            for i in 0..FIT_CHOICES.len { if FIT_CHOICES[i].0 == a.settings.image_fit { now = i } }
+            if segments(mut ui, t, "Fit", now, names) is .Some(i) {
+                a.settings.image_fit = FIT_CHOICES[i].0
+                a.save_settings()
+            }
+        }
+        // Side by side when there's room for both
+        let beside = room >= 520.0
+        ui.col(key: "sliders", flow: if beside { .Row } else { .Column }, w: .Fill, gap: if beside { 28.0 } else { 12.0 }) { ui =>
+            let usual = Settings {}
+            let zoom = zoom_along(a.settings.background_zoom)
+            match slider_row(mut ui, t, "Zoom", mut zoom, a.settings.background_zoom, usual.background_zoom) {
+                .Moved => a.set_background_zoom(zoom_at(zoom))
+                .Reset => a.set_background_zoom(usual.background_zoom)
+                .Still => {}
+            }
+            let opacity = a.settings.background_opacity
+            match slider_row(mut ui, t, "Opacity", mut opacity, a.settings.background_opacity, usual.background_opacity) {
+                .Moved => a.set_background_opacity(opacity)
+                .Reset => a.set_background_opacity(usual.background_opacity)
+                .Still => {}
+            }
+        }
+        if toggle(mut ui, t, "Fade top and bottom", "Darkens the image behind the header and footer so they stay readable.", mut a.settings.background_vignette) { a.save_settings() }
+        fill_picker(mut a, mut ui, room, t)
+    }
+}
+
+priv enum Slid { Still, Moved, Reset }
+
+/// A setting's name, its slider, its value, and a button back to the default when it's been changed.
+priv fn slider_row(mut ui: sp.Ui, t: Theme, name: str, mut along: f32, value: f32, usual: f32) -> Slid {
+    let done: Slid = .Still
+    let low = std.text.ascii_lower_str(name)
+    ui.row(key: name.clone(), w: .Share(1.0), min_w: 0.0, gap: 12.0, align: .Center) { ui =>
+        ui.text(name, .{ w: .Px(64.0), ..BODY.ink(t.text) })
+        if ui.slider("Background $low", mut along, sp.range(0.0, 1.0), w: .Fill, min_w: 0.0) { done = .Moved }
+        ui.row(gap: 2.0, align: .Center) { ui =>
+            ui.text(whole_percent(value), .{ w: .Px(44.0), features: "tnum", ..LABEL.ink(t.muted) })
+            // The button's room stays when it's hidden, so the slider doesn't jump
+            ui.stack(w: .Px(24.0), h: .Px(24.0)) { ui => if value != usual && small_button(mut ui, t, "reset", RESET, "Reset $low to ${whole_percent(usual)}") { done = .Reset } }
+        }
+    }
+    done
+}
+
+priv fn whole_percent(share: f32) -> str { "${std.f32.round(share * 100.0).to_i64()}%" }
+
+/// How far along the zoom slider a zoom is. It's even in doublings, so 50% to 100% takes as much of it as 100%
+/// to 200%.
+pub fn zoom_along(zoom: f32) -> f32 {
+    let (least, most) = (std.f32.log2(LEAST_ZOOM), std.f32.log2(MOST_ZOOM))
+    std.f32.clamp((std.f32.log2(std.f32.max(zoom, 0.0001)) - least) / (most - least), 0.0, 1.0)
+}
+
+/// The zoom at a place along its slider.
+pub fn zoom_at(along: f32) -> f32 {
+    let (least, most) = (std.f32.log2(LEAST_ZOOM), std.f32.log2(MOST_ZOOM))
+    std.f32.pow(2.0, least + along * (most - least))
+}
+
+/// The image chosen, as a thumbnail with its name and size, and the buttons to change it.
+priv fn image_row(mut a: App, mut ui: sp.Ui, t: Theme) {
+    let chosen = !a.settings.background_image.is_empty()
+    ui.row(key: "image", w: .Fill, gap: 12.0, align: .Center) { ui =>
+        let picture = if a.background.shown is .Some(image) { image.image } else { sp.ImageId {} }
+        ui.block(w: .Px(56.0), h: .Px(38.0), radius: 5.0, bg: t.well, border: 1.0, border_color: t.line, label: " ", image: picture, fit: .Stretch)
+        ui.col(w: .Fill, min_w: 0.0, gap: 2.0) { ui =>
+            ui.text(if chosen { file_name(a.settings.background_image) } else { "No image" }, .{ lines: 1, ..BODY.ink(if chosen { t.text } else { t.faint }) })
+            if a.background.shown is .Some(image) { ui.text("${image.size.x.to_u32()} × ${image.size.y.to_u32()}", SMALL.ink(t.faint)) }
+        }
+        if chosen && pill(mut ui, t, "Remove", kind: .Quiet) { a.remove_background() }
+        if pill(mut ui, t, if chosen { "Change…" } else { "Choose image…" }, key: "choose-background") { a.order(.Ask(.Background)) }
+    }
+}
+
+/// The preview the settings have, in a window.
+pub fn App.trial(a: App) -> Option<Trial> {
+    let .Some(image) = a.background.shown else { return .None }
+    .Some(Trial.new(settings_width(a.page.x).1, a.page, sp.vec2(image.size.x / a.scale, image.size.y / a.scale)))
+}
+
+/// Where the image sits, as a preview to place it on. Dragging the image moves it; dragging the pin picks the
+/// point that holds still when the window resizes, the image staying put; dragging the frame's corner tries the
+/// window at another size; and Ctrl + scroll zooms.
+priv fn placement(mut a: App, mut ui: sp.Ui, t: Theme) {
+    let .Some(stage) = a.trial() else { return }
+    ui.col(key: "background-placement", w: .Fill, gap: 8.0) { ui =>
+        ui.stack(
+            key: "background-stage", label: "Where the image sits in the window", role: .Slider, w: .Px(stage.size.x), h: .Px(stage.size.y), radius: 8.0, clip: true, bg: t.well, border: 1.0, border_color: t.line
+            pressable: true, focusable: true, cursor: .Move, focus: ui.theme.ring_look()
+        ) { ui =>
+            let at = ui.at()
+            if ui.press_started() { a.background.grab = .Some(stage.grab_at(a, at)) }
+            let by = ui.drag_total()
+            let ended = ui.drag_ended()
+            if by != (sp.Vec2 {}) || ended { stage.pull(mut a, Pull { at, from: sp.vec2(at.x - by.x, at.y - by.y), over: ended }) } else if !ui.pressed() { a.background.grab = .None }
+            for (key, step) in [(sp.Key.Left, sp.vec2(-1.0, 0.0)), (sp.Key.Right, sp.vec2(1.0, 0.0)), (sp.Key.Up, sp.vec2(0.0, -1.0)), (sp.Key.Down, sp.vec2(0.0, 1.0))] { if ui.key(key) { stage.nudge(mut a, step) } }
+            let pinch = ui.pinch()
+            if pinch != 1.0 { a.set_background_zoom(a.settings.background_zoom * pinch) }
+            staged_image(a, mut ui, stage, t)
+        }
+        let targeted = a.settings.background_target is .Some(_)
+        ui.row(w: .Fill, gap: 12.0, align: .Start) { ui =>
+            ui.text(
+                if targeted { "Drag to move. Drag the pin to change the anchor point. Resize from the corner to preview." } else { "Drag to move. Drag the pin to set an anchor point. Resize from the corner to preview." },
+                .{ w: .Fill, min_w: 0.0, ..SMALL.ink(t.faint) },
+            )
+            ui.row(gap: 4.0, align: .Center) { ui =>
+                if targeted && pill(mut ui, t, "Unpin", kind: .Quiet) { stage.unpin(mut a) }
+                if a.background.trial is .Some(_) && pill(mut ui, t, "Back to this window", kind: .Quiet) { a.background.trial = .None }
+            }
+        }
+        // Stretched to the window and not zoomed, it's the same wherever it's placed
+        if a.settings.image_fit == .Fill && a.settings.background_zoom == 1.0 { note(mut ui, t, "Zoom to reposition a stretched image.") }
+    }
+}
+
+/// The whole image, dim, then the window over it as it shows, with the pin and the handle on its corner.
+priv fn staged_image(a: App, mut ui: sp.Ui, stage: Trial, t: Theme) {
+    let .Some(image) = a.background.shown else { return }
+    let k = stage.k
+    let window = stage.window(a)
+    let from = stage.origin(window)
+    let frame = sp.vec2(window.x * k, window.y * k)
+    let whole = a.wall_rect(image, window)
+    let r = sp.rect(whole.x * k, whole.y * k, whole.w * k, whole.h * k)
+    // Where the pin is: dragged out past the window's edges, where it's held; else where it's kept
+    let out: Option<sp.Vec2> = if a.background.grab is .Some(.Pin { out, .. }) { out } else { .None }
+    let pin = stage.pin(a)
+    let at = if out is .Some(o) { sp.vec2(o.x * k, o.y * k) } else { sp.vec2(pin.x * frame.x, pin.y * frame.y) }
+    // Faint crosshairs through where in the window the pin goes, once it's let go, so it reads against any image
+    let hair = (if a.background.mean.luminance() > 0.45 { sp.BLACK } else { sp.WHITE }).alpha(0.35)
+    ui.block(place: .Absolute, left: from.x + r.x, top: from.y + r.y, w: .Px(r.w), h: .Px(r.h), label: " ", image: image.image, fit: .Stretch, opacity: 0.3, ghost: true, motion: .None, layout_motion: .None)
+    ui.stack(key: "frame", place: .Absolute, left: from.x, top: from.y, w: .Px(frame.x), h: .Px(frame.y), clip: true, bg: t.bg, ghost: true, motion: .None, layout_motion: .None) { ui =>
+        wall(mut ui, image, Wall { at: r, cover: a.cover_rect(image, frame), size: frame, fill: a.settings.background_fill, color: a.background_color(sp.BLACK), scale: k, reach: k })
+        ui.block(place: .Absolute, left: std.f32.clamp(at.x, 0.0, frame.x), top: 0.0, bottom: 0.0, w: .Px(1.0), bg: hair, layout_motion: .None)
+        ui.block(place: .Absolute, top: std.f32.clamp(at.y, 0.0, frame.y), left: 0.0, right: 0.0, h: .Px(1.0), bg: hair, layout_motion: .None)
+    }
+    ui.block(place: .Absolute, left: from.x - 1.0, top: from.y - 1.0, w: .Px(frame.x + 2.0), h: .Px(frame.y + 2.0), radius: 2.0, border: 1.5, border_color: t.accent, ghost: true, layout_motion: .None)
+    // The pinned point on the image, when the image's edges keep it from reaching the pin
+    let anchor = a.settings.background_anchor
+    let point = sp.vec2(r.x + anchor.x * r.w, r.y + anchor.y * r.h)
+    if out is .None && std.f32.hypot(point.x - at.x, point.y - at.y) > 3.0 {
+        ui.block(place: .Absolute, left: from.x + point.x - 4.0, top: from.y + point.y - 4.0, w: .Px(8.0), h: .Px(8.0), radius: 4.0, bg: sp.WHITE.alpha(0.8), ghost: true, layout_motion: .None)
+    }
+    // A ring, with a dot in it once it has a place of its own in the window
+    ui.stack(
+        place: .Absolute, left: from.x + at.x - 8.0, top: from.y + at.y - 8.0, w: .Px(16.0), h: .Px(16.0), radius: 8.0, bg: sp.BLACK.alpha(0.5), border: 2.0, border_color: sp.WHITE, shadow: sp.Shadow { blur: 4.0, color: sp.BLACK.alpha(0.6) }
+        align: .Center, justify: .Center, cursor: .Grab, layout_motion: .None
+    ) { ui => if a.settings.background_target is .Some(_) { ui.block(w: .Px(6.0), h: .Px(6.0), radius: 3.0, bg: t.accent) } }
+    ui.block(place: .Absolute, left: from.x + frame.x - 5.0, top: from.y + frame.y - 5.0, w: .Px(10.0), h: .Px(10.0), radius: 2.0, bg: t.accent, border: 1.0, border_color: sp.WHITE, cursor: .ResizeNwse, layout_motion: .None)
+}
+
+/// What fills the window around an image smaller than it: each choice as a tile showing the image with that fill
+/// around it.
+priv fn fill_picker(mut a: App, mut ui: sp.Ui, room: f32, t: Theme) {
+    if !a.background.is_shown() { return }
+    let s = a.settings.clone()
+    // Zoomed out, even a covering fit leaves room around the image
+    let covers = (s.image_fit == .Cover || s.image_fit == .Fill) && s.background_zoom >= 1.0
+    let wide = (room - 24.0) / 4.0
+    // Taller as they widen, short of crowding out what follows
+    let high = std.f32.clamp(wide * 0.62, 58.0, 80.0)
+    ui.col(key: "background-fill", w: .Fill, gap: 8.0, opacity: if covers { 0.55 } else { 1.0 }) { ui =>
+        ui.col(gap: 2.0) { ui =>
+            ui.text("Around the image", BODY.ink(t.text))
+            note(mut ui, t, if covers { "Not visible at this fit. Try Fit, Shrink, Original, or zoom out." } else { "Fills the space around the image." })
+        }
+        let fill = s.background_fill
+        ui.choices("Around the image", flow: .Grid, cols: 4, w: .Fill, gap: 8.0, gap_cross: 10.0) { ui =>
+            for i in 0..FILLS.len {
+                let one = FILLS[i]
+                let on = one == s.background_fill
+                ui.choice(key: one.label(), w: .Fill, min_w: 0.0, flow: .Column, gap: 5.0) { ui =>
+                    let _ = ui.choose(mut fill, one)
+                    ui.stack(w: .Fill, h: .Px(high), radius: 6.0, clip: true, bg: t.bg, border: if on { 2.0 } else { 1.0 }, border_color: if on { t.accent } else { t.line }) { ui =>
+                        if a.background.shown is .Some(image) {
+                            // In each tile the image small in the middle, so there's room around it to fill
+                            let k = std.f32.min(wide * 0.56 / image.size.x, high * 0.56 / image.size.y)
+                            let (w, h) = (image.size.x * k, image.size.y * k)
+                            // Blurs as strong as in a window a few times the tile's size, so the fills read apart
+                            wall(mut ui, image, Wall { at: sp.rect((wide - w) / 2.0, (high - h) / 2.0, w, h), cover: place(.Cover, 1.0, image.size, sp.vec2(wide, high), sp.vec2(0.5, 0.5), .None), size: sp.vec2(wide, high), fill: one, color: a.background_color(t.bg), scale: 0.25, reach: 0.05 })
+                        }
+                    }
+                    ui.text(one.label(), .{ lines: 1, ..SMALL.ink(if on { t.text } else { t.muted }) })
+                }
+            }
+        }
+        if fill != s.background_fill {
+            a.settings.background_fill = fill
+            a.save_settings()
+        }
+        if fill == .Color && !covers { color_settings(mut a, mut ui, room, t) }
+    }
+}
+
+/// The color around the image: picked on the picker, typed as a code, or one of the image's own edge colors, black,
+/// white or the window's own.
+priv fn color_settings(mut a: App, mut ui: sp.Ui, room: f32, t: Theme) {
+    ui.col(key: "background-color", w: .Fill, pad_t: 6.0, gap: 12.0) { ui =>
+        if a.background.dropper { dropper(mut a, mut ui, room, t) }
+        ui.row(w: .Fill, align: .Center) { ui =>
+            ui.text("Color around the image", .{ w: .Fill, ..KIT_SMALL.ink(t.text) })
+            let can_drop = a.background.shown is .Some(p) && p.sample is .Some(_)
+            if can_drop && small_button(mut ui, t, "color-dropper", EYEDROPPER, "Pick a color from the image", 28.0) { a.background.dropper = !a.background.dropper }
+        }
+        let swatches: Vec<sp.Color> = [t.bg, sp.BLACK, sp.WHITE]
+        if a.background.shown is .Some(image) && image.edges is .Some(edges) { for edge in edges { swatches.push(edge) } }
+        let color = a.background_color(t.bg)
+        if ui.color_picker("Color around the image", mut color, swatches: swatches, style: .{ w: .Fill }) { a.set_background_color(color) }
+    }
+}
+
+/// The image to pick a color from with the eyedropper, as wide as the sheet: pressing picks the color under the
+/// pointer, dragging picks as it goes, and letting go puts the eyedropper away.
+priv fn dropper(mut a: App, mut ui: sp.Ui, room: f32, t: Theme) {
+    let (picture, own) = if a.background.shown is .Some(image) { (image.image, image.size) } else { return }
+    let high = std.f32.min(room * own.y / own.x, 240.0)
+    let wide = high * own.x / own.y
+    ui.col(key: "dropper", w: .Fill, gap: 6.0, align: .Center) { ui =>
+        ui.stack(label: "Pick a color from the image", role: .Button, w: .Px(wide), h: .Px(high), radius: 6.0, clip: true, border: 2.0, border_color: t.accent, image: picture, fit: .Stretch, pressable: true, cursor: .Crosshair) { ui =>
+            let at = ui.at()
+            if ui.pressed() || ui.press_started() { a.pick_background_color(sp.vec2(std.f32.clamp(at.x / wide, 0.0, 1.0), std.f32.clamp(at.y / high, 0.0, 1.0))) }
+            if ui.clicked() || ui.drag_ended() { a.background.dropper = false }
+        }
+        note(mut ui, t, "Click to pick a color.")
+    }
+}
+
+priv fn update_settings(mut a: App, mut ui: sp.Ui, t: Theme) {
+    let (status, bad): (str, bool) = match a.update {
+        .Idle => ("Version ${rqa.VERSION}", false)
+        .Checking => ("Checking for updates…", false)
+        .UpToDate => ("Version ${rqa.VERSION} is the latest", false)
+        .Available(latest) => ("Version $latest available (you have ${rqa.VERSION})", false)
+        .Installing => ("Installing…", false)
+        .Failed(error) => ("Couldn't update: $error", true)
+    }
+    section(mut ui, t, "Updates") { ui =>
+        if toggle(mut ui, t, "Install updates automatically", "", mut a.settings.always_update) { a.save_settings() }
+        ui.row(w: .Fill, gap: 8.0, align: .Center) { ui =>
+            ui.text(status, .{ w: .Fill, min_w: 0.0, ..SMALL.ink(if bad { t.bad } else { t.muted }) })
+            if a.update is .Available(_) { if pill(mut ui, t, "Update", kind: .Primary) { a.install_update() } } else if pill(mut ui, t, "Check now", off: a.update is .Checking || a.update is .Installing) { a.check_for_update() }
+        }
+    }
+}

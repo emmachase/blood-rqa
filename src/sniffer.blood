@@ -1,0 +1,164 @@
+/// Decodes the game's connections from the frames of one capture source.
+namespace rqa
+
+/// A command of the game: what kind, and its protobuf payload.
+pub struct Command {
+    pub id: u16
+    pub header: Vec<u8> = []
+    pub data: Vec<u8> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum CommandError {
+    CutOff,
+    /// No key for this game version
+    UnknownVersion(u32),
+    /// The connection's key doesn't decrypt it
+    WrongKey,
+}
+
+pub fn CommandError.text(e: CommandError) -> str {
+    match e {
+        .CutOff => "the command is cut off",
+        .UnknownVersion(v) => "decryption key is missing for command (version $v)",
+        .WrongKey => "decrypted version does not match expected version",
+    }
+}
+
+pub enum GamePacket {
+    HandshakeRequested,
+    HandshakeEstablished { conv: u32 },
+    Disconnected,
+    Command { conv: u32, command: Command },
+    BadCommand { conv: u32, error: CommandError },
+}
+
+/// Why a frame couldn't be decoded.
+@derive(Copy, Eq, Show)
+pub enum SniffError {
+    Frame(FrameError),
+    PayloadTooShort,
+    Kcp(KcpError),
+}
+
+pub fn SniffError.text(e: SniffError) -> str {
+    match e {
+        .Frame(f) => f.text(),
+        .PayloadTooShort => "packet payload too short",
+        .Kcp(k) => k.text(),
+    }
+}
+
+/// Connection management packets are at most this long, KCP ones longer.
+priv const MAX_CONTROL: u64 = 20
+priv const REQUEST_HANDSHAKE: u32 = 0xFF
+priv const DISCONNECT: u32 = 404
+
+/// Magic, id, header length, data length. The magic that ends a command isn't checked.
+priv const COMMAND_HEADER: u64 = 12
+priv const COMMAND_TAIL: u64 = 4
+
+priv struct Conversation {
+    sent: Kcp
+    received: Kcp
+    key: Option<Vec<u8>> = .None
+    /// Sent with the session key before the capture learned it, still encrypted
+    waiting: Vec<Vec<u8>> = []
+}
+
+priv fn Conversation.new(conv: u32) -> Conversation {
+    Conversation { sent: Kcp { conv }, received: Kcp { conv } }
+}
+
+pub struct Sniffer { priv conversations: Map<u32, Conversation> }
+
+pub fn Sniffer.new() -> Sniffer { Sniffer { conversations: [] } }
+
+pub fn Sniffer.receive(mut s: Sniffer, frame: [u8]) -> Vec<GamePacket> fails { SniffError } {
+    let found = find_datagram(frame) catch { e => fail .Frame(e) }
+    let payload = frame[found.start..found.end]
+    if payload.len() <= MAX_CONTROL {
+        if payload.len() < 4 { fail .PayloadTooShort }
+        let code = be32(payload, 0)
+        if code == REQUEST_HANDSHAKE { return [.HandshakeRequested] }
+        if code == DISCONNECT { return [.Disconnected] }
+        if payload.len() < 8 { fail .PayloadTooShort }
+        let conv = be32(payload, 4)
+        s.conversations.insert(conv, Conversation.new(conv))
+        return [.HandshakeEstablished { conv }]
+    }
+
+    let conv = conversation_of(payload) catch { e => fail .Kcp(e) }
+    // A connection that was there before the capture has no handshake
+    let c = s.conversations.remove(conv) ?? Conversation.new(conv)
+    let packets = try c.receive(conv, found.direction, payload)
+    s.conversations.insert(conv, move c)
+    match move packets {
+        .Ok(p) => p,
+        .Err(e) => fail .Kcp(e),
+    }
+}
+
+priv fn Conversation.receive(mut c: Conversation, conv: u32, direction: Direction, payload: [u8])
+    -> Vec<GamePacket> fails { KcpError }
+{
+    let messages = if direction == .Sent { c.sent.receive(payload)? } else { c.received.receive(payload)? }
+    let packets: Vec<GamePacket> = []
+    // Commands that waited for the session key come after everything this packet brought
+    let freed: Vec<GamePacket> = []
+    for message in move messages {
+        let opened = try c.open(direction, move message)
+        match move opened {
+            .Err(error) => packets.push(.BadCommand { conv, error }),
+            .Ok(command) => {
+                if command.id == rqa.wire.PLAYER_GET_TOKEN_SC_RSP {
+                    c.change_key(command, conv, mut freed)
+                }
+                packets.push(.Command { conv, command: move command })
+            },
+        }
+    }
+    for packet in move freed { packets.push(move packet) }
+    packets
+}
+
+/// Switches to the key the server announced, and decrypts what waited for it.
+priv fn Conversation.change_key(mut c: Conversation, token: Command, conv: u32, mut freed: Vec<GamePacket>) {
+    // A token that can't be read is reported by the exporter
+    let answer = rqa.wire.PlayerGetTokenScRsp.decode(token.data) catch { proto.Error { .. } => return }
+    c.key = .Some(session_key(answer.secret_key_seed))
+    let waiting = std.mem.take(mut c.waiting)
+    for message in move waiting {
+        // One the key still doesn't fit waits on
+        let opened = try c.open(.Sent, move message)
+        match move opened {
+            .Ok(command) => freed.push(.Command { conv, command: move command }),
+            .Err(_) => {},
+        }
+    }
+}
+
+priv fn Conversation.open(mut c: Conversation, direction: Direction, move message: Vec<u8>)
+    -> Command fails { CommandError }
+{
+    if message.len() < COMMAND_HEADER + COMMAND_TAIL { fail .CutOff }
+    if c.key is .None {
+        let version = game_version(message)
+        c.key = initial_key(version)
+        if c.key is .None { fail .UnknownVersion(version) }
+    }
+    let plain = message.clone()
+    if c.key is .Some(key) { decrypt(key, mut plain) }
+    if game_version(plain) != 0 {
+        if direction == .Sent { c.waiting.push(move message) }
+        fail .WrongKey
+    }
+    let header_end = COMMAND_HEADER + be16(plain, 6).to_u64()
+    let data_end = header_end + be32(plain, 8).to_u64()
+    if data_end > plain.len() { fail .CutOff }
+    Command {
+        id: be16(plain, 4),
+        header: plain[COMMAND_HEADER..header_end].to_vec(),
+        data: plain[header_end..data_end].to_vec(),
+    }
+}

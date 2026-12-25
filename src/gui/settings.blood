@@ -1,0 +1,468 @@
+/// What the user can change, and the file it's kept in: `settings.json` in the config folder, the same
+/// file the Rust version reads and writes.
+namespace rqa.gui
+
+/// How a custom background image fills the window
+@derive(Copy, Eq)
+pub enum ImageFit {
+    /// Stretched to the window's shape
+    Fill
+    /// As large as fits inside the window, keeping its shape
+    Contain
+    /// Covers the whole window, keeping its shape and cropping what doesn't fit
+    Cover
+    /// Like contain, but never larger than the image itself
+    ScaleDown
+    /// At the image's own size, centered
+    None
+}
+
+pub const FITS: [ImageFit; 5] = [ImageFit.Fill, ImageFit.Contain, ImageFit.Cover, ImageFit.ScaleDown, ImageFit.None]
+
+priv fn ImageFit.name(f: ImageFit) -> str {
+    match f { .Fill => "Fill", .Contain => "Contain", .Cover => "Cover", .ScaleDown => "ScaleDown", .None => "None" }
+}
+
+/// What fills the window where the background image doesn't reach, when it's placed smaller than the window
+@derive(Copy, Eq)
+pub enum BackgroundFill {
+    /// The window's own background
+    None
+    /// The image again, covering the window behind, blurred
+    Blur
+    /// The average color along each of the image's edges
+    EdgeColor
+    /// One color, picked
+    Color
+    /// The image's outermost pixels drawn out to the window's edges
+    Extend
+    /// The image reflected at its edges, and again past those
+    Mirror
+    /// Reflected as `Mirror`, blurring more the further from the image it reaches
+    MirrorBlur
+    /// The image again side by side
+    Repeat
+}
+
+pub const FILLS: [BackgroundFill; 8] = [
+    BackgroundFill.None, BackgroundFill.Blur, BackgroundFill.EdgeColor, BackgroundFill.Color,
+    BackgroundFill.Extend, BackgroundFill.Mirror, BackgroundFill.MirrorBlur, BackgroundFill.Repeat,
+]
+
+priv fn BackgroundFill.name(f: BackgroundFill) -> str {
+    match f {
+        .None => "None", .Blur => "Blur", .EdgeColor => "EdgeColor", .Color => "Color"
+        .Extend => "Extend", .Mirror => "Mirror", .MirrorBlur => "MirrorBlur", .Repeat => "Repeat"
+    }
+}
+
+pub fn BackgroundFill.label(f: BackgroundFill) -> str {
+    match f { .EdgeColor => "Edge color", .MirrorBlur => "Mirror, blurred", _ => f.name() }
+}
+
+@derive(Copy, Eq)
+pub enum ThemeMode {
+    /// Whatever the system uses
+    System
+    Dark
+    Light
+}
+
+pub const THEMES: [ThemeMode; 3] = [ThemeMode.System, ThemeMode.Dark, ThemeMode.Light]
+
+pub fn ThemeMode.name(m: ThemeMode) -> str { match m { .System => "System", .Dark => "Dark", .Light => "Light" } }
+
+/// The color that marks what matters, named after the gems relics are set with
+@derive(Copy, Eq)
+pub enum Accent {
+    Gold
+    Silver
+    Ruby
+    Amethyst
+    Emerald
+    Sapphire
+}
+
+pub const ACCENTS: [Accent; 6] = [Accent.Gold, Accent.Silver, Accent.Ruby, Accent.Amethyst, Accent.Emerald, Accent.Sapphire]
+
+pub fn Accent.name(a: Accent) -> str {
+    match a { .Gold => "Gold", .Silver => "Silver", .Ruby => "Ruby", .Amethyst => "Amethyst", .Emerald => "Emerald", .Sapphire => "Sapphire" }
+}
+
+/// Where the cards sit in a window that's bigger than they are
+@derive(Copy, Eq)
+pub enum Anchor {
+    TopLeft
+    Top
+    TopRight
+    Left
+    Center
+    Right
+    BottomLeft
+    Bottom
+    BottomRight
+}
+
+/// Row by row, from the top left
+pub const ANCHORS: [Anchor; 9] = [
+    Anchor.TopLeft, Anchor.Top, Anchor.TopRight, Anchor.Left, Anchor.Center, Anchor.Right,
+    Anchor.BottomLeft, Anchor.Bottom, Anchor.BottomRight,
+]
+
+priv fn Anchor.name(a: Anchor) -> str {
+    match a {
+        .TopLeft => "TopLeft", .Top => "Top", .TopRight => "TopRight", .Left => "Left", .Center => "Center"
+        .Right => "Right", .BottomLeft => "BottomLeft", .Bottom => "Bottom", .BottomRight => "BottomRight"
+    }
+}
+
+pub fn Anchor.label(a: Anchor) -> str {
+    match a {
+        .TopLeft => "Top left", .TopRight => "Top right", .BottomLeft => "Bottom left", .BottomRight => "Bottom right"
+        _ => a.name()
+    }
+}
+
+/// The column and row of the 3 by 3 grid this is in, each 0, 1 or 2.
+pub fn Anchor.cell(a: Anchor) -> (u64, u64) {
+    for i in 0..9u64 { if ANCHORS[i] == a { return (i % 3, i / 3) } }
+    (1, 0)
+}
+
+/// Where the window sits on the desktop, in physical pixels
+@derive(Copy, Eq)
+pub struct WindowFrame {
+    /// The frame's top left
+    pub x: i32
+    pub y: i32
+    /// The content's size
+    pub w: u32
+    pub h: u32
+    /// Opens maximized, and goes back to the rest when restored
+    pub maximized: bool
+}
+
+/// Which currencies count towards warps and the odds. All of them by default
+@derive(Copy, Eq)
+pub struct WarpFunds {
+    pub passes: bool = true
+    pub stellar_jade: bool = true
+    pub oneiric_shards: bool = true
+    pub undying_starlight: bool = true
+}
+
+@derive(Eq)
+pub struct Settings {
+    /// Path to an image drawn behind the window's content, empty for none
+    pub background_image: str = ""
+    pub image_fit: ImageFit = .Cover
+    /// How much larger or smaller than its fit the background image is drawn, 1 for as it fits. It grows and
+    /// shrinks about its anchor
+    pub background_zoom: f32 = 1.0
+    /// How strongly the background image shows, from 0 to 1
+    pub background_opacity: f32 = 0.12
+    /// The point of the background image that matters, from 0 to 1 across and down it
+    pub background_anchor: sp.Vec2 = sp.Vec2 { x: 0.5, y: 0.5 }
+    /// Where in the window that point goes, from 0 to 1 across and down it: as near as the image allows
+    /// without leaving a gap it could cover, or sliding out of view. None puts it at the same place in the
+    /// window as it is in the image
+    pub background_target: Option<sp.Vec2> = .Some(sp.Vec2 { x: 0.5, y: 0.5 })
+    pub background_fill: BackgroundFill = .Blur
+    /// Fade the image into the window's color along the top and bottom, behind the header and footer
+    pub background_vignette: bool = true
+    /// The color [[BackgroundFill.Color]] fills with, as `#rrggbb`. None until one is picked: the image's
+    /// darkest edge color until then
+    pub background_color: Option<str> = .None
+    /// Where the cards sit when the window is bigger than they are
+    pub card_anchor: Anchor = .Top
+    pub theme: ThemeMode = .System
+    pub accent: Accent = .Gold
+    /// Install updates without asking
+    pub always_update: bool = false
+    /// Closing the window leaves the app running in the system tray
+    pub close_to_tray: bool = false
+    /// Launch the application on Windows startup
+    pub run_on_start: bool = false
+    /// Ask for administrator rights as soon as the app starts, for capturing with pktmon
+    pub start_as_admin: bool = false
+    /// Start without showing the window
+    pub start_minimized: bool = false
+    /// Port for the WebSocket server, 0 for any that's free
+    pub ws_port: u16 = 23313
+    /// Where the window was when it last closed, to open it there again
+    pub window: Option<WindowFrame> = .None
+    pub warp_funds: WarpFunds = WarpFunds {}
+}
+
+/// Something in the file isn't what it should be: which key.
+@derive(Eq)
+pub struct BadSettings { pub text: str }
+
+priv fn wrong(key: str) -> BadSettings { BadSettings { text: "$key isn't as expected" } }
+
+priv fn read_bool(n: std.json.DocNode, key: str, usual: bool) -> bool fails { BadSettings } {
+    let .Some(v) = n.get(key) else { return usual }
+    let .Some(b) = v.as_bool() else { fail wrong(key) }
+    b
+}
+
+priv fn read_number(n: std.json.DocNode, key: str, usual: f32) -> f32 fails { BadSettings } {
+    let .Some(v) = n.get(key) else { return usual }
+    let .Some(x) = v.as_f64() else { fail wrong(key) }
+    x.to_f32()
+}
+
+/// The name of an enum's value. None when the file doesn't have it.
+priv fn read_name(n: std.json.DocNode, key: str) -> Option<str> fails { BadSettings } {
+    let .Some(v) = n.get(key) else { return .None }
+    let .Some(s) = v.as_str() else { fail wrong(key) }
+    .Some(s)
+}
+
+priv fn read_pair(v: std.json.DocNode, key: str) -> sp.Vec2 fails { BadSettings } {
+    if v.len() != 2 { fail wrong(key) }
+    let .Some(a) = v.at(0) else { fail wrong(key) }
+    let .Some(b) = v.at(1) else { fail wrong(key) }
+    let .Some(x) = a.as_f64() else { fail wrong(key) }
+    let .Some(y) = b.as_f64() else { fail wrong(key) }
+    sp.vec2(x.to_f32(), y.to_f32())
+}
+
+priv fn whole(n: std.json.DocNode, least: i64, most: i64, key: str) -> i64 fails { BadSettings } {
+    let .Some(v) = n.as_i64() else { fail wrong(key) }
+    if v < least || v > most { fail wrong(key) }
+    v
+}
+
+priv fn read_window(v: std.json.DocNode) -> WindowFrame fails { BadSettings } {
+    let .Some(position) = v.get("position") else { fail wrong("window") }
+    let .Some(size) = v.get("size") else { fail wrong("window") }
+    let .Some(maximized) = v.get("maximized") else { fail wrong("window") }
+    if position.len() != 2 || size.len() != 2 { fail wrong("window") }
+    let .Some(x) = position.at(0) else { fail wrong("window") }
+    let .Some(y) = position.at(1) else { fail wrong("window") }
+    let .Some(w) = size.at(0) else { fail wrong("window") }
+    let .Some(h) = size.at(1) else { fail wrong("window") }
+    let .Some(maximized) = maximized.as_bool() else { fail wrong("window") }
+    WindowFrame {
+        x: whole(x, -2147483648, 2147483647, "window")?.to_i32()
+        y: whole(y, -2147483648, 2147483647, "window")?.to_i32()
+        w: whole(w, 0, 4294967295, "window")?.to_u32()
+        h: whole(h, 0, 4294967295, "window")?.to_u32()
+        maximized
+    }
+}
+
+/// Reads the settings. What's missing gets its default and what's unknown is skipped, but a value of the
+/// wrong kind fails them all.
+pub fn Settings.parse(text: [u8]) -> Settings fails { BadSettings } {
+    let doc = std.json.Doc.parse_bytes(text) catch { _ => fail BadSettings { text: "it isn't JSON" } }
+    let n = doc.root()
+    if !n.is_object() { fail BadSettings { text: "it isn't an object" } }
+    let s = Settings {}
+    if read_name(n, "background_image")? is .Some(v) { s.background_image = v }
+    if read_name(n, "image_fit")? is .Some(v) {
+        let found = false
+        for f in FITS { if f.name() == v { s.image_fit = f; found = true } }
+        if !found { fail wrong("image_fit") }
+    }
+    s.background_zoom = read_number(n, "background_zoom", 1.0)?
+    s.background_opacity = read_number(n, "background_opacity", 0.12)?
+    if n.get("background_anchor") is .Some(v) { s.background_anchor = read_pair(v, "background_anchor")? }
+    if n.get("background_target") is .Some(v) {
+        s.background_target = if v.is_null() { .None } else { .Some(read_pair(v, "background_target")?) }
+    }
+    if read_name(n, "background_fill")? is .Some(v) {
+        let found = false
+        for f in FILLS { if f.name() == v { s.background_fill = f; found = true } }
+        if !found { fail wrong("background_fill") }
+    }
+    s.background_vignette = read_bool(n, "background_vignette", true)?
+    if n.get("background_color") is .Some(v) && !v.is_null() {
+        let .Some(color) = v.as_str() else { fail wrong("background_color") }
+        s.background_color = .Some(color)
+    }
+    if read_name(n, "card_anchor")? is .Some(v) {
+        let found = false
+        for a in ANCHORS { if a.name() == v { s.card_anchor = a; found = true } }
+        if !found { fail wrong("card_anchor") }
+    }
+    if read_name(n, "theme")? is .Some(v) {
+        let found = false
+        for m in THEMES { if m.name() == v { s.theme = m; found = true } }
+        if !found { fail wrong("theme") }
+    }
+    if read_name(n, "accent")? is .Some(v) {
+        let found = false
+        for a in ACCENTS { if a.name() == v { s.accent = a; found = true } }
+        if !found { fail wrong("accent") }
+    }
+    s.always_update = read_bool(n, "always_update", false)?
+    // Its name before the window was rewritten
+    s.close_to_tray = read_bool(n, "close_to_tray", read_bool(n, "minimize_to_tray_on_close", false)?)?
+    s.run_on_start = read_bool(n, "run_on_start", false)?
+    s.start_as_admin = read_bool(n, "start_as_admin", false)?
+    s.start_minimized = read_bool(n, "start_minimized", false)?
+    if n.get("ws_port") is .Some(v) { s.ws_port = whole(v, 0, 65535, "ws_port")?.to_u16() }
+    if n.get("window") is .Some(v) && !v.is_null() { s.window = .Some(read_window(v)?) }
+    if n.get("warp_funds") is .Some(v) {
+        s.warp_funds = WarpFunds {
+            passes: read_bool(v, "passes", true)?
+            stellar_jade: read_bool(v, "stellar_jade", true)?
+            oneiric_shards: read_bool(v, "oneiric_shards", true)?
+            undying_starlight: read_bool(v, "undying_starlight", true)?
+        }
+    }
+    s
+}
+
+priv fn write_number(mut j: rqa.Json, v: f32) {
+    let text = "$v"
+    j.out.push_str(text)
+    // serde_json marks a whole number as one that needn't be
+    if !text.contains(".") && !text.contains("e") { j.out.push_str(".0") }
+}
+
+priv fn write_pair(mut j: rqa.Json, pair: sp.Vec2) {
+    j.open('[')
+    j.item()
+    write_number(mut j, pair.x)
+    j.item()
+    write_number(mut j, pair.y)
+    j.close(']')
+}
+
+pub fn Settings.encode(s: Settings) -> Vec<u8> {
+    let j = rqa.Json.new(true)
+    j.open('{')
+    j.str("background_image", s.background_image)
+    j.str("image_fit", s.image_fit.name())
+    j.key("background_zoom")
+    write_number(mut j, s.background_zoom)
+    j.key("background_opacity")
+    write_number(mut j, s.background_opacity)
+    j.key("background_anchor")
+    write_pair(mut j, s.background_anchor)
+    j.key("background_target")
+    match s.background_target { .Some(at) => write_pair(mut j, at), .None => j.out.push_str("null") }
+    j.str("background_fill", s.background_fill.name())
+    j.bool("background_vignette", s.background_vignette)
+    match s.background_color {
+        .Some(color) => j.str("background_color", color)
+        .None => { j.key("background_color"); j.out.push_str("null") }
+    }
+    j.str("card_anchor", s.card_anchor.name())
+    j.str("theme", s.theme.name())
+    j.str("accent", s.accent.name())
+    j.bool("always_update", s.always_update)
+    j.bool("close_to_tray", s.close_to_tray)
+    j.bool("run_on_start", s.run_on_start)
+    j.bool("start_as_admin", s.start_as_admin)
+    j.bool("start_minimized", s.start_minimized)
+    j.number("ws_port", s.ws_port.to_u32())
+    j.key("window")
+    match s.window {
+        .None => j.out.push_str("null")
+        .Some(w) => {
+            j.open('{')
+            j.key("position")
+            j.open('[')
+            j.item()
+            j.out.push_str("${w.x}")
+            j.item()
+            j.out.push_str("${w.y}")
+            j.close(']')
+            j.numbers("size", [w.w, w.h])
+            j.bool("maximized", w.maximized)
+            j.close('}')
+        }
+    }
+    j.key("warp_funds")
+    j.open('{')
+    j.bool("passes", s.warp_funds.passes)
+    j.bool("stellar_jade", s.warp_funds.stellar_jade)
+    j.bool("oneiric_shards", s.warp_funds.oneiric_shards)
+    j.bool("undying_starlight", s.warp_funds.undying_starlight)
+    j.close('}')
+    j.close('}')
+    j.out.into_vec()
+}
+
+/// The settings file, and what it holds.
+pub struct SettingsFile {
+    /// None when saving could destroy settings the file still holds
+    pub path: Option<str>
+    written: Settings
+}
+
+/// Loads the settings. Without a usable file the defaults are used, and nothing is written until a setting
+/// is changed.
+pub fn SettingsFile.load(config: Option<str>) -> (Settings, SettingsFile) needs { std.Log, std.sys.Fs } {
+    let .Some(dir) = config else {
+        std.Log.warn("couldn't find where to save settings, using defaults that won't be saved")
+        return (Settings {}, SettingsFile { path: .None, written: Settings {} })
+    }
+    let path = "$dir\\settings.json"
+    let bytes = std.sys.Fs.read(path) catch { e => {
+        if e.kind is .NotFound {
+            std.Log.info("no settings file yet, using defaults", [.Str("path", path)])
+            return (Settings {}, SettingsFile { path: .Some(path), written: Settings {} })
+        }
+        std.Log.error("couldn't read the settings, using defaults that won't be saved: ${e.kind.message()}")
+        return (Settings {}, SettingsFile { path: .None, written: Settings {} })
+    } }
+    let settings = Settings.parse(bytes.view_of()) catch { e => {
+        // The first change would overwrite the file, keep a copy so the settings aren't lost
+        let backup = "$dir\\settings.json.bak"
+        if (try std.sys.Fs.rename(path, backup)) is .Err(why) {
+            std.Log.error("couldn't read the settings, using defaults that won't be saved: ${e.text}, and couldn't back them up: ${why.kind.message()}")
+            return (Settings {}, SettingsFile { path: .None, written: Settings {} })
+        }
+        std.Log.error("couldn't read the settings, using defaults: ${e.text}", [.Str("backup", backup)])
+        return (Settings {}, SettingsFile { path: .Some(path), written: Settings {} })
+    } }
+    std.Log.info("loaded settings", [.Str("path", path)])
+    (settings.clone(), SettingsFile { path: .Some(path), written: move settings })
+}
+
+/// Writes the settings, unless the file already holds them.
+pub fn SettingsFile.save(mut f: SettingsFile, settings: Settings) needs { std.Log, std.sys.Fs } {
+    let .Some(path) = f.path.clone() else { return }
+    if f.written == settings { return }
+    rqa.write_whole(path, settings.encode().view_of()) catch { e => {
+        std.Log.error("couldn't save the settings: ${e.kind.message()}", [.Str("path", path)])
+        return
+    } }
+    f.written = settings.clone()
+}
+
+test "settings from before the rewrite keep their background and tray choice" {
+    let old = "{\"background_image\":\"C:\\\\bg.png\",\"image_fit\":\"Contain\",\"background_opacity\":0.3,\"text_shadow_enabled\":true,\"minimize_to_tray_on_close\":true,\"minimize_to_tray_on_minimize\":true,\"ws_port\":4000}"
+    let s = Settings.parse(std.bytes.of_str(old))?
+    assert(s.background_image == "C:\\bg.png" && s.image_fit is .Contain && s.background_opacity == 0.3)
+    assert(s.close_to_tray && s.ws_port == 4000 && s.theme is .System && s.accent is .Gold)
+}
+
+test "settings read back as they were written" {
+    let s = Settings {
+        background_image: "D:\\a \"b\".png", image_fit: .ScaleDown, background_zoom: 1.25, background_target: .None
+        background_fill: .MirrorBlur, background_color: .Some("#102030"), card_anchor: .BottomRight, theme: .Light
+        accent: .Sapphire, window: .Some(WindowFrame { x: -8, y: 20, w: 1080, h: 1656, maximized: true })
+        warp_funds: WarpFunds { passes: false, ..WarpFunds {} }, ..Settings {}
+    }
+    let text = s.encode()
+    assert(Settings.parse(text.view_of())? == s)
+    let plain = std.text.from_utf8_lossy(Settings {}.encode().view_of())
+    assert(plain.contains("\"background_zoom\": 1.0,\n  \"background_opacity\": 0.12,"))
+}
+
+test "a settings file that can't be read is set aside" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/c")?
+        // The simulated disk splits paths at slashes only
+        std.sys.Fs.write("/c\\settings.json", std.bytes.of_str("{\"accent\":\"Plaid\"}"))?
+        let (s, file) = SettingsFile.load(.Some("/c"))
+        assert(s == Settings {} && file.path is .Some(_))
+        assert(std.sys.Fs.exists("/c\\settings.json.bak")?)
+    }
+}

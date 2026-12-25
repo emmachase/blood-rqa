@@ -1,0 +1,9 @@
+.blood/
+/scratch/
+/*.exe
+/*.pdb
+/*.pcap
+/*.pcapng
+/*.json
+target/
+__pycache__/

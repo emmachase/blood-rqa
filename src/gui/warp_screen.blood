@@ -1,0 +1,886 @@
+/// The warp screen: one warp's banner over its art, as the game shows it, with where the pity stands, what the warps
+/// in hand buy and every 5 star so far. The rail down the left picks between warps, and the pages under the banner
+/// have the whole history and where it comes from.
+namespace rqa.gui
+
+/// The game's own ticket, in its pixels, and how the selected one lies over the plain: how far right, and how much
+/// of its frame goes below
+priv const TICKET_ART: sp.Vec2 = sp.Vec2 { x: 262.0, y: 96.0 }
+priv const SELECTED_LEFT: f32 = 1.0
+priv const SELECTED_BELOW: f32 = 17.0
+/// How far the selected ticket's head may rise over it
+priv const HEADROOM: f32 = 46.0
+/// Every this many warps have a 4 star
+priv const FOUR_STAR_PITY: u32 = 10
+
+/// What the screen shows of one warp.
+pub struct WarpShown {
+    pub pool: rqa.warps.Pool
+    /// The featured 5 star picked, when a banner with one is running, and when that ends
+    pub featured: Option<u32> = .None
+    pub ends: Option<i64> = .None
+    /// The featured 5 stars there are to pick from
+    pub choices: Vec<u32> = []
+    /// What the art shows: the featured 5 star, or the last one pulled
+    pub hero: Option<u32> = .None
+    pub accent: sp.Color
+    /// Warps the account can make on it, when it logged in this run
+    pub budget: Option<Budget> = .None
+}
+
+@derive(Copy)
+pub struct Budget { pub warps: u32, pub special: bool }
+
+/// Warps for a pool from the parts of what's in hand that are counted.
+pub fn Budget.of(funds: Purse, pool: rqa.warps.Pool, counted: WarpFunds) -> Budget {
+    let special = pool.pass() == rqa.warps.SPECIAL_PASS
+    let passes = if special { funds.special_passes } else { funds.passes }
+    let jade = (if counted.stellar_jade { funds.stellar_jade } else { 0 }) + (if counted.oneiric_shards { funds.oneiric_shards } else { 0 })
+    Budget {
+        warps: rqa.warps.warps_in_hand(jade, if counted.passes { passes } else { 0 }, if counted.undying_starlight { funds.undying_starlight } else { 0 })
+        special
+    }
+}
+
+/// The warp shown: the one picked, or the characters' when the account has none of that.
+fn App.shown_pool(a: App, summary: rqa.warps.Summary) -> rqa.warps.Pool { if summary.pool(a.warps.pool) is .Some(_) { a.warps.pool } else { .Character } }
+
+/// What the screen shows, when there's a warp to show.
+fn App.warp_shown(a: App) -> Option<WarpShown> {
+    let .Some(summary) = a.warps_summary() else { return .None }
+    let pool = a.shown_pool(summary)
+    let .Some(stats) = summary.pool(pool) else { return .None }
+    let s = WarpShown { pool, accent: pool_color(pool) }
+    let picked = a.warps.featured.get_cloned(pool)
+    for banner in summary.banners_of(pool) {
+        for item in banner.fives {
+            s.choices.push(item)
+            if picked == .Some(item) || s.featured is .None {
+                s.featured = .Some(item)
+                s.ends = banner.end
+            }
+        }
+    }
+    s.hero = s.featured
+    if s.hero is .None && !stats.fives.is_empty() { s.hero = .Some(stats.fives[0].item_id) }
+    if s.hero is .Some(item) && a.art.tint(item) is .Some(ink) { s.accent = ink }
+    if a.warp_funds() is .Some(funds) { s.budget = .Some(Budget.of(funds, pool, a.settings.warp_funds)) }
+    .Some(move s)
+}
+
+/// Each warp's own color, for when its art has none to give
+priv fn pool_color(pool: rqa.warps.Pool) -> sp.Color {
+    match pool {
+        .Character => lch(0.68, 0.16, 22.0)
+        .LightCone => lch(0.7, 0.12, 250.0)
+        .Standard => lch(0.74, 0.11, 80.0)
+        .CollabCharacter => lch(0.68, 0.14, 310.0)
+        .CollabLightCone => lch(0.68, 0.14, 310.0)
+        .Departure => lch(0.72, 0.11, 160.0)
+    }
+}
+
+/// A warp's banner's name, over its warp card
+priv fn banner_title(pool: rqa.warps.Pool) -> str {
+    match pool {
+        .Character => "Character event warp"
+        .LightCone => "Light cone event warp"
+        .Standard => "Stellar warp"
+        .CollabCharacter => "Collab warp"
+        .CollabLightCone => "Collab light cone warp"
+        .Departure => "Departure warp"
+    }
+}
+
+fn outcome_color(outcome: rqa.warps.Outcome, t: Theme) -> sp.Color {
+    match outcome { .Won => t.good, .Guaranteed => t.gold, .Lost => t.bad, _ => t.text.alpha(0.45) }
+}
+
+/// How a 5 star's 50/50 went, empty when there's nothing to say
+fn outcome_words(outcome: rqa.warps.Outcome) -> str {
+    match outcome { .Won => "won the 50/50", .Guaranteed => "guaranteed", .Lost => "lost the 50/50", _ => "" }
+}
+
+/// [[outcome_words]] to follow a 5 star's pity
+fn outcome_suffix(outcome: rqa.warps.Outcome) -> str {
+    let words = outcome_words(outcome)
+    if words.is_empty() { "" } else { ", $words" }
+}
+
+/// How pages turn, and the art with them.
+priv const TURN: sp.Motion = .Spring { response: 0.5, bounce: 0.0 }
+/// How the art slides in when it changes, and how it leaves.
+priv const ARRIVE: sp.Motion = .Spring { response: 1.1, bounce: 0.0 }
+priv const LEAVE: sp.Motion = .Spring { response: 0.3, bounce: 0.0 }
+
+/// How tall the rail is across a narrow window
+priv fn narrow_rail() -> f32 { (HEADROOM + SELECTED_BELOW) * COMPACT_TICKET.y / TICKET_ART.y + COMPACT_TICKET.y }
+
+/// Tells one warp and its featured 5 star from another, for what comes in anew with them.
+priv fn WarpShown.mark(s: WarpShown) -> u64 { s.pool.gacha_type().to_u64() * 4294967296 + (s.hero ?? 0).to_u64() }
+
+fn warp_screen(mut a: App, mut ui: sp.Ui, t: Theme) needs { std.sys.Clock } {
+    let shown = a.warp_shown()
+    let fit = Fit.of(ui.size.x)
+    let narrow = fit is .Narrow
+    if ui.shortcut("Escape") { a.close_warps() }
+    ui.stack(key: "warp-screen", w: .Fill, h: .Fill, align: .Stretch, enter: .{ opacity: 0.0 }) { ui =>
+        // Where a narrow window's header folded, all that's under it is lower
+        let folded = if ui.rect_of(ui.id_inside("warp-header-row")) is .Some(r) { std.f32.max(r.h - NARROW_HEADER, 0.0) } else { 0.0 }
+        behind(a, mut ui, shown, folded, t)
+        ui.col(key: "warp-content", w: .Fill, h: .Fill, pad_t: TITLE_STRIP + (if narrow { NARROW_TOP } else { 20.0 })) { ui =>
+            ui.row(key: "warp-header-row", w: .Fill, pad_x: if narrow { 16.0 } else { PAD }) { ui => warp_header(mut a, mut ui, shown, t) }
+            let .Some(s) = shown else {
+                without_warps(mut a, mut ui, t)
+                return
+            }
+            ui.col(flow: if narrow { .Column } else { .Row }, w: .Fill, h: .Fill, min_h: 0.0, align: .Stretch) { ui =>
+                rail(mut a, mut ui, s.pool, fit, t)
+                // The pages reach to the window's edge and up to the header, so nothing in them is cut before it's gone
+                let to = ui.pager("warp-pages", a.warps.page.index(), PAGES.len, style: .{ w: .Fill, h: .Fill, min_w: 0.0, min_h: 0.0, motion: TURN }) { ui, i =>
+                    match PAGES[i] {
+                        .Banner => banner_page(mut a, mut ui, s, fit, t)
+                        .History => history_page(mut a, mut ui, s, fit, t)
+                        .ImportExport => import_export_page(mut a, mut ui, s, fit, t)
+                    }
+                }
+                if to != a.warps.page.index() {
+                    a.warps.page = PAGES[to]
+                    a.close_popovers()
+                }
+            }
+        }
+        correction_sheet(mut a, mut ui, t)
+    }
+}
+
+/// Nothing to show yet: the warps are still being read, or there are none.
+priv fn without_warps(mut a: App, mut ui: sp.Ui, t: Theme) needs { std.sys.Clock } {
+    let empty = a.warps_summary() is .Some(_)
+    ui.col(key: "warp-empty", scroll_y: true, w: .Fill, h: .Fill, pad_x: if Fit.of(ui.size.x) is .Narrow { 16.0 } else { PAD }, pad_t: 24.0, fade_ends: 16.0) { ui =>
+        if empty {
+            // How the history fills in, and where from
+            ui.col(w: .Fill, max_w: 640.0) { ui => empty_history(mut a, mut ui, t) }
+        } else {
+            ui.text(
+                if a.warps.unavailable is .Some(error) { "The warp database couldn't be opened: $error" } else if a.warps_uid() is .None { "Reading the banners…" } else { "Reading your warps…" }
+                BODY.ink(t.muted)
+            )
+        }
+    }
+}
+
+/// The window's color, the banner's backdrop, its art, and shade where the words go. The art moves up with its page.
+priv fn behind(a: App, mut ui: sp.Ui, shown: Option<WarpShown>, folded: f32, t: Theme) {
+    let size = ui.size
+    let room = sp.vec2(size.x, size.y - TITLE_STRIP)
+    let (hero, accent, mark): (Option<u32>, sp.Color, u64) = if shown is .Some(s) { (s.hero, s.accent, s.mark()) } else { (.None, t.bg, 0) }
+    let p = a.place(hero, accent, room, folded)
+    let page = a.warps.page.index().to_f32()
+    ui.stack(key: "behind", place: .Absolute, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, ghost: true, clip: true, bg: t.bg, z: -1) { ui =>
+        ui.each(mark) { ui =>
+            ui.stack(key: "ground", place: .Absolute, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, opacity: if t.dark { 0.85 } else { 0.9 }, enter: .{ opacity: 0.0 }, exit: .{ opacity: 0.0 }) { ui =>
+                match p.ground {
+                    .Nothing => {}
+                    .Banner(art) => if a.art.get(art) is .Some(pic) { ui.block(place: .Absolute, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, label: " ", image: pic.id) }
+                    .Cone { art, .. } => if a.art.get(art) is .Some(pic) { ui.block(place: .Absolute, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, label: " ", image: pic.id, blur: 36.0) }
+                    .Wash(ink) => ui.block(place: .Absolute, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, gradient: sp.Gradient { kind: .Radial, at: sp.vec2(0.78, 0.35), radius: sp.vec2(0.75, 0.75), c0: ink.alpha(0.4), c1: ink.alpha(0.0) })
+                }
+            }
+            ui.stack(key: "art", place: .Absolute, left: 0.0, top: TITLE_STRIP, w: .Px(room.x), h: .Px(room.y), y: 0.0 - room.y * page, motion: TURN, layout_motion: .None) { ui =>
+                if !p.slabs.is_empty() {
+                    ui.stack(key: "slabs", place: .Absolute, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, enter: .{ opacity: 0.0, x: 60.0 }, enter_motion: ARRIVE, exit: .{ opacity: 0.0, x: -40.0 }, exit_motion: LEAVE) { ui =>
+                        for i in 0..p.slabs.len() {
+                            let slab = p.slabs[i]
+                            let r = slab.at
+                            if a.art.get(slab.art) is .Some(pic) {
+                                ui.each(i) { ui =>
+                                    ui.block(
+                                        place: .Absolute, left: r.x, top: r.y, w: .Px(r.w), h: .Px(r.h), rotate: slab.angle / 6.2831853, label: " ", image: pic.id, fit: .Stretch, motion: .None, layout_motion: .None
+                                        // Its edges fade away, so it reads as part of the place rather than a picture on it
+                                        fade: if slab.soft { sp.Edges { l: r.w * 0.28, t: r.h * 0.28, r: r.w * 0.28, b: r.h * 0.28 } } else { sp.Edges {} }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        shades(mut ui, p.fit, t)
+        // Deeper shade under the history, which is all words
+        ui.block(key: "dimmer", place: .Absolute, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, bg: t.bg.alpha(if a.warps.page is .Banner { 0.0 } else if t.dark { 0.6 } else { 0.7 }), motion: TURN)
+    }
+}
+
+/// Down the left of a wide window, along its top, and along its foot for the history; under the band of a narrow one.
+priv fn shades(mut ui: sp.Ui, fit: Fit, t: Theme) {
+    let size = ui.size
+    let ink = t.bg
+    if fit is .Narrow {
+        ui.block(
+            place: .Absolute, left: 0.0, right: 0.0, top: 0.0, h: .Px(TITLE_STRIP + narrow_rail_foot() + 40.0)
+            gradient: sp.Gradient { kind: .Linear, angle: 0.25, c0: ink.alpha(0.9), c1: ink.alpha(0.7), c2: ink.alpha(0.0), s0: 0.0, s1: 0.75, s2: 1.0 }
+        )
+        return
+    }
+    let left = std.f32.min(fit.stage_from(size.x) + GAP + 120.0, size.x)
+    ui.block(place: .Absolute, left: 0.0, top: 0.0, bottom: 0.0, w: .Px(left), gradient: sp.Gradient { kind: .Linear, angle: 0.0, c0: ink.alpha(0.94), c1: ink.alpha(0.72), c2: ink.alpha(0.0), s0: 0.0, s1: 0.55, s2: 1.0 })
+    ui.block(place: .Absolute, left: 0.0, right: 0.0, bottom: 0.0, h: .Px(std.f32.max(size.y * 0.3, 150.0)), gradient: sp.linear(ink.alpha(0.0), ink.alpha(0.92)))
+    ui.block(place: .Absolute, left: 0.0, right: 0.0, top: 0.0, h: .Px(TITLE_STRIP + 90.0), gradient: sp.linear(ink.alpha(0.7), ink.alpha(0.0)))
+}
+
+/// Title, warps, account and sync status, history, close
+priv fn warp_header(mut a: App, mut ui: sp.Ui, shown: Option<WarpShown>, t: Theme) needs { std.sys.Clock } {
+    let accent = if shown is .Some(s) { s.accent } else { sp.WHITE }
+    ui.row(key: "warp-header", w: .Fill, gap: 10.0, align: .Center, wrap: true) { ui =>
+        glyph(mut ui, WARP, 24.0, accent)
+        ui.text("Warp", .{ role: .Heading, ..TITLE.ink(t.text) })
+        ui.block(w: .Fill)
+        if shown is .Some(s) && s.budget is .Some(budget) { budget_chip(mut a, mut ui, budget, t) }
+        account_chip(mut a, mut ui, t)
+        if shown is .Some(_) {
+            let first = a.warps.page is .Banner
+            if pill(mut ui, t, if first { "History" } else { "Banner" }, key: "warp-history", icon: if first { LIST } else { WARP }) {
+                a.turn_page()
+                a.close_popovers()
+            }
+        }
+        if ring_button(mut ui, t, "close-warps", CLOSE, "Back") {
+            a.close_popovers()
+            a.close_warps()
+        }
+    }
+}
+
+/// An item's icon in a box so large, or as much room without it.
+priv fn item_icon(a: App, mut ui: sp.Ui, id: u32, size: f32, blank: f32) {
+    if a.art.get(.Item(id)) is .Some(pic) { ui.block(w: .Px(size), h: .Px(size), label: " ", image: pic.id, fit: .Contain) } else { ui.block(w: .Px(blank), h: .Px(blank)) }
+}
+
+/// What a chip's pill looks like, and the pills in it.
+priv fn chip(t: Theme) -> sp.Style { sp.Style { tone: .Quiet, h: .Px(PILL_HEIGHT), min_h: 0.0, radius: PILL_HEIGHT / 2.0, align: .Center, bg: wash(t), fg: t.text, hover: .{ bg: t.text.alpha(0.14) }, press: .{ bg: t.text.alpha(0.18) } } }
+
+/// The warps count. Pressed, it opens what it's counted from
+priv fn budget_chip(mut a: App, mut ui: sp.Ui, budget: Budget, t: Theme) {
+    let pressed = ui.button_with(.{ key: "warp-budget", pad_x: 0.0, pad_l: 8.0, pad_r: 14.0, gap: 6.0, ..chip(t) }) { ui =>
+        item_icon(a, mut ui, if budget.special { rqa.warps.SPECIAL_PASS } else { rqa.warps.PASS }, 22.0, 6.0)
+        ui.text(grouped(budget.warps.to_u64()), COUNT.ink(t.text))
+        ui.text("warps", SMALL.ink(t.muted))
+        ui.describe(expanded: if a.warps.funds_open { .Open } else { .Closed })
+        if a.warp_funds() is .Some(funds) {
+            a.warps.funds_open = ui.popover(a.warps.funds_open, align: .End, style: .{ label: "Warps", w: .Px(294.0), pad_x: 0.0, pad_y: 0.0, gap: 0.01 }) { ui => funds_body(mut a, mut ui, funds, budget, t) }
+        }
+    }
+    if pressed { a.warps.funds_open = !a.warps.funds_open }
+}
+
+/// The account switcher (when there are accounts) and sync status in one pill. Pressing the status syncs
+priv fn account_chip(mut a: App, mut ui: sp.Ui, t: Theme) needs { std.sys.Clock } {
+    let status = SyncStatus.of(a)
+    let accounts = a.warp_accounts()
+    let current = a.warps_uid()
+    ui.row(key: "warp-account-chip", h: .Px(PILL_HEIGHT), radius: PILL_HEIGHT / 2.0, align: .Center, bg: wash(t), pad_l: if accounts.is_empty() { 0.0 } else { 6.0 }) { ui =>
+        if !accounts.is_empty() {
+            let pressed = ui.button_with(.{ key: "warp-account", label: "Account", h: .Px(24.0), pad_x: 0.0, pad_l: 8.0, pad_r: 4.0, gap: 4.0, radius: 4.0, bg: t.text.alpha(0.0), hover: .{ bg: t.text.alpha(0.06) }, ..chip(t) }) { ui =>
+                ui.text(if current is .Some(uid) { "UID $uid" } else { "" }, .{ nowrap: true, ..PICKER.ink(t.text) })
+                glyph(mut ui, CHEVRON_DOWN, 14.0, t.muted)
+                a.warps.switcher_open = ui.popover(a.warps.switcher_open, align: .Stretch, style: .{ label: "Accounts", min_w: 140.0, pad: 4.0 }) { ui =>
+                    for uid in accounts { if account_row(mut ui, uid, current == .Some(uid), t) {
+                        a.view_warps_of(uid)
+                        ui.close()
+                    } }
+                }
+            }
+            if pressed { a.warps.switcher_open = !a.warps.switcher_open }
+            ui.block(w: .Px(1.0), h: .Px(16.0), bg: t.text.alpha(0.12))
+        }
+        let pressed = ui.button_with(.{ key: "warp-status", label: "Sync", pad_x: 0.0, pad_l: if accounts.is_empty() { 14.0 } else { 10.0 }, pad_r: 14.0, gap: 8.0, bg: t.text.alpha(0.0), hover: .{ bg: t.text.alpha(0.06) }, ..chip(t) }) { ui =>
+            status_dot(mut ui, status.tone().ink(t), a.warps.busy is .Some(_), 8.0)
+            ui.text(status.short(), .{ max_w: 170.0, lines: 1, ..SMALL.ink(t.muted) })
+            ui.tip("${status.long()}. Press to sync", place: .Below)
+        }
+        if pressed { a.sync_warps() }
+    }
+}
+
+/// A line of a list of accounts, the current one with a check.
+priv fn account_row(mut ui: sp.Ui, uid: u32, current: bool, t: Theme) -> bool {
+    ui.button_with(key: "account-$uid", tone: .Quiet, w: .Fill, h: .Px(28.0), min_h: 0.0, pad_x: 8.0, gap: 8.0, radius: 4.0, align: .Center, bg: t.text.alpha(0.0), hover: .{ bg: t.text.alpha(0.06) }) { ui =>
+        ui.describe(checked: if current { .On } else { .Off })
+        ui.text("UID $uid", .{ w: .Fill, lines: 1, ..PICKER.ink(t.text) })
+        if current { glyph(mut ui, CHECK, 14.0, t.text) }
+    }
+}
+
+/// What the warps are counted from, each part of it to count or not.
+priv fn funds_body(mut a: App, mut ui: sp.Ui, funds: Purse, budget: Budget, t: Theme) {
+    let counted = a.settings.warp_funds
+    let pass = if budget.special { rqa.warps.SPECIAL_PASS } else { rqa.warps.PASS }
+    ui.row(w: .Fill, pad_x: 12.0, pad_t: 12.0, gap: 8.0, align: .Center) { ui =>
+        ui.text("Warps", .{ w: .Fill, ..PICKER.ink(t.text) })
+        if small_button(mut ui, t, "funds-close", CLOSE, "Close") { ui.close() }
+    }
+    ui.col(w: .Fill, pad: 12.0, gap: 10.0) { ui =>
+        fund_row(a, mut ui, pass, if budget.special { "Special Passes" } else { "Passes" }, if budget.special { funds.special_passes } else { funds.passes }, mut counted.passes, t)
+        fund_row(a, mut ui, rqa.warps.STELLAR_JADE, "Stellar Jade", funds.stellar_jade, mut counted.stellar_jade, t)
+        fund_row(a, mut ui, rqa.warps.ONEIRIC_SHARD, "Oneiric Shards", funds.oneiric_shards, mut counted.oneiric_shards, t)
+        fund_row(a, mut ui, rqa.warps.UNDYING_STARLIGHT, "Undying Starlight", funds.undying_starlight, mut counted.undying_starlight, t)
+        rule(mut ui, t)
+        ui.row(w: .Fill, align: .Center) { ui =>
+            ui.text("Total", .{ w: .Fill, ..BODY.ink(t.muted) })
+            ui.text("${grouped(budget.warps.to_u64())} warps", BODY.ink(t.text))
+        }
+    }
+    if counted != a.settings.warp_funds {
+        a.settings.warp_funds = counted
+        a.save_settings()
+    }
+}
+
+priv fn fund_row(a: App, mut ui: sp.Ui, item: u32, name: str, amount: u32, mut on: bool, t: Theme) {
+    let ink = if on { t.text } else { t.faint }
+    ui.row(key: name.clone(), w: .Fill, gap: 10.0, align: .Center) { ui =>
+        item_icon(a, mut ui, item, 24.0, 24.0)
+        ui.text(name, .{ w: .Fill, min_w: 0.0, lines: 1, ..BODY.ink(ink) })
+        ui.text(grouped(amount.to_u64()), .{ features: "tnum", ..BODY.ink(ink) })
+        let _ = switch(mut ui, t, name, mut on)
+    }
+}
+
+/// The warps as tickets, the game's own from its warp screen where there's one: the selected one framed, the
+/// character rising over it. Left of each its pity, and its name when there's room. A column down the left, compact in
+/// a window nearer square; a row across the top of a narrow one, scrolling
+priv fn rail(mut a: App, mut ui: sp.Ui, selected: rqa.warps.Pool, fit: Fit, t: Theme) {
+    let narrow = fit is .Narrow
+    let head = HEADROOM * COMPACT_TICKET.y / TICKET_ART.y
+    let chosen = selected
+    let count: u64 = if a.warps_summary() is .Some(summary) { summary.pools.len() } else { 0 }
+    // Room above for the selected ticket's head and below for its frame, which the row would clip
+    if narrow { ui.block(h: .Px(NARROW_GAP)) }
+    ui.col(
+        key: "warp-rail-scroll", scroll_x: narrow, scroll_y: !narrow, w: if narrow { .Fill } else { .Fit }, h: if narrow { .Px(narrow_rail()) } else { .Fill }
+        pad_l: if narrow { 16.0 } else { PAD }, pad_r: if narrow { 16.0 } else { 10.0 }, pad_t: if narrow { head } else { 32.0 }
+    ) { ui =>
+        ui.choices("Warps", key: "warp-rail", flow: if narrow { .Row } else { .Column }, gap: 14.0) { ui =>
+            for i in 0..count { ticket_choice(mut a, mut ui, i, mut chosen, fit, t) }
+        }
+    }
+    if chosen != selected { a.pick_warp(chosen) }
+}
+
+priv fn ticket_choice(mut a: App, mut ui: sp.Ui, i: u64, mut chosen: rqa.warps.Pool, fit: Fit, t: Theme) {
+    let size = fit.ticket()
+    let full = fit is .Wide
+    let over: Option<rqa.warps.Pool> = .None
+    if a.warps_summary() is .Some(summary) {
+        let stats = summary.pools[i]
+        let pool = stats.pool
+        let on = pool == chosen
+        ui.choice(
+            key: "rail-${pool.gacha_type()}", flow: .Row, w: .Px(size.x), h: .Px(size.y), align: .Stretch
+            label: if stats.finished() { "${pool_label(pool)} warp, finished" } else { "${pool_label(pool)} warp, pity ${stats.pity5} of ${pool.hard_pity()}" }
+        ) { ui =>
+            let _ = ui.choose(mut chosen, pool)
+            if ui.hovered() { over = .Some(pool) }
+            ticket_figures(mut ui, stats, on, full, t)
+            rail_ticket(a, mut ui, summary, stats, on, size.y, t)
+        }
+    }
+    // Its art loads, to show at once if it's picked
+    if over is .Some(pool) { a.point_at_warp(pool) }
+}
+
+/// A ticket's pity (a check once the warp's finished), and its name when it's shown in `full`, left of it and set
+/// against it
+priv fn ticket_figures(mut ui: sp.Ui, stats: rqa.warps.PoolStats, chosen: bool, full: bool, t: Theme) {
+    let ink = if chosen { t.text } else { t.muted }
+    ui.col(w: .Fill, min_w: 0.0, pad_r: 12.0, justify: .Center, align: .End) { ui =>
+        if stats.finished() { ui.row(h: .Px(if full { 22.0 } else { 18.0 }), align: .Center) { ui => glyph(mut ui, CHECK, 16.0, ink) } } else {
+            ui.row(gap: 4.0, align: .End) { ui =>
+                ui.stack { ui =>
+                    // A soft shade behind it, for over the art
+                    ui.block(place: .Absolute, left: -1.0, right: -1.0, top: 3.0, bottom: 4.0, bg: t.bg.alpha(0.85), blur: 3.5, ghost: true, z: -1)
+                    ui.text("${stats.pity5}", (if full { TICKET_FIGURE } else { SMALL_FIGURE }).ink(ink))
+                }
+                if full { ui.row(pad_b: 2.0) { ui => ui.text("/${stats.pool.hard_pity()}", SMALL.ink(t.faint)) } }
+            }
+        }
+        if full { ui.text(pool_label(stats.pool), .{ lines: 1, ..SMALL.ink(if chosen { t.text } else { t.faint }) }) }
+    }
+}
+
+/// A warp's ticket on the rail, `h` tall: the game's own where there's one, else one drawn like it
+priv fn rail_ticket(a: App, mut ui: sp.Ui, summary: rqa.warps.Summary, stats: rqa.warps.PoolStats, chosen: bool, h: f32, t: Theme) {
+    let pool = stats.pool
+    // The picked 5 star's banner when several run, so the ticket follows the pick
+    let ticket = Ticket.of(summary, pool, a.warps.featured.get_cloned(pool))
+    let plain: Option<Pic> = if ticket is .Some(of) { a.art.get(.Stub { of, selected: false }) } else { .None }
+    let framed: Option<Pic> = if ticket is .Some(of) { a.art.get(.Stub { of, selected: true }) } else { .None }
+    let own = if plain is .Some(p) { p.size } else { TICKET_ART }
+    // The rail's height over the ticket's, and its width at that
+    let k = h / own.y
+    let size = sp.vec2(own.x * k, h)
+    let here = if chosen { framed } else { plain }
+    let .Some(pic) = here else {
+        drawn_ticket(a, mut ui, stats, ticket, chosen, size, t)
+        return
+    }
+    ui.stack(key: "ticket", w: .Px(size.x), h: .Px(size.y)) { ui =>
+        let hot = ui.hovered()
+        if !chosen {
+            ui.block(key: "plain", place: .Absolute, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, label: " ", image: pic.id, opacity: if hot { 1.0 } else { 0.8 })
+            return
+        }
+        // The selected ticket lies exactly over the plain one, its frame and the head above it spilling out
+        ui.stack(key: "framed", place: .Absolute, left: SELECTED_LEFT * k, top: 0.0 - (pic.size.y - SELECTED_BELOW - own.y) * k, w: .Px(pic.size.x * k), h: .Px(pic.size.y * k)) { ui =>
+            ui.block(w: .Fill, h: .Fill, label: " ", image: pic.id, enter: .{ y: 5.0, opacity: 0.4 })
+            // Light catches it when it's picked: the ticket itself in white, seen where the light is
+            let run: u64 = if a.warps.picked is .Some(p) && p.pool == pool { p.at } else { 0 }
+            let at = ui.play_on("shine", run, 1.4, [sp.Keyframe { to: -0.4, secs: 0.0 }, sp.Keyframe { to: -0.4, secs: 0.06 }, sp.Keyframe { to: 1.4, secs: 0.5 }])
+            if run != 0 && at < 1.39 {
+                ui.block(
+                    place: .Absolute, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, label: " ", image: pic.id, silhouette: true, fg: sp.WHITE.alpha(0.5), motion: .None
+                    mask: sp.Gradient { kind: .Linear, angle: 0.04, c0: sp.WHITE.alpha(0.0), c1: sp.WHITE, c2: sp.WHITE.alpha(0.0), s0: at - 0.16, s1: at, s2: at + 0.16 }
+                )
+            }
+        }
+    }
+}
+
+/// A ticket drawn like the game's: square cut, notched where the stub tears, with the featured 5 star's art, or the
+/// last one pulled
+priv fn drawn_ticket(a: App, mut ui: sp.Ui, stats: rqa.warps.PoolStats, ticket: Option<Ticket>, chosen: bool, size: sp.Vec2, t: Theme) {
+    let (fill, ink) = if chosen { (t.primary, t.on_primary) } else { (t.glass, t.text) }
+    let stub = size.x * 0.16
+    let item: Option<u32> = if ticket is .Some(of) && of is .Banner(id) { .Some(id) } else if stats.fives.is_empty() { .None } else { .Some(stats.fives[0].item_id) }
+    let shape = ui.outline { mut s =>
+        s.fill(0.0)
+        s.from(.TopLeft) { mut s => s.cut_circle(sp.vec2(stub, 0.0), 5.0) }
+        s.from(.BottomLeft) { mut s => s.cut_circle(sp.vec2(stub, 0.0), 5.0) }
+    }
+    ui.stack(key: "drawn", w: .Px(size.x), h: .Px(size.y), bg: fill, outline: shape, clip: true, align: .Start, justify: .Center) { ui =>
+        if item is .Some(id) && a.art.get(.Preview(id)) is .Some(pic) {
+            ui.block(place: .Absolute, left: stub, top: 0.0, right: 0.0, bottom: 0.0, label: " ", image: pic.id, opacity: if chosen { 1.0 } else { 0.6 }, image_at: sp.vec2(0.5, 0.3))
+            ui.block(place: .Absolute, left: stub, top: 0.0, right: 0.0, bottom: 0.0, gradient: sp.Gradient { kind: .Linear, angle: 0.0, c0: fill, c1: fill.alpha(0.0), s0: 0.0, s1: 0.7 })
+        }
+        ui.text(pool_label(stats.pool), .{ pad_l: stub + 10.0, lines: 1, ..LABEL.ink(ink) })
+    }
+}
+
+/// The banner's page: its card, the name over the art, and what was pulled this run.
+priv fn banner_page(mut a: App, mut ui: sp.Ui, s: WarpShown, fit: Fit, t: Theme) needs { std.sys.Clock } {
+    if fit is .Narrow {
+        ui.col(key: "warp-page-banner", scroll_y: true, w: .Fill, h: .Fill, pad_x: 16.0, pad_t: NARROW_GAP, pad_b: 20.0, gap: 18.0, fade_ends: 16.0) { ui =>
+            // Room for the art, its name over its foot
+            ui.col(w: .Fill, h: .Px(narrow_band(ui.size.y - TITLE_STRIP)), justify: .End, align: .End) { ui => name_tags(a, mut ui, s, t) }
+            ui.col(w: .Fill, gap: 22.0) { ui =>
+                banner_card(mut a, mut ui, s, ui.size.x - 32.0, t)
+                session_row(a, mut ui, s, t)
+            }
+        }
+        return
+    }
+    let card = fit.card(ui.size.x)
+    ui.col(key: "warp-page-banner", w: .Fill, h: .Fill, pad_r: PAD, pad_b: 24.0, gap: 24.0) { ui =>
+        ui.row(w: .Fill, h: .Fill, min_h: 0.0, gap: GAP) { ui =>
+            ui.col(key: "warp-card-scroll", scroll_y: true, w: .Px(card + 32.0), h: .Fill, pad_x: 16.0, pad_t: 24.0, pad_b: 24.0, fade_ends: 16.0) { ui => banner_card(mut a, mut ui, s, card, t) }
+            ui.col(w: .Fill, h: .Fill, min_w: 0.0, justify: .End, align: .End) { ui => name_tags(a, mut ui, s, t) }
+        }
+        session_row(a, mut ui, s, t)
+    }
+}
+
+/// The banner's ticket: what's featured and the pick between the running banners, the pity on its track, and past the
+/// tear what the warps in hand buy and how far towards copies. A warp that's finished has only its history past the
+/// tear
+priv fn banner_card(mut a: App, mut ui: sp.Ui, s: WarpShown, width: f32, t: Theme) needs { std.sys.Clock } {
+    let .Some(stats) = a.warps_stats(s.pool) else { return }
+    let finished = stats.finished()
+    ui.each(s.mark()) { ui =>
+        plate(mut ui, t, .{ key: "warp-card", tag: banner_title(s.pool), tint: s.accent, lead: true, tears: if finished { ["tear-history"] } else { ["tear", "tear-history"] }, clip: true }) { ui =>
+            if s.featured is .Some(item) { surface(a, mut ui, item, t) }
+            rising(mut ui, "lead", 0) { ui =>
+                ui.col(w: .Fill, pad_x: 22.0, pad_t: 12.0, pad_b: 18.0, gap: 16.0) { ui =>
+                    banner_line(mut a, mut ui, s, t)
+                    rule(mut ui, t)
+                    if finished { finished_block(mut ui, stats, t) } else { pity_block(mut ui, stats, width - 44.0, t) }
+                }
+            }
+            if !finished {
+                tear(mut ui, t, "tear")
+                rising(mut ui, "odds", 1) { ui =>
+                    ui.col(w: .Fill, pad_x: 22.0, pad_t: 14.0, pad_b: 20.0, gap: 18.0) { ui =>
+                        if a.warps_summary() is .Some(summary) { odds_row(mut ui, summary, stats, s, t) }
+                        targets(a, mut ui, stats, s, t)
+                    }
+                }
+            }
+            tear(mut ui, t, "tear-history")
+            rising(mut ui, "history", 2) { ui => if history_strip(a, mut ui, stats, width - 44.0, t) { a.turn_page() } }
+        }
+    }
+}
+
+/// What a card's sections come in as, one after the other, whenever another warp shows.
+priv fn rising(mut ui: sp.Ui, key: str, i: u64, body: (mut sp.Ui) -> ()) {
+    ui.col(.{ key: key.clone(), w: .Fill, delay: 0.06 * i.to_f32(), enter: .{ opacity: 0.0, y: 14.0 }, enter_motion: .Spring { response: 0.55, bounce: 0.0 } }, body)
+}
+
+/// The numbers of a warp the account has.
+fn App.warps_stats(a: App, pool: rqa.warps.Pool) -> Option<rqa.warps.PoolStats> {
+    if a.warps_summary() is .Some(summary) && summary.pool(pool) is .Some(stats) { .Some(stats.to_owned()) } else { .None }
+}
+
+/// The featured banner's own panel under the warp card, as the game puts it behind the art: its colors rising from
+/// the bottom, faint enough to read over, and its motif tiled across
+priv fn surface(a: App, mut ui: sp.Ui, item: u32, t: Theme) {
+    let .Some(banner) = a.art.banner(item) else { return }
+    let .Some(panel) = banner.surface else { return }
+    let shape = sp.Corners { tr: 26.0, bl: 26.0 }
+    if panel.fill is .Some(fill) {
+        // Down the panel: the fill's start, its end, and at the bottom where the fade is whole, the fade's end over
+        // the fill's (a fade can end clear)
+        let bottom = if panel.fade is .Some(fade) { fade.end.on(sp.Color { a: 1.0, ..fill.end }) } else { fill.end }
+        let strength = if t.dark { 0.24 } else { 0.2 }
+        ui.block(
+            place: .Absolute, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, corners: .Some(shape), ghost: true, z: -1
+            gradient: sp.Gradient { kind: .Linear, angle: 0.25, c0: sp.Color { a: 0.0, ..fill.start }, c1: sp.Color { a: strength * 0.35, ..fill.end }, c2: sp.Color { a: strength, ..bottom }, s0: 0.0, s1: 0.45, s2: 1.0 }
+        )
+    }
+    if panel.motif is .Some(motif) && a.art.get(.Motif(item)) is .Some(pic) {
+        let tint = t.text.alpha(if t.dark { 0.025 } else { 0.045 })
+        ui.canvas(key: "motif", place: .Absolute, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, ghost: true, z: -1) { mut p =>
+            p.image(pic.id, sp.rect(0.0, 0.0, p.size.x, p.size.y), beyond: .Repeat, whole: sp.rect(0.0, 0.0, motif.tile.x, motif.tile.y), silhouette: true, tint: tint, corners: .Some(shape))
+        }
+    }
+}
+
+/// What's featured now and how long it runs, with a pick between a pool's running banners
+priv fn banner_line(mut a: App, mut ui: sp.Ui, s: WarpShown, t: Theme) needs { std.sys.Clock } {
+    let names: Vec<str> = []
+    let words = ""
+    if a.warps_summary() is .Some(summary) {
+        names = [summary.name(item) for item in s.choices]
+        words = if s.featured is .Some(item) { summary.name(item) } else if s.pool.has_rate_up() { "No rate-up banner seen yet" } else if s.pool == .Standard { "Every standard 5-star" } else { "${pool_label(s.pool)} warp" }
+    }
+    let left = if s.featured is .Some(_) && s.ends is .Some(end) { ends(a.now, end) } else { "" }
+    ui.col(key: "banner-line", w: .Fill, gap: 10.0) { ui =>
+        ui.row(w: .Fill, gap: 10.0, align: .Center) { ui =>
+            ui.text(words, .{ w: .Fill, min_w: 0.0, lines: 1, role: .Heading, ..TITLE.ink(t.text) })
+            if !left.is_empty() {
+                ui.row(h: .Px(24.0), pad_x: 10.0, gap: 6.0, radius: 12.0, align: .Center, bg: sp.BLACK.alpha(if t.dark { 0.35 } else { 0.08 })) { ui =>
+                    glyph(mut ui, CLOCK, 13.0, t.gold)
+                    ui.text(left, .{ nowrap: true, ..COUNT.ink(t.gold) })
+                }
+            }
+        }
+        if s.choices.len() < 2 { return }
+        // More than one featured 5 star running: a pick between them
+        let picked = s.featured ?? 0
+        ui.choices("Featured 5-star", flow: .Row, gap: 8.0) { ui =>
+            for i in 0..s.choices.len() {
+                let item = s.choices[i]
+                let on = s.featured == .Some(item)
+                let picture = if a.art.get(.Preview(item)) is .Some(pic) { pic.id } else { sp.ImageId {} }
+                ui.choice(
+                    key: "pick-$item", label: names[i].clone(), w: .Px(40.0), h: .Px(40.0), radius: 20.0, clip: true, bg: t.text.alpha(0.08), image: picture, border: if on { 2.0 } else { 1.0 }
+                    border_color: if on { s.accent } else { t.text.alpha(0.12) }, opacity: if on { 1.0 } else { 0.55 }, hover: .{ opacity: 1.0 }
+                ) { ui =>
+                    let _ = ui.choose(mut picked, item)
+                    ui.tip(names[i])
+                }
+            }
+        }
+        if s.featured != .Some(picked) {
+            a.warps.featured.insert(s.pool, picked)
+            a.order(.Preload)
+        }
+    }
+}
+
+/// In place of the pity on a warp that's finished: how many warps it was
+priv fn finished_block(mut ui: sp.Ui, stats: rqa.warps.PoolStats, t: Theme) {
+    ui.row(key: "finished", gap: 14.0, align: .End) { ui =>
+        ui.text("${stats.total}", PITY.ink(t.text))
+        ui.col(pad_b: 10.0, gap: 8.0, align: .Start) { ui =>
+            big_pill(mut ui, "Finished", t.gold)
+            ui.text("of ${stats.total} warps", LABEL.ink(t.muted))
+        }
+    }
+}
+
+/// The outlined word next to the big number
+priv fn big_pill(mut ui: sp.Ui, words: str, tint: sp.Color) {
+    ui.row(h: .Px(24.0), pad_x: 11.0, radius: 12.0, border: 1.0, border_color: tint, align: .Center) { ui => ui.text(words, COUNT.ink(tint)) }
+}
+
+/// The pity, big, with the 50/50, and a meter of the warps to hard pity: gold for the ones spent, ticks at hard pity
+/// and, where there is one, soft pity
+priv fn pity_block(mut ui: sp.Ui, stats: rqa.warps.PoolStats, w: f32, t: Theme) {
+    let rates = rqa.warps.Rates.of(stats.pool)
+    let hard = rates.hard.to_f32()
+    let soft_pity = rates.soft_pity()
+    let in_soft = if soft_pity is .Some(from) { stats.pity5 + 1 >= from } else { false }
+    let soft = if soft_pity is .Some(from) { (from - 1).to_f32() / hard } else { 1.0 }
+    ui.col(key: "pity-block", w: .Fill, gap: 8.0) { ui =>
+        ui.row(key: "pity", gap: 14.0, align: .End) { ui =>
+            ui.text("${stats.pity5}", PITY.ink(t.text))
+            ui.col(pad_b: 10.0, gap: 8.0, align: .Start) { ui =>
+                if stats.pool.has_rate_up() {
+                    match stats.guarantee5 {
+                        .Some(true) => big_pill(mut ui, "Guaranteed", t.gold)
+                        .Some(false) => big_pill(mut ui, "50/50", t.text.alpha(0.75))
+                        .None => big_pill(mut ui, "50/50?", t.text.alpha(0.5))
+                    }
+                }
+                ui.text("of ${rates.hard} pity", LABEL.ink(t.muted))
+            }
+        }
+        // Gold for the warps spent, faintly gold through soft pity. No knob at the pity, so it doesn't look like a slider
+        ui.stack(key: "pity-meter", w: .Fill, h: .Px(44.0), role: .Progress, label: "${stats.pity5} of ${rates.hard} warps to hard pity") { ui =>
+            let filled = ui.animate_from("filled", 0.0, std.f32.clamp(stats.pity5.to_f32() / hard, 0.0, 1.0), .Spring { response: 1.0, bounce: 0.0 })
+            let (top, bar): (f32, f32) = (6.0, 8.0)
+            let ink = if in_soft { t.gold } else { t.muted }
+            ui.canvas(place: .Absolute, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, ghost: true) { mut p =>
+                p.clip(sp.rect(0.0, top, w, bar), radius: bar / 2.0) { mut p =>
+                    p.rect(sp.rect(0.0, top, w * soft, bar), color: t.text.alpha(0.14))
+                    p.rect(sp.rect(w * soft, top, w * (1.0 - soft), bar), color: t.gold.alpha(0.3))
+                    p.rect(sp.rect(0.0, top, w * filled, bar), color: t.gold)
+                }
+                p.rect(sp.rect(w - 2.0, top + bar + 3.0, 1.0, 6.0), color: t.muted)
+                if soft_pity is .Some(_) { p.rect(sp.rect(w * soft, top + bar + 3.0, 1.0, 6.0), color: ink) }
+            }
+            ui.text("0", .{ place: .Absolute, left: 0.0, top: 27.0, ..SMALL.ink(t.faint) })
+            ui.text("Hard ${rates.hard}", .{ place: .Absolute, right: 0.0, top: 27.0, ..SMALL.ink(t.muted) })
+            // Centered on its tick, or as near as the hard pity's label leaves room for
+            if soft_pity is .Some(from) { ui.text("Soft $from", .{ place: .Absolute, left: std.f32.min(w * soft, w - 64.0) - 40.0, top: 27.0, w: .Px(80.0), text_align: .Center, ..SMALL.ink(ink) }) }
+        }
+        let to_hard = if rates.hard > stats.pity5 { rates.hard - stats.pity5 } else { 0 }
+        let left: str = if in_soft { "In soft pity" } else if soft_pity is .Some(from) { "${from - 1 - stats.pity5} to soft pity, $to_hard to hard pity" } else { "$to_hard to hard pity" }
+        let four: str = match stats.guarantee4 { .Some(true) => "  ·  next 4-star featured", .Some(false) => "  ·  next 4-star a 50/50", .None => "" }
+        let within: u32 = if stats.pity4 + 1 < FOUR_STAR_PITY { FOUR_STAR_PITY - stats.pity4 } else { 1 }
+        ui.text("$left  ·  4-star within $within$four", SMALL.ink(t.faint))
+    }
+}
+
+/// What the warps in hand buy, or without them what a 5 star takes
+priv fn odds_row(mut ui: sp.Ui, summary: rqa.warps.Summary, stats: rqa.warps.PoolStats, s: WarpShown, t: Theme) {
+    let rates = rqa.warps.Rates.of(s.pool)
+    let five = rqa.warps.next_five(rates, stats.pity5)
+    let rate_up = s.pool.has_rate_up()
+    let featured: Vec<f64> = if rate_up { rqa.warps.next_featured(rates, stats.pity5, stats.guarantee5 == .Some(true)) } else { [] }
+    let worst = if rate_up { rqa.warps.worst(featured) } else { rqa.warps.worst(five) }
+    ui.col(key: "odds", w: .Fill, gap: 10.0) { ui =>
+        ui.text(if s.budget is .Some(_) { "Your odds" } else { "Average warps needed" }, GROUP.ink(t.muted))
+        ui.row(w: .Fill, gap: 26.0) { ui =>
+            if s.budget is .Some(budget) {
+                figure(mut ui, percent(rqa.warps.within(five, budget.warps)), "a 5-star", t)
+                // A long name gives way, so the figure after it stays on the card
+                if rate_up { figure(mut ui, percent(rqa.warps.within(featured, budget.warps)), if s.featured is .Some(item) { summary.name(item) } else { "the featured one" }, t) }
+                let note: str = if budget.warps >= worst { "covered" } else { "${grouped((worst - budget.warps).to_u64())} short" }
+                figure(mut ui, grouped(worst.to_u64()), "at most, $note", t)
+            } else {
+                figure(mut ui, "~${fixed(rqa.warps.expected(five), 0)}", "to a 5-star", t)
+                if rate_up { figure(mut ui, "~${fixed(rqa.warps.expected(featured), 0)}", "to the featured one", t) }
+                figure(mut ui, grouped(worst.to_u64()), "at most", t)
+            }
+        }
+    }
+}
+
+fn figure(mut ui: sp.Ui, value: str, words: str, t: Theme) {
+    ui.col(key: words.clone(), min_w: 0.0, max_w: 150.0, gap: 2.0) { ui =>
+        ui.text(value, .{ nowrap: true, ..FIGURE.ink(t.text) })
+        ui.text(words, .{ lines: 1, ..SMALL.ink(t.muted) })
+    }
+}
+
+/// Every copy of the featured 5 star as a medallion on the gold track: the ones owned gold with a check, the next
+/// three with the chance the warps in hand reach them
+priv fn targets(a: App, mut ui: sp.Ui, stats: rqa.warps.PoolStats, s: WarpShown, t: Theme) {
+    let .Some(item) = s.featured else { return }
+    let size: f32 = 28.0
+    let owned: Option<u32> = if a.warp_roster() is .Some(r) { .Some(r.copies(item)) } else { .None }
+    let have = owned ?? 0
+    let most = s.pool.max_copies()
+    let count = std.num.min(if most > have { most - have } else { 0 }, 3)
+    let costs = rqa.warps.copies_cost(rqa.warps.Rates.of(s.pool), stats.pity5, stats.guarantee5 == .Some(true), count.to_u64())
+    let words: str = if owned is .Some(c) {
+        if c == 0 { "Not owned yet" } else if c >= most { "${s.pool.copy_level(c)} maxed" } else { "You have ${s.pool.copy_level(c)}" }
+    } else { "Log in to see owned copies" }
+    ui.col(key: "targets", w: .Fill, gap: 10.0) { ui =>
+        ui.row(gap: 8.0, align: .Center) { ui =>
+            ui.text("Copies", GROUP.ink(t.muted))
+            ui.text(words, SMALL.ink(t.faint))
+        }
+        ui.row(key: "copies", w: .Fill, align: .Start) { ui =>
+            for copy in 1..most + 1 {
+                if copy > 1 {
+                    // It reaches up to the medallions either side
+                    ui.stack(w: .Fill, h: .Px(size)) { ui => ui.block(place: .Absolute, left: -4.0, right: -4.0, top: size / 2.0 - 1.5, h: .Px(3.0), radius: 1.5, bg: if copy <= have { t.gold } else { t.text.alpha(0.14) }, z: -1) }
+                }
+                let level = s.pool.copy_level(copy)
+                let next: Option<u64> = if copy > have && copy - have <= count { .Some((copy - have - 1).to_u64()) } else { .None }
+                let first = next == .Some(0u64)
+                let (under, about): (str, str) = if next is .Some(i) {
+                    let mean = fixed(rqa.warps.expected(costs[i]), 0)
+                    (if s.budget is .Some(budget) { percent(rqa.warps.within(costs[i], budget.warps)) } else { "~$mean" }, "$level: about $mean warps on average")
+                } else { (" ", if copy <= have { "$level: owned" } else { level.clone() }) }
+                ui.col(key: "copy-$copy", min_w: size, gap: 6.0, align: .Center) { ui =>
+                    if copy <= have {
+                        ui.stack(w: .Px(size), h: .Px(size), radius: size / 2.0, bg: t.gold, align: .Center, justify: .Center) { ui => glyph(mut ui, CHECK, size / 2.0, t.on_gold) }
+                    } else {
+                        ui.stack(
+                            w: .Px(size), h: .Px(size), radius: size / 2.0, bg: t.panel, border: 2.0, border_color: if first { s.accent } else { t.text.alpha(if next is .Some(_) { 0.3 } else { 0.12 }) }
+                            shadow: if first { sp.Shadow { blur: 12.0, color: s.accent.alpha(0.45) } } else { sp.Shadow {} }, align: .Center, justify: .Center
+                        ) { ui => ui.text(level, SMALL.ink(if next is .Some(_) { t.text } else { t.faint })) }
+                    }
+                    ui.text(under, .{ nowrap: true, ..COUNT.ink(if first && s.budget is .Some(_) { t.text } else { t.muted }) })
+                    ui.tip(about)
+                }
+            }
+        }
+    }
+}
+
+/// The hero's name over its art, with what the account has of it
+priv fn name_tags(a: App, mut ui: sp.Ui, s: WarpShown, t: Theme) {
+    let .Some(item) = s.hero else { return }
+    let .Some(summary) = a.warps_summary() else { return }
+    let .Some(stats) = summary.pool(s.pool) else { return }
+    let under: str = if s.featured is .Some(_) { "Featured 5-star" } else if stats.fives.is_empty() { "5-star" } else { "Latest 5-star  ·  pity ${stats.fives[0].pity}${outcome_suffix(stats.fives[0].outcome)}" }
+    let owned: str = if a.warp_roster() is .Some(r) {
+        let copies = r.copies(item)
+        if copies == 0 { "Not owned" } else { "Owned  ·  ${s.pool.copy_level(copies)}" }
+    } else { "" }
+    let name = summary.name(item)
+    let shade = sp.BLACK.alpha(0.55)
+    // Plain strips of color for the name and the tags under it, so they read over the art
+    ui.each(s.mark()) { ui =>
+        ui.col(key: "name-tags", max_w: 440.0, gap: 6.0, align: .End) { ui =>
+            ui.stack(key: "stars", w: .Px(88.0), h: .Px(20.0)) { ui =>
+                for i in 0..5u64 { ui.each(i) { ui => ui.icon(WARP_FILLED, place: .Absolute, left: i.to_f32() * 17.0, top: 0.0, label: " ", w: .Px(20.0), h: .Px(20.0), fg: t.gold, enter: .{ scale: 0.0, opacity: 0.0 }, delay: 0.25 + 0.05 * i.to_f32()) } }
+            }
+            strip(mut ui, "name", 0, shade) { ui => ui.text(name, .{ text_align: .End, pad_y: 4.0, ..NAME.ink(sp.WHITE) }) }
+            strip(mut ui, "what", 1, shade) { ui => ui.text(under, SMALL.ink(sp.WHITE.alpha(0.92))) }
+            if !owned.is_empty() { strip(mut ui, "owned", 2, t.gold) { ui => ui.text(owned, SMALL.ink(t.on_gold)) } }
+        }
+    }
+}
+
+priv fn strip(mut ui: sp.Ui, key: str, i: u64, tint: sp.Color, body: (mut sp.Ui) -> ()) {
+    ui.row(.{ key: key.clone(), min_h: 26.0, pad_x: 12.0, align: .Center, bg: tint, delay: 0.1 + 0.07 * i.to_f32(), enter: .{ x: 30.0, opacity: 0.0 } }, body)
+}
+
+/// Every 5 star of the pool as a bar of its pity, oldest on the left, colored by its 50/50: the warp card's last
+/// section, in its palette, the bars soft enough not to outshout the art. True when it's pressed
+priv fn history_strip(a: App, mut ui: sp.Ui, stats: rqa.warps.PoolStats, width: f32, t: Theme) -> bool needs { std.sys.Clock } {
+    let (wide, gap, tall): (f32, f32, f32) = (6.0, 3.0, 44.0)
+    let rates = rqa.warps.Rates.of(stats.pool)
+    let hard = rates.hard.to_f32()
+    let n = std.num.min(std.f32.max(std.f32.floor((width + gap) / (wide + gap)), 1.0).to_u64(), stats.fives.len())
+    let words: str = if stats.count5 == 1 { "1 5-star" } else { "${stats.count5} 5-stars" }
+    if stats.avg_pity5 is .Some(avg) { words.push("  ·  avg ${fixed(avg, 0)}") }
+    if stats.played5 > 0 { words.push("  ·  won ${stats.won5} of ${stats.played5}") }
+    words.push("  ·  ${grouped(stats.total)} warps")
+    // The words of the bars are made here, as nothing in the button's body may ask for the time zone
+    let about: Vec<str> = []
+    if a.warps_summary() is .Some(summary) {
+        for i in 0..n {
+            let five = stats.fives[n - 1 - i]
+            about.push("${summary.name(five.item_id)}  ·  pity ${five.pity}${outcome_suffix(five.outcome)}  ·  ${local(five.time, "%Y-%m-%d")}")
+        }
+    }
+    ui.button_with(
+        key: "history-strip", label: "The whole history", tone: .Quiet, w: .Fill, h: .Fit, min_h: 0.0, flow: .Column, align: .Start, justify: .Start, gap: 8.0, pad_x: 22.0, pad_t: 12.0, pad_b: 16.0, radius: 0.0
+        corners: .Some(sp.Corners { bl: 26.0 }), bg: t.text.alpha(0.0), hover: .{ bg: t.text.alpha(0.04) }, press: .{ bg: t.text.alpha(0.06) }
+        // Inside, as the card cuts off what's around it
+        focus: .{ border: 2.0, border_color: ui.theme.ring }
+    ) { ui =>
+        ui.row(w: .Fill, gap: 8.0, align: .Center) { ui =>
+            ui.text("5-star history", .{ nowrap: true, ..GROUP.ink(t.muted) })
+            ui.text(words, .{ min_w: 0.0, lines: 1, ..SMALL.ink(t.faint) })
+        }
+        if n == 0 {
+            ui.row(h: .Px(tall), align: .Center) { ui => ui.text("No 5-stars here yet", SMALL.ink(t.faint)) }
+            return
+        }
+        ui.row(key: "bars", w: .Fill, h: .Px(tall), gap: gap, align: .End) { ui =>
+            // Soft pity, faint across the bars as on the track above
+            if rates.soft_pity() is .Some(from) { ui.block(place: .Absolute, left: 0.0, right: 0.0, bottom: 4.0 + (tall - 4.0) * (from.to_f32() / hard), h: .Px(1.0), bg: t.gold.alpha(0.22)) }
+            for i in 0..about.len() {
+                let five = stats.fives[n - 1 - i]
+                ui.each(i) { ui =>
+                    // They rise one after another, the last first
+                    ui.stack(w: .Px(wide), h: .Fill, justify: .End, enter: .{ y: 10.0, opacity: 0.0 }, delay: 0.15 + 0.012 * (n - 1 - i).to_f32()) { ui =>
+                        let share: f32 = if five.confirmed { 0.78 } else { 0.4 }
+                        let bar: f32 = if ui.hovered() { 1.0 } else { share }
+                        ui.block(w: .Fill, h: .Px(4.0 + (tall - 4.0) * std.f32.min(five.pity.to_f32() / hard, 1.0)), bg: outcome_color(five.outcome, t).alpha(bar))
+                        ui.tip(about[i])
+                    }
+                }
+            }
+        }
+        if stats.pool.has_rate_up() {
+            ui.row(gap: 12.0) { ui =>
+                for (ink, label) in [(t.good, "won"), (t.bad, "lost"), (t.gold, "guaranteed")] {
+                    ui.row(key: label.clone(), gap: 5.0, align: .Center) { ui =>
+                        ui.block(w: .Px(6.0), h: .Px(6.0), radius: 3.0, bg: ink.alpha(0.78))
+                        ui.text(label, SMALL.ink(t.faint))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What was pulled while the archiver watched, this run
+priv fn session_row(a: App, mut ui: sp.Ui, s: WarpShown, t: Theme) {
+    let .Some(summary) = a.warps_summary() else { return }
+    let pulls = summary.session(a.warps.session_start)
+    if pulls.is_empty() { return }
+    let words: str = "This session  ·  ${grouped(pulls.len())} warp${if pulls.len() == 1 { "" } else { "s" }}"
+    for recent in pulls {
+        if recent.pull.rarity != 5 { continue }
+        words.push("  ·  ${summary.name(recent.pull.item_id)} at ${recent.pity}")
+        let how = outcome_words(recent.outcome)
+        if !how.is_empty() { words.push(" ($how)") }
+    }
+    ui.row(key: "session", w: .Fill, gap: 10.0, align: .Center) { ui =>
+        live_badge(mut ui, s.accent, "")
+        ui.text(words, .{ w: .Fill, min_w: 0.0, lines: 1, ..SMALL.ink(t.text) })
+        if summary.unconfirmed > 0 { ui.text("${summary.unconfirmed} waiting for the game's history", .{ nowrap: true, ..SMALL.ink(t.faint) }) }
+    }
+}
+
+/// A small outlined LIVE mark, for warps seen as they happened
+fn live_badge(mut ui: sp.Ui, tint: sp.Color, about: str) {
+    ui.stack(pad_x: 5.0, h: .Px(16.0), radius: 3.0, border: 1.0, border_color: tint, align: .Center, justify: .Center) { ui =>
+        ui.text("LIVE", KICKER.ink(tint))
+        if !about.is_empty() { ui.tip(about) }
+    }
+}
+
+/// How long a banner has left, or when it ended
+fn ends(now: i64, end: i64) -> str needs { std.sys.Clock } {
+    let left = end - now
+    if left <= 0 { return "Ended ${local(end, "%b %-d")}" }
+    let (days, hours) = (left / 86400, left % 86400 / 3600)
+    if days > 0 { "${days}d ${hours}h left" } else { "${hours}h ${left % 3600 / 60}m left" }
+}
+
+test "a banner says how long it has left" {
+    provide { std.sys.Clock.Live } {
+        assert(ends(0, 86400 * 3 + 3600 * 5) == "3d 5h left")
+        assert(ends(0, 3600 * 5 + 120) == "5h 2m left")
+        assert(ends(1766000000, 1766000000).starts_with("Ended Dec "))
+    }
+}
+
+test "only the funds that count do" {
+    let funds = Purse { stellar_jade: 1600, special_passes: 5, passes: 3, undying_starlight: 40, oneiric_shards: 160 }
+    let all = WarpFunds { passes: true, stellar_jade: true, oneiric_shards: true, undying_starlight: true }
+    assert(Budget.of(funds, .Character, all).warps == 18 && Budget.of(funds, .Standard, all).warps == 16)
+    assert(Budget.of(funds, .Character, WarpFunds { passes: true, stellar_jade: false, oneiric_shards: false, undying_starlight: false }).warps == 5)
+}

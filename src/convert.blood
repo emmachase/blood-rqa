@@ -1,0 +1,219 @@
+/// Turns the game's items and characters into what's exported.
+namespace rqa
+
+priv fn slot_name(slot: str) -> Option<str> {
+    match slot {
+        "HEAD" => .Some("Head"),
+        "HAND" => .Some("Hands"),
+        "BODY" => .Some("Body"),
+        "FOOT" => .Some("Feet"),
+        "NECK" => .Some("Planar Sphere"),
+        "OBJECT" => .Some("Link Rope"),
+        _ => .None,
+    }
+}
+
+priv fn main_stat_name(property: str) -> Option<str> {
+    match property {
+        "HPDelta" => .Some("HP"),
+        "AttackDelta" => .Some("ATK"),
+        "HPAddedRatio" => .Some("HP"),
+        "AttackAddedRatio" => .Some("ATK"),
+        "DefenceAddedRatio" => .Some("DEF"),
+        "CriticalChanceBase" => .Some("CRIT Rate"),
+        "CriticalDamageBase" => .Some("CRIT DMG"),
+        "HealRatioBase" => .Some("Outgoing Healing Boost"),
+        "SpeedDelta" => .Some("SPD"),
+        "StatusProbabilityBase" => .Some("Effect Hit Rate"),
+        "PhysicalAddedRatio" => .Some("Physical DMG Boost"),
+        "FireAddedRatio" => .Some("Fire DMG Boost"),
+        "IceAddedRatio" => .Some("Ice DMG Boost"),
+        "ThunderAddedRatio" => .Some("Lightning DMG Boost"),
+        "WindAddedRatio" => .Some("Wind DMG Boost"),
+        "QuantumAddedRatio" => .Some("Quantum DMG Boost"),
+        "ImaginaryAddedRatio" => .Some("Imaginary DMG Boost"),
+        "BreakDamageAddedRatioBase" => .Some("Break Effect"),
+        "SPRatioBase" => .Some("Energy Regeneration Rate"),
+        _ => .None,
+    }
+}
+
+/// Names that end in `_` are percentages.
+priv fn sub_stat_name(property: str) -> Option<str> {
+    match property {
+        "HPDelta" => .Some("HP"),
+        "AttackDelta" => .Some("ATK"),
+        "HPAddedRatio" => .Some("HP_"),
+        "AttackAddedRatio" => .Some("ATK_"),
+        "DefenceAddedRatio" => .Some("DEF_"),
+        "DefenceDelta" => .Some("DEF"),
+        "CriticalChanceBase" => .Some("CRIT Rate_"),
+        "CriticalDamageBase" => .Some("CRIT DMG_"),
+        "SpeedDelta" => .Some("SPD"),
+        "StatusProbabilityBase" => .Some("Effect Hit Rate_"),
+        "StatusResistanceBase" => .Some("Effect RES_"),
+        "BreakDamageAddedRatioBase" => .Some("Break Effect_"),
+        _ => .None,
+    }
+}
+
+priv fn path_name(path: str) -> Option<str> {
+    match path {
+        "Knight" => .Some("Preservation"),
+        "Rogue" => .Some("Hunt"),
+        "Mage" => .Some("Erudition"),
+        "Warlock" => .Some("Nihility"),
+        "Warrior" => .Some("Destruction"),
+        "Shaman" => .Some("Harmony"),
+        "Priest" => .Some("Abundance"),
+        "Memory" => .Some("Remembrance"),
+        "Elation" => .Some("Elation"),
+        _ => .None,
+    }
+}
+
+pub fn Database.material(db: Database, m: rqa.wire.Material) -> Option<Material> {
+    let .Some(name) = db.items.get_cloned(m.tid) else { return .None }
+    .Some(Material { id: m.tid, name, count: m.num })
+}
+
+/// A relic's highest level is this many times its rarity.
+priv const LEVELS_PER_STAR: u32 = 3
+
+pub fn Database.relic(db: Database, r: rqa.wire.Relic) -> Option<Relic> needs { std.Log } {
+    let .Some(b) = db.relic_base(r.tid, r.main_affix_id, r.level, r.sub_affix_list) else { return .None }
+    .Some(Relic {
+        reroll_substats: db.offered(b.rarity, r.reforge_sub_affix_list),
+        preview_substats: db.offered(b.rarity, r.preview_sub_affix_list),
+        set_id: b.set_id, name: b.name, slot: b.slot, rarity: b.rarity, level: b.level, mainstat: b.mainstat,
+        substats: b.substats,
+        location: r.equip_avatar_id,
+        lock: r.is_protected,
+        discard: r.is_discarded,
+        uid: r.unique_id,
+    })
+}
+
+pub fn Database.box_relic(db: Database, r: rqa.wire.BoxRelic) -> Option<BoxRelic> needs { std.Log } {
+    db.relic_base(r.tid, r.main_affix_id, r.level, r.sub_affix_list)
+}
+
+priv fn Database.relic_base(
+    db: Database, tid: u32, main_affix: u32, level: u32, affixes: [rqa.wire.RelicAffix],
+) -> Option<BoxRelic> needs { std.Log } {
+    let id = tid.to_u64()
+    let .Some(row) = db.relics.get_view(tid) else {
+        std.Log.warn("unknown relic, skipping", [.Uint("id", id)])
+        return .None
+    }
+    let .Some(name) = db.relic_sets.get_cloned(row.set) else {
+        std.Log.warn("unknown relic set, skipping relic", [.Uint("id", id), .Uint("set_id", row.set.to_u64())])
+        return .None
+    }
+    let .Some(main) = db.main_affixes.get_cloned(affix_key(row.main_group, main_affix)) else {
+        std.Log.warn("unknown main affix, skipping relic", [
+            .Uint("id", id), .Uint("main_affix_id", main_affix.to_u64()),
+        ])
+        return .None
+    }
+    let .Some(slot) = slot_name(row.slot) else {
+        std.Log.warn("unknown relic slot", [.Uint("id", id), .Str("slot", row.slot)])
+        return .None
+    }
+    let .Some(mainstat) = main_stat_name(main) else {
+        std.Log.warn("unknown main stat", [.Uint("id", id), .Str("main_stat", main)])
+        return .None
+    }
+    let rarity = row.max_level / LEVELS_PER_STAR
+    .Some(BoxRelic {
+        set_id: row.set,
+        name, slot, rarity, level, mainstat,
+        substats: db.substats(rarity, affixes),
+    })
+}
+
+priv fn Database.offered(db: Database, rarity: u32, affixes: [rqa.wire.RelicAffix]) -> Option<Vec<Substat>>
+    needs { std.Log }
+{
+    if affixes.is_empty() { .None } else { .Some(db.substats(rarity, affixes)) }
+}
+
+/// The relic is still exported without a substat that isn't known.
+priv fn Database.substats(db: Database, rarity: u32, affixes: [rqa.wire.RelicAffix]) -> Vec<Substat> needs { std.Log } {
+    let substats: Vec<Substat> = []
+    for a in affixes {
+        let .Some(row) = db.sub_affixes.get_view(affix_key(rarity, a.affix_id)) else {
+            std.Log.warn("unknown substat, leaving it out of the relic", [
+                .Uint("rarity", rarity.to_u64()), .Uint("affix_id", a.affix_id.to_u64()),
+            ])
+            continue
+        }
+        let .Some(key) = sub_stat_name(row.property) else {
+            std.Log.warn("unknown sub stat", [.Str("sub_stat", row.property)])
+            continue
+        }
+        let value = a.cnt.to_f32() * row.base + a.step.to_f32() * row.step
+        if key.ends_with("_") { value *= 100.0 }
+        substats.push(Substat { key, value, count: a.cnt, step: a.step })
+    }
+    substats
+}
+
+pub fn Database.light_cone(db: Database, e: rqa.wire.Equipment) -> Option<LightCone> needs { std.Log } {
+    let .Some(name) = db.light_cone_name(e.tid) else {
+        std.Log.warn("unknown light cone, skipping", [.Uint("id", e.tid.to_u64())])
+        return .None
+    }
+    .Some(LightCone {
+        id: e.tid,
+        name,
+        level: e.level,
+        ascension: e.promotion,
+        superimposition: e.rank,
+        location: e.equip_avatar_id,
+        lock: e.is_protected,
+        uid: e.unique_id,
+    })
+}
+
+/// The character without its level and ascension, which come with its base avatar.
+pub fn Database.character(db: Database, a: rqa.wire.AvatarPathData) -> Option<Character> needs { std.Log } {
+    let .Some(name) = db.avatar_name(a.avatar_id) else { return .None }
+    let .Some(row) = db.avatars.get_view(a.avatar_id) else { return .None }
+    let .Some(path) = path_name(row.path) else {
+        std.Log.error("unknown path", [.Str("path", row.path)])
+        return .None
+    }
+    let c = Character {
+        id: a.avatar_id,
+        name, path,
+        eidolon: a.rank,
+        skills: Skills {},
+        traces: Traces {},
+        memosprite: Memosprite {},
+        affinitive_eidolons: if db.affinitive.contains(a.avatar_id) { .Some(a.ex_rank_list.clone()) } else { .None },
+        ability_version: a.skilltree_version,
+    }
+    for point in a.avatar_path_skill_tree { c.learn(point.point_id, point.level) }
+    .Some(move c)
+}
+
+fn Character.learn(mut c: Character, point: u32, level: u32) needs { std.Log } {
+    match point {
+        // 5 is the technique, which isn't exported
+        0 | 5 => {},
+        1 => c.skills.basic = level,
+        2 => c.skills.skill = level,
+        3 => c.skills.ult = level,
+        4 => c.skills.talent = level,
+        p if p >= 6 && p <= 8 => c.traces.ability[(point - 6).to_u64()] = true,
+        p if p >= 9 && p <= 18 => c.traces.stat[(point - 9).to_u64()] = true,
+        19 => c.memosprite.skill = level,
+        20 => c.memosprite.talent = level,
+        21 => c.traces.special = true,
+        22 => c.skills.elation = .Some(level),
+        // Aeon Aha's elation debt
+        23 => c.traces.elation_debt = true,
+        _ => std.Log.warn("unknown point anchor", [.Uint("anchor", point.to_u64())]),
+    }
+}

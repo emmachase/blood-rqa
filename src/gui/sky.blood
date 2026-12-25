@@ -1,0 +1,319 @@
+/// The chart behind the window's content: an astrolabe anchored to the bottom left, an armillary sphere to
+/// the top right, orbits sweeping between them with constellations in the open sky, and scales along the
+/// edges. Each piece is placed from the window's size, so the chart frames tall, square and wide windows
+/// alike.
+namespace rqa.gui
+
+/// The faint accent inks the chart is drawn in
+@derive(Copy)
+priv struct Inks { strong: sp.Color, mid: sp.Color, faint: sp.Color, wash: sp.Color }
+
+priv fn Inks.new(t: Theme) -> Inks {
+    let boost: f32 = if t.dark { 1.0 } else { 1.5 }
+    Inks { strong: t.accent.alpha(0.12 * boost), mid: t.accent.alpha(0.08 * boost), faint: t.accent.alpha(0.05 * boost), wash: t.accent.alpha(0.03 * boost) }
+}
+
+priv fn radians(deg: f32) -> f32 { deg * 3.14159265 / 180.0 }
+
+priv fn at(x: f32, y: f32, radius: f32, deg: f32) -> sp.Vec2 {
+    sp.vec2(x + radius * std.f32.cos(radians(deg)), y + radius * std.f32.sin(radians(deg)))
+}
+
+priv fn arc(x: f32, y: f32, radius: f32, from: f32, to: f32) -> Vec<sp.Vec2> {
+    let part = std.f32.abs(to - from) / 360.0 * std.f32.clamp(radius * 0.6, 48.0, 260.0)
+    let steps = std.f32.max(std.f32.ceil(part), 4.0).to_u64()
+    [at(x, y, radius, from + (to - from) * i.to_f32() / steps.to_f32()) for i in 0..steps + 1]
+}
+
+/// An ellipse `rx` by `ry` around a point, turned by `turn` degrees.
+priv fn ellipse(x: f32, y: f32, rx: f32, ry: f32, turn: f32) -> Vec<sp.Vec2> {
+    let (sin, cos) = std.f32.sin_cos(radians(turn))
+    let out: Vec<sp.Vec2> = []
+    for i in 0..181u64 {
+        let a = radians(i.to_f32() * 2.0)
+        let (px, py) = (rx * std.f32.cos(a), ry * std.f32.sin(a))
+        out.push(sp.vec2(x + px * cos - py * sin, y + px * sin + py * cos))
+    }
+    out
+}
+
+/// The parts of a line that `keep` accepts, as separate runs.
+priv fn clipped(points: [sp.Vec2], keep: |sp.Vec2| -> bool) -> Vec<Vec<sp.Vec2>> {
+    let runs: Vec<Vec<sp.Vec2>> = []
+    let run: Vec<sp.Vec2> = []
+    for p in points {
+        if keep(p) { run.push(p); continue }
+        if run.len() > 1 { runs.push(std.mem.take(mut run)) } else { run.clear() }
+    }
+    if run.len() > 1 { runs.push(move run) }
+    runs
+}
+
+/// Draws the chart for a window `w` by `h`.
+pub fn sky(mut p: sp.Painter, w: f32, h: f32, t: Theme) {
+    let inks = Inks.new(t)
+    let long = std.f32.max(w, h)
+    // The astrolabe sits on the bottom left corner, the armillary on the top right
+    let astrolabe_size = std.f32.clamp(long * 1.1, 640.0, 1500.0)
+    let armillary_size = std.f32.clamp(long * 0.5, 280.0, 720.0)
+    let (ax, ay, sx, sy) = (w * 0.1, h * 0.9, w * 0.95, h * 0.06)
+    chart(mut p, w, h, sp.vec2(ax, ay), sp.vec2(sx, sy), inks)
+    // Each on whole points
+    let half = astrolabe_size / 2.0
+    astrolabe(mut p, std.f32.round(ax - half) + half, std.f32.round(ay - half) + half, astrolabe_size, inks)
+    let half = armillary_size / 2.0
+    armillary(mut p, std.f32.round(sx - half) + half, std.f32.round(sy - half) + half, armillary_size, inks)
+}
+
+/// Orbits from the astrolabe out across the window, constellations in the open sky between the instruments,
+/// and graduated scales along the right and top edges.
+priv fn chart(mut p: sp.Painter, w: f32, h: f32, astrolabe: sp.Vec2, armillary: sp.Vec2, inks: Inks) {
+    // Orbits centered on the astrolabe, the outermost passing through the armillary
+    let reach = std.f32.hypot(armillary.x - astrolabe.x, armillary.y - astrolabe.y)
+    let toward = std.f32.atan2(armillary.y - astrolabe.y, armillary.x - astrolabe.x) * 180.0 / 3.14159265
+    let fractions: [f32; 3] = [0.58, 0.79, 1.0]
+    let planets: [f32; 3] = [18.0, -9.0, 26.0]
+    for k in 0..3u64 {
+        let radius = reach * fractions[k]
+        let points = arc(astrolabe.x, astrolabe.y, radius, 0.0, 360.0)
+        let runs = clipped(points.view_of()) { q => q.x >= -2.0 && q.x <= w + 2.0 && q.y >= -2.0 && q.y <= h + 2.0 }
+        for run in runs {
+            if k == 1 {
+                // Dashed
+                for i in 0..run.len() - 1 { if i % 3 != 2 { thin(mut p, run[i], run[i + 1], 0.8, false, inks.mid) } }
+            } else {
+                trace(mut p, run.view_of(), false, if k == 2 { 1.0 } else { 0.8 }, inks.mid)
+            }
+        }
+        // A planet on each orbit, with a ring round the outermost
+        let c = at(astrolabe.x, astrolabe.y, radius, toward + planets[k])
+        if c.x >= -2.0 && c.x <= w + 2.0 && c.y >= -2.0 && c.y <= h + 2.0 {
+            let size = 3.0 + k.to_f32() * 1.5
+            spot(mut p, c.x, c.y, size, inks.strong)
+            ring(mut p, c.x, c.y, size + 4.0, 0.6, inks.mid)
+            if k == 2 { trace(mut p, ellipse(c.x, c.y, size * 3.2, size * 1.1, -20.0).view_of(), false, 0.7, inks.mid) }
+        }
+    }
+
+    // Constellations, placed by fractions of the window so they stay in its open middle
+    constellation(mut p, w, h, [sp.vec2(0.56, 0.3), sp.vec2(0.63, 0.24), sp.vec2(0.71, 0.27), sp.vec2(0.76, 0.2), sp.vec2(0.82, 0.29), sp.vec2(0.7, 0.36)], inks)
+    constellation(mut p, w, h, [sp.vec2(0.82, 0.55), sp.vec2(0.88, 0.48), sp.vec2(0.93, 0.56), sp.vec2(0.9, 0.66), sp.vec2(0.84, 0.7)], inks)
+    constellation(mut p, w, h, [sp.vec2(0.4, 0.62), sp.vec2(0.48, 0.56), sp.vec2(0.55, 0.64), sp.vec2(0.6, 0.58), sp.vec2(0.66, 0.68)], inks)
+
+    // A scatter of faint stars over the whole window, the same every time
+    let seed: u32 = 0x51a7
+    for _ in 0..std.f32.clamp(w * h / 4000.0, 60.0, 400.0).to_u64() {
+        let x = scatter(mut seed) * w
+        let y = scatter(mut seed) * h
+        spot(mut p, x, y, 0.5 + scatter(mut seed) * 0.9, inks.faint)
+    }
+
+    // Graduated scales down the right edge, below the armillary, and along the top, left of it
+    let inset: f32 = 7.0
+    let right_from = std.f32.min(armillary.y + 150.0, h * 0.4)
+    ticks(right_from, h - inset) { y, length, main => thin(mut p, sp.vec2(w - inset, y), sp.vec2(w - inset - length, y), 0.6, false, if main { inks.mid } else { inks.faint }) }
+    thin(mut p, sp.vec2(w - inset, right_from), sp.vec2(w - inset, h - inset), 0.7, false, inks.mid)
+    let top_to = std.f32.max(armillary.x - 150.0, w * 0.6)
+    ticks(w * 0.3, top_to) { x, length, main => thin(mut p, sp.vec2(x, inset), sp.vec2(x, inset + length), 0.6, false, if main { inks.mid } else { inks.faint }) }
+    if top_to > w * 0.3 { thin(mut p, sp.vec2(w * 0.3, inset), sp.vec2(top_to, inset), 0.7, false, inks.mid) }
+}
+
+priv fn constellation(mut p: sp.Painter, w: f32, h: f32, stars: [sp.Vec2], inks: Inks) {
+    let points: Vec<sp.Vec2> = [sp.vec2(w * s.x, h * s.y) for s in stars]
+    trace(mut p, points.view_of(), false, 0.6, inks.faint)
+    for i in 0..points.len() { spot(mut p, points[i].x, points[i].y, if i % 2 == 0 { 2.0 } else { 1.4 }, inks.strong) }
+}
+
+/// The next of a fixed run of numbers from 0 to 1.
+@overflow(wrap)
+priv fn scatter(mut seed: u32) -> f32 {
+    seed ^= seed << 13
+    seed ^= seed >> 17
+    seed ^= seed << 5
+    (seed % 10_000).to_f32() / 10_000.0
+}
+
+/// A graduated scale's ticks every 8 points from `from` up to `to`, longer every fifth and longest and
+/// stronger every tenth: where each is, how long, and whether it's a tenth.
+priv fn ticks(from: f32, to: f32, tick: |f32, f32, bool| -> ()) {
+    let place = from
+    let i: u64 = 0
+    while place < to {
+        tick(place, if i % 10 == 0 { 14.0 } else if i % 5 == 0 { 9.0 } else { 4.5 }, i % 10 == 0)
+        place += 8.0
+        i += 1
+    }
+}
+
+/// An armillary sphere: graduated outer rings, the ecliptic and meridian bands seen at a tilt, the axis
+/// through them and the earth at the center.
+priv fn armillary(mut p: sp.Painter, cx: f32, cy: f32, size: f32, inks: Inks) {
+    let r = size / 2.0 - 2.0
+    let tilt: f32 = 23.4
+    ring(mut p, cx, cy, r, 1.2, inks.strong)
+    ring(mut p, cx, cy, r - 6.0, 0.7, inks.mid)
+    ring(mut p, cx, cy, r - 20.0, 0.7, inks.mid)
+    for i in 0..72u64 {
+        let deg = i.to_f32() * 5.0
+        let length: f32 = if i % 6 == 0 { 14.0 } else { 7.0 }
+        thin(mut p, at(cx, cy, r - 6.0, deg), at(cx, cy, r - 6.0 - length, deg), 0.6, false, inks.faint)
+    }
+    // The bands, each a pair of ellipses
+    let across: [f32; 3] = [0.78, 0.3, 0.78]
+    let down: [f32; 3] = [0.3, 0.78, 0.18]
+    let turns: [f32; 3] = [tilt, tilt, tilt * -0.6]
+    for i in 0..3u64 {
+        let ink = if i == 2 { inks.faint } else { inks.mid }
+        trace(mut p, ellipse(cx, cy, r * across[i], r * down[i], turns[i]).view_of(), false, 0.9, ink)
+        trace(mut p, ellipse(cx, cy, r * across[i] - 6.0, std.f32.max(r * down[i] - 6.0, 2.0), turns[i]).view_of(), false, 0.6, ink)
+    }
+    // Ticks along the ecliptic band
+    let (sin, cos) = std.f32.sin_cos(radians(tilt))
+    for i in 0..48u64 {
+        let (s, c) = std.f32.sin_cos(radians(i.to_f32() * 7.5))
+        let (ox, oy) = (r * 0.78 * c, r * 0.3 * s)
+        let (ix, iy) = ((r * 0.78 - 6.0) * c, (r * 0.3 - 6.0) * s)
+        thin(mut p, sp.vec2(cx + ox * cos - oy * sin, cy + ox * sin + oy * cos), sp.vec2(cx + ix * cos - iy * sin, cy + ix * sin + iy * cos), 0.5, false, inks.faint)
+    }
+    // The axis, poking out past the rings, with a knob at each end
+    let north = at(cx, cy, r + 14.0, tilt + 90.0)
+    let south = at(cx, cy, r + 14.0, tilt + 270.0)
+    thin(mut p, north, south, 1.0, true, inks.mid)
+    spot(mut p, north.x, north.y, 3.5, inks.strong)
+    spot(mut p, south.x, south.y, 3.5, inks.strong)
+    // The earth, with its equator and a meridian
+    let earth = r * 0.13
+    spot(mut p, cx, cy, earth, inks.wash)
+    ring(mut p, cx, cy, earth, 1.0, inks.strong)
+    trace(mut p, ellipse(cx, cy, earth, earth * 0.35, tilt).view_of(), false, 0.6, inks.mid)
+    trace(mut p, ellipse(cx, cy, earth * 0.35, earth, tilt).view_of(), false, 0.6, inks.mid)
+}
+
+/// An astrolabe: the limb with its degree and hour scales, the plate's tropics, almucantars and azimuths, the
+/// rete with its ecliptic, arms and star pointers, and the rule across it all.
+priv fn astrolabe(mut p: sp.Painter, cx: f32, cy: f32, size: f32, inks: Inks) {
+    let r = size / 2.0 - 2.0
+
+    // The limb: a double rim, a degree scale and the hours
+    let rim = r - 5.0
+    let scale_in = rim - 16.0
+    let hours_in = scale_in - 18.0
+    ring(mut p, cx, cy, r, 1.3, inks.strong)
+    ring(mut p, cx, cy, rim, 0.7, inks.mid)
+    ring(mut p, cx, cy, scale_in, 0.7, inks.mid)
+    ring(mut p, cx, cy, hours_in, 0.7, inks.mid)
+    for i in 0..360u64 {
+        let deg = i.to_f32()
+        let length: f32 = if i % 10 == 0 { 14.0 } else if i % 5 == 0 { 9.0 } else { 4.5 }
+        let width: f32 = if i % 10 == 0 { 0.9 } else if i % 5 == 0 { 0.7 } else { 0.6 }
+        thin(mut p, at(cx, cy, rim, deg), at(cx, cy, rim - length, deg), width, false, if i % 10 == 0 { inks.mid } else { inks.faint })
+    }
+    for i in 0..24u64 {
+        let from = i.to_f32() * 15.0
+        thin(mut p, at(cx, cy, hours_in, from), at(cx, cy, scale_in, from), 0.6, false, inks.faint)
+        if i % 2 == 0 {
+            let wedge = arc(cx, cy, scale_in, from, from + 15.0)
+            for q in arc(cx, cy, hours_in, from + 15.0, from) { wedge.push(q) }
+            flood(mut p, wedge.view_of(), inks.wash)
+        }
+    }
+    // Quarter marks on the rim
+    for i in 0..4u64 {
+        let deg = i.to_f32() * 90.0
+        flood(mut p, [at(cx, cy, r + 1.0, deg), at(cx, cy, rim - 2.0, deg - 1.6), at(cx, cy, rim - 2.0, deg + 1.6)], inks.strong)
+    }
+
+    // The plate: tropics and equator, then the almucantars and azimuths, which stop at the horizon and the
+    // outer tropic as they do on a real plate
+    let capricorn = r * 0.66
+    ring(mut p, cx, cy, capricorn, 1.0, inks.mid)
+    ring(mut p, cx, cy, r * 0.48, 0.8, inks.mid)
+    ring(mut p, cx, cy, r * 0.33, 0.8, inks.mid)
+    let (horizon_y, horizon) = (cy + r * 0.12, r * 0.58)
+    let zenith = cy - r * 0.2
+    ring(mut p, cx, horizon_y, horizon, 0.9, inks.mid)
+    for k in 1..10u64 {
+        let f = k.to_f32() / 10.0
+        let y = horizon_y + (zenith - horizon_y) * std.f32.pow(f, 0.85)
+        let points = arc(cx, y, horizon * (1.0 - f) + 3.0 * f, 0.0, 360.0)
+        let runs = clipped(points.view_of()) { q => std.f32.hypot(q.x - cx, q.y - cy) <= capricorn }
+        for run in runs { trace(mut p, run.view_of(), false, 0.6, inks.faint) }
+    }
+    let mid_y = (zenith + cy + r * 1.7) / 2.0
+    for k in 1..6u64 {
+        for side in [-1.0f32, 1.0] {
+            let x = cx + side * r * 0.16 * k.to_f32()
+            let points = arc(x, mid_y, std.f32.hypot(x - cx, mid_y - zenith), 0.0, 360.0)
+            let runs = clipped(points.view_of()) { q =>
+                std.f32.hypot(q.x - cx, q.y - horizon_y) <= horizon + 0.5 && std.f32.hypot(q.x - cx, q.y - cy) <= capricorn
+            }
+            for run in runs { trace(mut p, run.view_of(), false, 0.55, inks.faint) }
+        }
+    }
+    thin(mut p, sp.vec2(cx - capricorn, cy), sp.vec2(cx + capricorn, cy), 0.6, false, inks.faint)
+    thin(mut p, sp.vec2(cx, cy - capricorn), sp.vec2(cx, cy + capricorn), 0.6, false, inks.faint)
+
+    // The rete: the ecliptic ring set off center, its arms, and pointers to the bright stars
+    let (ey, er) = (cy - r * 0.17, r * 0.5)
+    ring(mut p, cx, ey, er, 1.1, inks.strong)
+    ring(mut p, cx, ey, er - 9.0, 0.7, inks.mid)
+    for i in 0..72u64 {
+        let deg = i.to_f32() * 5.0
+        let length: f32 = if i % 6 == 0 { 9.0 } else { 4.0 }
+        thin(mut p, at(cx, ey, er, deg), at(cx, ey, er - length, deg), 0.6, false, inks.mid)
+    }
+    for i in 0..4u64 {
+        let deg = 45.0 + i.to_f32() * 90.0
+        bend(mut p, at(cx, cy, 14.0, deg), at(cx, cy, capricorn * 0.55, deg - 22.0), at(cx, cy, capricorn, deg + 18.0), 1.0, inks.mid)
+    }
+    let reaches: [f32; 10] = [0.62, 0.55, 0.6, 0.5, 0.58, 0.4, 0.3, 0.45, 0.36, 0.24]
+    let bearings: [f32; 10] = [200.0, 250.0, 320.0, 20.0, 75.0, 130.0, 290.0, 165.0, 345.0, 60.0]
+    for i in 0..10u64 {
+        let (far, deg) = (capricorn * reaches[i], bearings[i])
+        let tip = at(cx, cy, far, deg)
+        flood(mut p, [at(cx, cy, far - 11.0, deg - 4.0), tip, at(cx, cy, far - 11.0, deg + 4.0)], inks.mid)
+        spot(mut p, tip.x, tip.y, 1.6, inks.strong)
+    }
+
+    // The rule across the face, with a scale along it, and the hub
+    let (dy, dx) = std.f32.sin_cos(radians(-28.0))
+    let half = r * 0.97
+    let width: f32 = 7.0
+    flood(mut p, [rule_at(cx, cy, dx, dy, -half, -width), rule_at(cx, cy, dx, dy, half, -width), rule_at(cx, cy, dx, dy, half, width), rule_at(cx, cy, dx, dy, -half, width)], inks.wash)
+    thin(mut p, rule_at(cx, cy, dx, dy, -half, -width), rule_at(cx, cy, dx, dy, half, -width), 0.7, false, inks.mid)
+    thin(mut p, rule_at(cx, cy, dx, dy, -half, width), rule_at(cx, cy, dx, dy, half, width), 0.7, false, inks.mid)
+    let along = 8.0 - half
+    let i: u64 = 0
+    while along < half - 8.0 {
+        if std.f32.abs(along) > 18.0 {
+            let length = if i % 5 == 0 { width * 1.4 } else { width * 0.7 }
+            thin(mut p, rule_at(cx, cy, dx, dy, along, -width), rule_at(cx, cy, dx, dy, along, length - width), 0.5, false, inks.faint)
+        }
+        along += 6.0
+        i += 1
+    }
+    ring(mut p, cx, cy, 14.0, 1.0, inks.strong)
+    ring(mut p, cx, cy, 9.0, 0.7, inks.mid)
+    spot(mut p, cx, cy, 3.0, inks.strong)
+}
+
+/// A point on the rule, by how far along and across it.
+priv fn rule_at(cx: f32, cy: f32, dx: f32, dy: f32, along: f32, across: f32) -> sp.Vec2 {
+    sp.vec2(cx + dx * along - dy * across, cy + dy * along + dx * across)
+}
+
+priv fn thin(mut p: sp.Painter, from: sp.Vec2, to: sp.Vec2, width: f32, round: bool, color: sp.Color) {
+    p.line(from, to, width: width, color: color, cap: if round { .Round } else { .Butt }, snap: false)
+}
+priv fn trace(mut p: sp.Painter, points: [sp.Vec2], closed: bool, width: f32, color: sp.Color) {
+    if closed { p.polygon(points, width: width, color: color) } else { p.polyline(points, width: width, color: color) }
+}
+priv fn spot(mut p: sp.Painter, x: f32, y: f32, radius: f32, color: sp.Color) { p.circle(sp.vec2(x, y), radius, color: color) }
+priv fn ring(mut p: sp.Painter, x: f32, y: f32, radius: f32, width: f32, color: sp.Color) { p.circle(sp.vec2(x, y), radius + width / 2.0, width: width, color: color) }
+priv fn flood(mut p: sp.Painter, points: [sp.Vec2], color: sp.Color) { p.polygon(points, color: color) }
+priv fn bend(mut p: sp.Painter, from: sp.Vec2, by: sp.Vec2, to: sp.Vec2, width: f32, color: sp.Color) {
+    p.path(width: width, color: color) { mut d =>
+        d.move_to(from)
+        d.quad_to(by, to)
+    }
+}

@@ -1,0 +1,270 @@
+/// How much each of a lossy block's values counts for: a table for every kind and color, either
+/// the format's own or one the file gives.
+namespace rqa.jxl
+
+/// How the 17 tables are laid out, wide or square.
+priv const TABLE_W: [u16; 17] = [8, 8, 8, 8, 16, 32, 16, 32, 32, 8, 8, 64, 64, 128, 128, 256, 256]
+priv const TABLE_H: [u16; 17] = [8, 8, 8, 8, 16, 32, 8, 8, 16, 8, 8, 64, 32, 128, 64, 256, 128]
+
+/// The tables a frame uses, three (X, Y and B) for each of the 17. One that's empty hasn't been
+/// needed yet.
+pub struct Weighings { all: Vec<Vec<f32>> }
+
+/// Where a kind of block's is.
+pub fn table_of(kind: u64, color: u64) -> u64 { KIND_TABLE[kind].to_u64() * 3 + color }
+
+/// Reads the ones the file gives. `stream` numbers the first of those stored as an image.
+pub fn Weighings.read(mut b: Bits, shared: Option<Tree>, stream: u64, bits: u32) -> Weighings fails { JxlError } {
+    let w = Weighings { all: Vec.filled(51, []) }
+    if b.flag() { return move w }
+    for i in 0..17u64 {
+        let how = b.read(3)
+        b.check()?
+        if how == 0 { continue }
+        if how < 6 && !(i < 4 || i == 9 || i == 10) { fail .Broken("a weight table") }
+        if how == 7 {
+            w.read_image(mut b, shared, i, stream + i, bits)?
+            continue
+        }
+        // The numbers it starts with are for the three colors in turn, and so are the bands
+        let count = match how { 1 => 3u64, 2 => 6, 3 => 2, 4 => 1, 5 => 9, _ => 0 }
+        let fixed: Vec<f32> = []
+        for k in 0..count * 3 {
+            let v = b.half()?
+            fixed.push(if how < 3 || how == 5 && k % 9 < 6 { v * 64.0 } else { v })
+        }
+        let bands = if how >= 3 { read_bands(mut b)? } else { [] }
+        let small = if how == 5 { read_bands(mut b)? } else { [] }
+        for c in 0..3u64 {
+            let own = fixed[c * count..(c + 1) * count]
+            let mine = bands[c * bands.len() / 3..(c + 1) * bands.len() / 3]
+            let four = small[c * small.len() / 3..(c + 1) * small.len() / 3]
+            w.all[i * 3 + c] = usable(match how {
+                1 => corner_table(own),
+                2 => halving_table(own),
+                3 => four_table(own, mine)?,
+                4 => four_eight_table(own, mine)?,
+                5 => cut_corner_table(own, mine, four)?,
+                _ => band_table(mine, TABLE_W[i].to_u64(), TABLE_H[i].to_u64())?,
+            })?
+        }
+    }
+    move w
+}
+
+/// Makes sure there's a table for a kind.
+pub fn Weighings.want(mut w: Weighings, kind: u64) fails { JxlError } {
+    let i = KIND_TABLE[kind].to_u64()
+    if w.all[i * 3].len() > 0 { return }
+    for c in 0..3u64 { w.all[i * 3 + c] = usable(usual_table(i, c)?)? }
+}
+
+priv fn Weighings.read_image(mut w: Weighings, mut b: Bits, shared: Option<Tree>, i: u64, stream: u64, bits: u32) fails { JxlError } {
+    let scale = b.half()?
+    let (cols, rows) = (TABLE_W[i].to_u64(), TABLE_H[i].to_u64())
+    let channels: Vec<Channel> = []
+    for _ in 0..3 { channels.push(Channel.sized(cols, rows)) }
+    let m = read_modular(mut b, move channels, shared, stream, 0xffffffff)?
+    m.finish(bits)?
+    for c in 0..3u64 {
+        let t: Vec<f32> = []
+        for v in m.channels[c].px { t.push(v.to_f32() * scale) }
+        check_table(t)?
+        w.all[i * 3 + c] = move t
+    }
+}
+
+/// Bands for the three colors, one after the other.
+priv fn read_bands(mut b: Bits) -> Vec<f32> fails { JxlError } {
+    let n = b.read(4).to_u64() + 1
+    let out: Vec<f32> = []
+    for i in 0..n * 3 {
+        let v = b.half()?
+        out.push(if i % n == 0 { v * 64.0 } else { v })
+    }
+    move out
+}
+
+priv fn usable(move t: Vec<f32>) -> Vec<f32> fails { JxlError } {
+    for i in 0..t.len() { t[i] = 1.0 / t[i] }
+    check_table(t)?
+    move t
+}
+
+priv fn check_table(t: Vec<f32>) fails { JxlError } {
+    for v in t { if !(v > 0.0 && v < 1e8) { fail .Broken("a weight table") } }
+}
+
+// ---- the kinds of table -------------------------------------------------------------------------
+
+@inline
+priv fn grow(v: f32) -> f32 { if v > 0.0 { 1.0 + v } else { 1.0 / (1.0 - v) } }
+
+/// What the bands say at `at` of `end`, going from one to the next evenly by ratio.
+priv fn between_bands(at: f32, end: f32, bands: [f32]) -> f32 {
+    if bands.len() == 1 { return bands[0] }
+    let place = at * (bands.len() - 1).to_f32() / end
+    let i = std.num.min(place.to_i64().to_u64(), bands.len() - 2)
+    bands[i] * std.f32.pow(bands[i + 1] / bands[i], place - i.to_f32())
+}
+
+/// Weights that go by how far a value is from the corner.
+priv fn band_table(steps: [f32], w: u64, h: u64) -> Vec<f32> fails { JxlError } {
+    let bands: Vec<f32> = [steps[0]]
+    for i in 1..steps.len() { bands.push(bands[i - 1] * grow(steps[i])) }
+    for v in bands { if !(v > 0.0) { fail .Broken("a weight table") } }
+    let out = Vec.with_capacity<f32>(w * h)
+    for y in 0..h { for x in 0..w {
+        let dx = x.to_f32() / (w - 1).to_f32()
+        let dy = y.to_f32() / (h - 1).to_f32()
+        out.push(between_bands(std.f32.sqrt(dx * dx + dy * dy), 1.4142145623730951, bands))
+    } }
+    move out
+}
+
+priv fn corner_table(p: [f32]) -> Vec<f32> {
+    let t = Vec.filled(64, p[0])
+    t[0] = 1.0
+    t[1] = p[1]
+    t[8] = p[1]
+    t[9] = p[2]
+    move t
+}
+
+priv fn halving_table(p: [f32]) -> Vec<f32> {
+    let t = Vec.filled(64, 1.0f32)
+    for i in 0..3u64 {
+        let n = 1u64 << i
+        for y in 0..n { for x in n..n * 2 {
+            t[y * 8 + x] = p[i * 2]
+            t[x * 8 + y] = p[i * 2]
+            t[(y + n) * 8 + x] = p[i * 2 + 1]
+        } }
+    }
+    move t
+}
+
+priv fn four_table(p: [f32], bands: [f32]) -> Vec<f32> fails { JxlError } {
+    let small = band_table(bands, 4, 4)?
+    let t: Vec<f32> = []
+    for y in 0..8u64 { for x in 0..8u64 { t.push(small[y / 2 * 4 + x / 2]) } }
+    t[1] = t[1] / p[0]
+    t[8] = t[8] / p[0]
+    t[9] = t[9] / p[1]
+    move t
+}
+
+priv fn four_eight_table(p: [f32], bands: [f32]) -> Vec<f32> fails { JxlError } {
+    let half = band_table(bands, 8, 4)?
+    let t: Vec<f32> = []
+    for y in 0..8u64 { for x in 0..8u64 { t.push(half[y / 2 * 8 + x]) } }
+    t[8] = t[8] / p[0]
+    move t
+}
+
+priv const CUT_FREQS: [f32; 16] = [
+    0.0, 0.0, 0.8517779, 5.3777843, 0.0, 0.0, 4.734748, 5.4492455, 1.659827, 4.0, 7.275749, 10.423227, 2.6629324, 7.6306577,
+    8.962389, 12.971662,
+]
+
+priv fn cut_corner_table(p: [f32], bands: [f32], small_bands: [f32]) -> Vec<f32> fails { JxlError } {
+    let half = band_table(bands, 8, 4)?
+    let small = band_table(small_bands, 4, 4)?
+    let own: Vec<f32> = [p[5]]
+    for i in 0..3u64 { own.push(own[i] * grow(p[6 + i])) }
+    let t = Vec.filled(64, 1.0f32)
+    for y in 0..4u64 { for x in 0..4u64 {
+        t[y * 16 + x * 2] = match y * 4 + x {
+            0 => 1.0f32,
+            4 => p[2],
+            1 => p[3],
+            5 => p[4],
+            i => between_bands(CUT_FREQS[i] - CUT_FREQS[2], CUT_FREQS[15] - CUT_FREQS[2] + 0.000001, own),
+        }
+        t[y * 16 + x * 2 + 1] = if x + y == 0 { p[1] } else { small[y * 4 + x] }
+    } }
+    for y in 0..4u64 { for x in 0..8u64 { t[y * 16 + 8 + x] = if x + y == 0 { p[0] } else { half[y * 8 + x] } } }
+    move t
+}
+
+// ---- the format's own ---------------------------------------------------------------------------
+
+priv fn usual_table(i: u64, c: u64) -> Vec<f32> fails { JxlError } {
+    let four: [f32; 12] = [2200.0, 0.0, 0.0, 0.0, 392.0, 0.0, 0.0, 0.0, 112.0, -0.25, -0.25, -0.5]
+    let four_eight: [f32; 12] = [
+        2198.0505, -0.96269625, -0.7619425, -0.65511405, 764.36554, -0.926302, -0.967523, -0.2784529,
+        527.10754, -1.4594386, -1.4500821, -1.5843723,
+    ]
+    let mine = four[c * 4..c * 4 + 4]
+    let wide = four_eight[c * 4..c * 4 + 4]
+    if i == 1 { return corner_table(match c { 0 => [280.0, 3160.0, 3160.0], 1 => [60.0, 864.0, 864.0], _ => [18.0, 200.0, 200.0] }) }
+    if i == 2 {
+        return halving_table(match c {
+            0 => [3840.0, 2560.0, 1280.0, 640.0, 480.0, 300.0],
+            1 => [960.0, 640.0, 320.0, 180.0, 140.0, 120.0],
+            _ => [640.0, 320.0, 128.0, 64.0, 32.0, 16.0],
+        })
+    }
+    if i == 3 { return four_table([1.0, 1.0], mine)? }
+    if i == 9 { return four_eight_table([1.0], wide)? }
+    if i == 10 {
+        let p: [f32; 9] = match c {
+            0 => [3072.0, 3072.0, 256.0, 256.0, 256.0, 414.0, 0.0, 0.0, 0.0],
+            1 => [1024.0, 1024.0, 50.0, 50.0, 50.0, 58.0, 0.0, 0.0, 0.0],
+            _ => [384.0, 384.0, 12.0, 12.0, 12.0, 22.0, -0.25, -0.25, -0.25],
+        }
+        return cut_corner_table(p, wide, mine)?
+    }
+    let bands = usual_bands(i, c)
+    band_table(bands, TABLE_W[i].to_u64(), TABLE_H[i].to_u64())?
+}
+
+priv fn usual_bands(i: u64, c: u64) -> Vec<f32> {
+    match i * 3 + c {
+        0 => return [3150.0, 0.0, -0.4, -0.4, -0.4, -2.0],
+        1 => return [560.0, 0.0, -0.3, -0.3, -0.3, -0.3],
+        2 => return [512.0, -2.0, -1.0, 0.0, -1.0, -2.0],
+        12 => return [8996.873, -1.3000778, -0.4942453, -0.43909377, -0.6350102, -0.9017726, -1.6162099],
+        13 => return [3191.4836, -0.67424583, -0.80745816, -0.4492584, -0.3586544, -0.3132239, -0.37615025],
+        14 => return [1157.504, -2.0531423, -1.4, -0.5068713, -0.4270873, -1.4856834, -4.920914],
+        15 => return [15718.408, -1.025, -0.98, -0.9012, -0.4, -0.48819396, -0.421064, -0.27],
+        16 => return [7305.7637, -0.8041958, -0.76330364, -0.5566038, -0.49785304, -0.43699592, -0.40180868, -0.27321684],
+        17 => return [3803.5317, -3.0607336, -2.041327, -2.023565, -0.54953897, -0.4, -0.4, -0.3],
+        18 => return [7240.7734, -0.7, -0.7, -0.2, -0.2, -0.2, -0.5],
+        19 => return [1448.1547, -0.5, -0.5, -0.5, -0.2, -0.2, -0.2],
+        20 => return [506.85413, -1.4, -0.2, -0.5, -0.5, -1.5, -3.6],
+        21 => return [16283.249, -1.7812846, -1.6309059, -1.0382179, -0.85, -0.7, -0.9, -1.2360638],
+        22 => return [5089.1577, -0.3200494, -0.3536285, -0.3034, -0.61, -0.5, -0.5, -0.6],
+        23 => return [3397.7761, -0.32132736, -0.3450762, -0.7034, -0.9, -1.0, -1.0, -1.1754606],
+        24 => return [13844.971, -0.971138, -0.658, -0.42026, -0.22712, -0.2206, -0.226, -0.6],
+        25 => return [4798.964, -0.6112531, -0.8377079, -0.7901486, -0.26927274, -0.38272768, -0.22924222, -0.20719099],
+        26 => return [1807.2369, -1.2, -1.2, -0.7, -0.7, -0.7, -0.4, -0.5],
+        _ => {}
+    }
+    // The large ones only differ in where they start
+    let first: f32 = match i * 3 + c {
+        33 => 23966.166,
+        34 => 8380.191,
+        35 => 4493.024,
+        36 => 15358.898,
+        37 => 5597.3604,
+        38 => 2919.9617,
+        39 => 47932.332,
+        40 => 16760.383,
+        41 => 8986.048,
+        42 => 30717.797,
+        43 => 11194.721,
+        44 => 5839.9233,
+        45 => 95864.664,
+        46 => 33520.766,
+        47 => 17972.096,
+        48 => 61435.594,
+        49 => 24209.441,
+        _ => 12979.847,
+    }
+    match c {
+        0 => [first, -1.025, -0.78, -0.65012, -0.19041574, -0.20819396, -0.421064, -0.32733846],
+        1 => [first, -0.30419582, -0.36330363, -0.3566038, -0.34430745, -0.33699593, -0.30180866, -0.27321684],
+        _ => [first, -1.2, -1.2, -0.8, -0.7, -0.7, -0.4, -0.5],
+    }
+}

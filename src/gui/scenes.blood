@@ -1,0 +1,461 @@
+/// Named states for looking at the window with nothing captured or running: `RQA_SCENE=ready sp start rqa-dev.exe`, see
+/// tools/dev.
+namespace rqa.gui
+
+pub const SCENES: [str; 54] = [
+    "waiting", "reading", "ready", "synced", "accounts", "stalled", "stalled-ready", "unsupported", "capture-error", "npcap-opened"
+    "needs-admin", "sync-failed", "update", "installing", "settings", "port-error", "logs", "background", "background-waiting"
+    "background-settings", "background-fill", "background-mirror", "background-position", "background-zoom", "background-color", "background-dropper"
+    "anchored", "anchored-settings", "appearance", "gold", "silver", "ruby", "amethyst", "emerald", "sapphire", "warps"
+    "warp-history", "warp-history-lc", "warp-import-export", "warps-new", "warps-no-account", "warps-no-account-import"
+    "warps-import-uid", "warp-correct", "warp-set-pity", "warp-set-pity-before", "warps-syncing", "warp-screen", "warp-funds"
+    "warp-screen-picked", "warp-screen-offline", "warp-screen-lc", "warps-pick", "saved"
+]
+
+/// The made-up account the scenes log in
+priv const UID: u32 = 801_234_567
+/// Why capturing failed, in the scenes that show it
+priv const CAPTURE_ERROR: str = "could not open capture source: wpcap.dll was not found"
+
+/// What the made-up account holds.
+priv fn inventory() -> Inventory {
+    Inventory { relics: 1532, light_cones: 218, characters: 54, materials: 311, funds: Purse { stellar_jade: 6420, passes: 12, special_passes: 37, undying_starlight: 592, oneiric_shards: 980 } }
+}
+
+priv const LOG: str = "2026-11-07T21:12:40.120Z  INFO reliquary_archiver::gui::settings: Loaded settings from C:\\Users\\Player\\AppData\\Local\\reliquary-archiver\\settings.json
+2026-11-07T21:12:40.311Z  INFO reliquary_archiver::websocket: Starting WebSocket server on 0.0.0.0:23313
+2026-11-07T21:12:40.402Z  INFO reliquary_archiver::capture: Discovered new device: pktmon
+2026-11-07T21:12:40.402Z  INFO reliquary_archiver::gui::worker: instructions: go to main menu screen and go to the \"Click to Start\" screen
+2026-11-07T21:13:02.877Z  INFO reliquary_archiver::accounts: discovered account uid=801234567
+2026-11-07T21:13:04.019Z  INFO reliquary_archiver::export::fribbels::exporter: initialized relics=1532 light_cones=218 characters=54"
+
+/// Changes a fresh window to a scene. False when there's none of that name.
+pub fn set_scene(mut s: App, name: str, db: rqa.Database) -> bool {
+    match name {
+        "waiting" => running(mut s, 0)
+        "reading" => {
+            running(mut s, 0)
+            logged_in(mut s, UID, .None)
+        }
+        "ready" => {
+            running(mut s, 0)
+            logged_in(mut s, UID, .Some(inventory()))
+        }
+        "synced" => linked(mut s)
+        "accounts" => {
+            running(mut s, 2)
+            logged_in(mut s, 700_514_288, .Some(Inventory { relics: 412, light_cones: 96, characters: 31, materials: 140, funds: inventory().funds }))
+            logged_in(mut s, UID, .Some(inventory()))
+        }
+        "stalled" => {
+            running(mut s, 1)
+            logged_in(mut s, UID, .None)
+            s.capture.stalled = true
+        }
+        "stalled-ready" => {
+            linked(mut s)
+            s.capture.stalled = true
+        }
+        "unsupported" => {
+            running(mut s, 0)
+            s.updates_supported = true
+            s.capture.unsupported = true
+        }
+        "capture-error" => {
+            running(mut s, 0)
+            s.capture.error = .Some(CaptureFailure { message: CAPTURE_ERROR, at: s.clock })
+        }
+        "npcap-opened" => {
+            running(mut s, 0)
+            s.capture.error = .Some(CaptureFailure { message: CAPTURE_ERROR, at: s.clock })
+            s.capture.npcap_opened = true
+        }
+        "needs-admin" => {
+            running(mut s, 0)
+            s.needs_admin = true
+        }
+        "sync-failed" => s.sync = .Failed("Address already in use")
+        "update" => {
+            running(mut s, 0)
+            logged_in(mut s, UID, .Some(inventory()))
+            s.update = .Available("0.20.0")
+        }
+        "installing" => {
+            s.sync = .Closed
+            s.update = .Installing
+        }
+        "settings" => {
+            running(mut s, 0)
+            s.has_tray = true
+            s.updates_supported = true
+            s.update = .UpToDate
+            s.panel = .Some(.Settings)
+        }
+        "port-error" => {
+            running(mut s, 0)
+            s.has_tray = true
+            s.panel = .Some(.Settings)
+            s.port.edit = "80"
+            s.port.error = .Some("Port 80 is in use. Close other copies or choose another port.")
+        }
+        "logs" => {
+            running(mut s, 0)
+            s.panel = .Some(.Logs)
+            s.log_tail = [line.clone() for line in std.text.split(LOG, "\n")]
+        }
+        "background" => {
+            linked(mut s)
+            background(mut s, 0.45)
+        }
+        "background-waiting" => {
+            running(mut s, 0)
+            background(mut s, 0.45)
+        }
+        "background-settings" => {
+            running(mut s, 0)
+            s.has_tray = true
+            background(mut s, 0.3)
+            s.panel = .Some(.Settings)
+        }
+        // The background contained, with a fill around it
+        "background-fill" => {
+            linked(mut s)
+            background(mut s, 0.9)
+            s.settings.image_fit = .Contain
+            s.settings.background_fill = .Blur
+            s.settings.background_anchor = sp.vec2(0.5, 0.5)
+            s.settings.background_target = .Some(sp.vec2(0.3, 0.5))
+        }
+        // The same with the image reflected around it, blurred
+        "background-mirror" => {
+            linked(mut s)
+            background(mut s, 1.0)
+            s.settings.image_fit = .Contain
+            s.settings.background_fill = .MirrorBlur
+        }
+        // The background's position and fill in the settings, over the background they set
+        "background-position" => {
+            linked(mut s)
+            background(mut s, 0.6)
+            s.settings.image_fit = .Contain
+            s.settings.background_fill = .MirrorBlur
+            s.settings.background_anchor = sp.vec2(0.3, 0.6)
+            s.settings.background_target = .Some(sp.vec2(0.5, 0.2))
+            s.panel = .Some(.Settings)
+        }
+        // Covering the window, zoomed in on a point to the right of its middle
+        "background-zoom" => {
+            linked(mut s)
+            background(mut s, 0.6)
+            s.settings.image_fit = .Cover
+            s.settings.background_zoom = 1.6
+            s.settings.background_anchor = sp.vec2(0.7, 0.4)
+            s.settings.background_target = .None
+            s.panel = .Some(.Settings)
+        }
+        "background-color" => background_color(mut s)
+        // The eyedropper out, to pick the color around the background from the image
+        "background-dropper" => {
+            background_color(mut s)
+            s.background.dropper = true
+        }
+        "anchored" => {
+            linked(mut s)
+            background(mut s, 0.5)
+            s.settings.card_anchor = .BottomRight
+        }
+        "anchored-settings" => {
+            linked(mut s)
+            background(mut s, 0.5)
+            s.settings.card_anchor = .Left
+            s.panel = .Some(.Settings)
+        }
+        "appearance" => {
+            linked(mut s)
+            s.settings.accent = .Sapphire
+            s.panel = .Some(.Settings)
+        }
+        "gold" => gem_scene(mut s, .Gold)
+        "silver" => gem_scene(mut s, .Silver)
+        "ruby" => gem_scene(mut s, .Ruby)
+        "amethyst" => gem_scene(mut s, .Amethyst)
+        "emerald" => gem_scene(mut s, .Emerald)
+        "sapphire" => gem_scene(mut s, .Sapphire)
+        "warps" => {
+            linked(mut s)
+            made_up_warps(mut s, true, db)
+        }
+        "warp-history" => warp_scene(mut s, .History, db)
+        "warp-history-lc" => {
+            warp_scene(mut s, .History, db)
+            s.warps.pool = .LightCone
+        }
+        "warp-import-export" => warp_scene(mut s, .ImportExport, db)
+        // An account with no warps saved yet
+        "warps-new" => {
+            running(mut s, 0)
+            logged_in(mut s, UID, .Some(inventory()))
+            s.warps.accounts = [UID]
+            s.warps.summaries.insert(UID, empty_summary(UID))
+            s.screen = .Warps
+        }
+        // Nobody logged in and no warps saved: the running banners, and where warps come from
+        "warps-no-account" => {
+            running(mut s, 0)
+            let summary = empty_summary(rqa.warps.NO_ACCOUNT)
+            summary.banners = running_banners(s.now)
+            name_banners(mut summary, db)
+            s.warps.summaries.insert(rqa.warps.NO_ACCOUNT, move summary)
+            s.screen = .Warps
+        }
+        "warps-no-account-import" => {
+            running(mut s, 0)
+            s.warps.summaries.insert(rqa.warps.NO_ACCOUNT, empty_summary(rqa.warps.NO_ACCOUNT))
+            s.screen = .Warps
+            s.warps.page = .ImportExport
+        }
+        // Picking the account to import into, from those known
+        "warps-import-uid" => {
+            warp_scene(mut s, .ImportExport, db)
+            s.warps.accounts.push(802_345_678)
+        }
+        // Correcting the pity of the latest 5 star, and setting the pity now and before the first pull
+        "warp-correct" => {
+            warp_scene(mut s, .History, db)
+            let row: Option<i64> = .None
+            if s.warps_summary() is .Some(summary) { if summary.pool(.Character) is .Some(stats) { row = stats.fives[0].row } }
+            if row is .Some(r) { s.edit_pull(.Character, r) }
+        }
+        "warp-set-pity" => {
+            warp_scene(mut s, .History, db)
+            s.edit_counters(.Character, false)
+        }
+        "warp-set-pity-before" => {
+            warp_scene(mut s, .History, db)
+            s.edit_counters(.Character, true)
+        }
+        "warps-syncing" => {
+            linked(mut s)
+            made_up_warps(mut s, false, db)
+            s.warps.busy = .Some("Syncing Character warps… 120")
+        }
+        "warp-screen" => warp_scene(mut s, .Banner, db)
+        // The warps popover, with shards switched off
+        "warp-funds" => {
+            warp_scene(mut s, .Banner, db)
+            s.warps.funds_open = true
+            s.settings.warp_funds.oneiric_shards = false
+        }
+        // Another of the running banners picked, one the account owns
+        "warp-screen-picked" => {
+            warp_scene(mut s, .Banner, db)
+            s.warps.featured.insert(.Character, 1506)
+        }
+        // Not logged in this run: no funds or roster, so no budget
+        "warp-screen-offline" => {
+            running(mut s, 1)
+            made_up_warps(mut s, true, db)
+            s.screen = .Warps
+        }
+        "warp-screen-lc" => {
+            warp_scene(mut s, .Banner, db)
+            s.warps.pool = .LightCone
+        }
+        "warps-pick" => {
+            linked(mut s)
+            made_up_warps(mut s, false, db)
+            s.screen = .Warps
+            s.warps.page = .ImportExport
+            s.warps.choose = .Some(ProfilePick { path: "starrailstation-backup.dat", uid: UID, profiles: [
+                rqa.warps.ProfileChoice { key: "1", name: "Default", pulls: 521, latest: .Some(1_685_664_600), fits: true }
+                rqa.warps.ProfileChoice { key: "2", name: "slate", pulls: 7399, latest: .Some(1_794_472_323), fits: true }
+            ] })
+        }
+        "saved" => {
+            linked(mut s)
+            let file = "archive_output-2026-11-07T21-14-03.json"
+            s.notice = .Some(Notice { id: 0, title: "Export saved", detail: .Some(file.clone()), error: false, file: .Some(file), until: s.clock + 60_000_000_000 })
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn running(mut s: App, clients: u64) {
+    s.capture.traffic = true
+    s.sync = .Running { port: 23313, clients }
+}
+
+/// The made-up account read, with an optimizer linked.
+priv fn linked(mut s: App) {
+    running(mut s, 1)
+    logged_in(mut s, UID, .Some(inventory()))
+}
+
+/// The made-up account's warps on the warp screen, turned to `page`.
+priv fn warp_scene(mut s: App, page: WarpPage, db: rqa.Database) {
+    linked(mut s)
+    made_up_warps(mut s, true, db)
+    let roster = Roster { eidolons: Map.new(), superimpositions: Map.new() }
+    for (id, level) in [(1506u32, 0u32), (1308, 2), (1501, 1)] { roster.eidolons.insert(id, level) }
+    roster.superimpositions.insert(23048, 1)
+    s.warps.rosters.insert(UID, move roster)
+    s.screen = .Warps
+    s.warps.page = page
+    s.refill_import_uid()
+}
+
+/// A stand-in for the user's own background.
+priv fn background(mut s: App, opacity: f32) { s.settings.background_opacity = opacity; s.settings.background_image = SCENE_IMAGE }
+
+/// The repository has one
+pub const SCENE_IMAGE: str = "assets/hsr_hyperdrive.jpg"
+
+/// The background contained, the color around it picked in the settings.
+priv fn background_color(mut s: App) {
+    linked(mut s)
+    background(mut s, 0.6)
+    s.settings.image_fit = .Contain
+    s.settings.background_fill = .Color
+    s.settings.background_color = .Some("#2a1f4d")
+    s.panel = .Some(.Settings)
+}
+
+/// An accent while an account is read, so face up and face down tiles both show.
+priv fn gem_scene(mut s: App, accent: Accent) {
+    running(mut s, 1)
+    logged_in(mut s, UID, .None)
+    s.settings.accent = accent
+}
+
+priv fn logged_in(mut s: App, uid: u32, move inventory: Option<Inventory>) {
+    s.capture.connected = true
+    s.accounts.push(Account { uid, inventory: move inventory })
+    s.selected = .Some(uid)
+}
+
+/// A pool's made-up pulls: its banner, the 5 stars it gives, and the pity each came at.
+priv struct Plan { pool: rqa.warps.Pool, banner: u32, featured: u32, standard: u32, pities: Vec<u32> }
+
+/// A made-up account's warps: a few hundred pulls on each pool, with 5 stars at believable pity, the last
+/// requests only seen live. `synced` gives it a fresh authkey and sync.
+priv fn made_up_warps(mut s: App, synced: bool, db: rqa.Database) {
+    let plans: Vec<Plan> = [
+        Plan { pool: .Character, banner: 2142, featured: 1506, standard: 1003, pities: [78, 64, 81, 23, 76, 90, 71, 58, 49] }
+        Plan { pool: .LightCone, banner: 3116, featured: 23048, standard: 23004, pities: [66, 71, 12, 64, 58] }
+        Plan { pool: .Standard, banner: 1001, featured: 1209, standard: 1107, pities: [85, 74, 79] }
+        Plan { pool: .CollabCharacter, banner: 4142, featured: 1014, standard: 1003, pities: [71] }
+        Plan { pool: .CollabLightCone, banner: 5142, featured: 23045, standard: 23004, pities: [] }
+    ]
+    let fours: [u32; 6] = [1214, 1110, 1109, 21002, 21008, 1105]
+    let threes: [u32; 7] = [20000, 20001, 20002, 20005, 20010, 20011, 20015]
+    let pulls: Vec<rqa.warps.Pull> = []
+    let rate_ups: Map<u32, rqa.warps.Featured> = Map.new()
+    let id: i64 = 1_700_000_000_000_000_086
+    for plan in plans {
+        let items: Vec<u32> = [1109, 1110, 1214, plan.featured]
+        items.sort()
+        rate_ups.insert(plan.banner, rqa.warps.Featured { items: move items, off: [plan.standard] })
+        let n: u64 = 0
+        let lost_next = false
+        let order: i64 = match plan.pool { .Character => 0, .LightCone => 1, .CollabCharacter => 2, .CollabLightCone => 3, .Standard => 4, .Departure => 5 }
+        for k in 0..plan.pities.len() {
+            for p in 1..plan.pities[k] + 1 {
+                n += 1
+                let (item, rarity): (u32, u32) = if p == plan.pities[k] {
+                    // Every third 50/50 is lost, the one after is guaranteed
+                    let lost = plan.pool != .Standard && !lost_next && k % 3 == 1
+                    lost_next = lost
+                    (if lost || plan.pool == .Standard { plan.standard } else { plan.featured }, 5)
+                } else if n % 9 == 0 {
+                    (fours[(n / 9) % 6], 4)
+                } else {
+                    (threes[(n * 7) % 7], 3)
+                }
+                id += 100
+                pulls.push(made_up_pull(.Some(id), plan, item, rarity, s.now - 400 * 86400 + n.to_i64() * 3000 + order))
+            }
+        }
+        // A few more since the last 5 star, the latest two only seen live
+        for extra in 1..13u64 {
+            n += 1
+            let live = plan.pool == .Character && extra > 10
+            let (item, rarity): (u32, u32) = if extra == 7 { (fours[extra % 6], 4) } else { (threes[(n * 7) % 7], 3) }
+            id += 100
+            let pull = made_up_pull(if live { Option<i64>.None } else { .Some(id) }, plan, item, rarity, s.now - 2000 + extra.to_i64() * 60)
+            if live {
+                pull.request_no = .Some(1570 + extra.to_u32())
+                pull.sources = rqa.warps.FROM_LIVE
+            }
+            pulls.push(move pull)
+        }
+    }
+    // Saved, so their pity can be corrected
+    for i in 0..pulls.len() { pulls[i].row = .Some(i.to_i64() + 1) }
+    let summary = empty_summary(UID)
+    summary.pools = [rqa.warps.pool_stats(plan.pool, pulls.view_of(), rate_ups, Map.new(), true, { item => db.warp_item_rarity(item) }) for plan in plans]
+    summary.total = pulls.len()
+    summary.unconfirmed = 2
+    summary.requests = pulls.len() - 2
+    summary.request_counter = .Some(pulls.len().to_u32() + 5)
+    summary.key = .Some(rqa.warps.KeyState { origin: .Capture, obtained_at: if synced { s.now - 1800 } else { s.now - 3 * 86400 } })
+    summary.last_sync = .Some(s.now - 240)
+    summary.next_look = .Some(s.now + 1500)
+    summary.banners = running_banners(s.now)
+    for pull in pulls { name_item(mut summary, pull.item_id, db) }
+    name_banners(mut summary, db)
+    s.warps.accounts = [UID]
+    s.warps.summaries.insert(UID, move summary)
+}
+
+priv fn made_up_pull(id: Option<i64>, plan: Plan, item_id: u32, rarity: u32, time: i64) -> rqa.warps.Pull {
+    rqa.warps.Pull { id, uid: UID, pool: plan.pool, gacha_id: plan.banner, item_id, rarity, time, request_no: .None, batch_index: 0, sources: rqa.warps.FROM_API, row: .None }
+}
+
+priv fn name_item(mut summary: rqa.warps.Summary, item: u32, db: rqa.Database) {
+    if !summary.names.contains(item) { summary.names.insert(item, db.warp_item_name(item) ?? "#$item") }
+}
+
+priv fn name_banners(mut summary: rqa.warps.Summary, db: rqa.Database) {
+    let items: Vec<u32> = []
+    for banner in summary.banners {
+        for item in banner.fives { items.push(item) }
+        for item in banner.fours { items.push(item) }
+    }
+    for item in items { name_item(mut summary, item, db) }
+}
+
+/// An account that's never been synced and has nothing saved.
+priv fn empty_summary(uid: u32) -> rqa.warps.Summary {
+    rqa.warps.Summary {
+        uid
+        pools: [rqa.warps.pool_stats(pool, [], Map.new(), Map.new(), true, { _ => .None }) for pool in [rqa.warps.Pool.Character, rqa.warps.Pool.LightCone, rqa.warps.Pool.Standard]]
+        total: 0
+        unconfirmed: 0
+        requests: 0
+        request_counter: .None
+        key: .None
+        last_sync: .None
+        last_error: .None
+        next_look: .None
+        names: Map.new()
+        banners: []
+    }
+}
+
+/// The banners of 4.7's first half, as the game describes them.
+priv fn running_banners(now: i64) -> Vec<rqa.warps.PoolBanner> {
+    let rate_up: Vec<u32> = [1009, 1110, 1207]
+    let cones: Vec<u32> = [21016, 21020, 21047]
+    let listed: Vec<(u32, rqa.warps.Pool, u32, Vec<u32>)> = [
+        (2142, .Character, 1511, rate_up.clone())
+        (2143, .Character, 1506, rate_up.clone())
+        (2144, .Character, 1501, rate_up.clone())
+        (3142, .LightCone, 23065, cones.clone())
+        (3143, .LightCone, 23057, cones.clone())
+        (4142, .CollabCharacter, 1014, [])
+        (4143, .CollabCharacter, 1015, [])
+        (5142, .CollabLightCone, 23045, [])
+    ]
+    [rqa.warps.PoolBanner { gacha_id: b.0, pool: b.1, fives: [b.2], fours: b.3.clone(), begin: now - 14 * 86400, end: .Some(now + 30 * 86400 + 23 * 3600) } for b in listed]
+}

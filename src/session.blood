@@ -1,0 +1,135 @@
+/// Turns captured frames into what's known of the accounts, and says when there's reason to stop.
+/// What to do about it is up to whoever drives it.
+namespace rqa
+
+pub enum SessionEvent {
+    Established,
+    Disconnected,
+    /// The game finished sending its login data
+    LoginFinished,
+    /// The game's version isn't supported, nothing will decode
+    UnknownVersion,
+    /// A packet or command couldn't be decoded, capturing can go on
+    DecodeError,
+    /// The capture missed data, the rest of this connection can't be read
+    Stalled,
+    Recovered,
+    /// A frame was decoded into this many game packets
+    Decoded(u64),
+    /// What the capture learned about an account
+    Captured(Captured),
+}
+
+pub struct Session {
+    priv db: Database
+    pub accounts: Accounts
+    /// Every source decodes on its own, see merge.blood
+    priv sniffers: Map<u64, Sniffer>
+    /// Sources that have been warned about, so that one full of other traffic does it once
+    priv warned: Map<u64, bool>
+    priv merger: Merger
+    priv stall: StallDetector
+}
+
+pub fn Session.new(now: u64) -> Session {
+    Session {
+        db: Database.load(),
+        accounts: Accounts.new(),
+        sniffers: Map.new(),
+        warned: Map.new(),
+        merger: Merger.new(now),
+        stall: StallDetector.new(),
+    }
+}
+
+/// Takes in a frame from `source`. `now` is the monotonic clock's and `wall` the time since 1970, both
+/// in nanoseconds.
+pub fn Session.handle(mut s: Session, source: u64, frame: [u8], now: u64, wall: i64) -> Vec<SessionEvent> needs { std.Log } {
+    let events: Vec<SessionEvent> = []
+    let sniffer = s.sniffers.remove(source) ?? Sniffer.new()
+    let received = try sniffer.receive(frame)
+    s.sniffers.insert(source, move sniffer)
+    match move received {
+        .Ok(packets) => {
+            let delivered: u64 = 0
+            let learned: Vec<SessionEvent> = []
+            for packet in move packets {
+                if s.packet(source, move packet, now, wall, mut learned) { delivered += 1 }
+            }
+            events.push(.Decoded(delivered))
+            for event in move learned { events.push(move event) }
+        },
+        .Err(error) => {
+            if error is .Frame(e) {
+                // Not the game's. Sources that don't filter see other traffic too, and it says nothing
+                // about the packets that follow
+                if (e == .NoTransport || e == .Malformed) && !s.warned.contains(source) {
+                    s.warned.insert(source, true)
+                    std.Log.warn(e.text(), [.Uint("source", source)])
+                    if e == .NoTransport {
+                        std.Log.warn("This error tends to happen when using VPNs or similar programs. If nothing gets captured, turn them off and try again.")
+                    }
+                }
+                return events
+            }
+            std.Log.warn(error.text(), [.Uint("source", source)])
+            events.push(.DecodeError)
+        },
+    }
+    // Anything that got this far was game traffic, whether or not it decoded
+    let change = s.stall.traffic(now)
+    report(change, mut events)
+    events
+}
+
+/// Handles a game packet, and returns whether it's news rather than another source's copy.
+priv fn Session.packet(mut s: Session, source: u64, move packet: GamePacket, now: u64, wall: i64, mut events: Vec<SessionEvent>)
+    -> bool needs { std.Log }
+{
+    match move packet {
+        .HandshakeRequested => return false,
+        .HandshakeEstablished { conv } => {
+            if !s.merger.accept(source, .Established(conv), now) { return false }
+            std.Log.info("detected connection established", [.Uint("conv", conv.to_u64())])
+            events.push(.Established)
+            report(s.stall.progressed(now), mut events)
+        },
+        .Disconnected => {
+            if !s.merger.accept(source, .Disconnected, now) { return false }
+            std.Log.info("detected connection disconnected")
+            events.push(.Disconnected)
+            report(s.stall.disconnected(), mut events)
+        },
+        .Command { conv, command } => {
+            if !s.merger.accept(source, command.key(conv), now) { return false }
+            // Any source decoding counts as progress, and only the first copy gets this far
+            report(s.stall.progressed(now), mut events)
+            if command.id == rqa.wire.PLAYER_LOGIN_SC_RSP {
+                std.Log.info("detected login start", [.Uint("conv", conv.to_u64())])
+            }
+            if command.id == rqa.wire.PLAYER_LOGIN_FINISH_SC_RSP { events.push(.LoginFinished) }
+            let learned = s.accounts.read(s.db, conv, command, wall)
+            for c in move learned { events.push(.Captured(move c)) }
+        },
+        .BadCommand { conv, error } => {
+            std.Log.warn(error.text(), [.Uint("conv", conv.to_u64())])
+            events.push(if error is .UnknownVersion(_) { .UnknownVersion } else { .DecodeError })
+            return false
+        },
+    }
+    true
+}
+
+priv fn report(change: Option<StallChange>, mut events: Vec<SessionEvent>) needs { std.Log } {
+    match change {
+        .None => {},
+        .Some(.Stalled) => {
+            std.Log.warn("game traffic is still arriving, but nothing could be decoded from it for ${STALL_THRESHOLD / 1_000_000_000} seconds. The capture missed some data, so the rest of this login can't be read. Log out to the title screen and log back in to capture again.")
+            events.push(.Stalled)
+        },
+        .Some(.Recovered) => {
+            std.Log.info("capture is decoding game data again")
+            events.push(.Recovered)
+        },
+    }
+}

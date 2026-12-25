@@ -1,0 +1,209 @@
+/// Reads recorded captures, .pcap and .pcapng, into Ethernet frames.
+namespace rqa
+
+@derive(Copy, Eq, Show)
+pub enum CaptureFileError {
+    NotACapture,
+    /// What the packets start with isn't known: the link type
+    UnknownLink(u32),
+}
+
+pub fn CaptureFileError.text(e: CaptureFileError) -> str {
+    match e {
+        .NotACapture => "it isn't a .pcap or .pcapng file",
+        .UnknownLink(link) => "unsupported pcap datalink $link",
+    }
+}
+
+priv enum Format {
+    Pcap { little: bool, link: u32 },
+    /// The link type of each interface the section named so far
+    Pcapng { little: bool, links: Vec<u32> },
+}
+
+/// Reads a recording piece by piece, so that one that's still being written can be read as well.
+pub struct CaptureReader {
+    /// What's fed and not read yet starts at `at`
+    priv data: Vec<u8>
+    priv at: u64
+    priv format: Option<Format>
+    /// The rest is damaged, nothing more comes out of it
+    priv broken: bool
+}
+
+pub fn CaptureReader.new() -> CaptureReader { CaptureReader { data: [], at: 0, format: .None, broken: false } }
+
+pub fn CaptureReader.feed(mut r: CaptureReader, bytes: [u8]) {
+    if r.at > 0 && r.at * 2 >= r.data.len() {
+        r.data = r.data[r.at..].to_vec()
+        r.at = 0
+    }
+    r.data.push_bytes(bytes)
+}
+
+priv const ETHERNET: u32 = 1
+/// Raw IP. Files have the platform's own number for it too, 12 or 14.
+priv const RAW: u32 = 101
+priv const RAW_IPV4: u32 = 228
+priv const RAW_IPV6: u32 = 229
+
+priv fn is_known(link: u32) -> bool {
+    link == ETHERNET || link == RAW || link == 12 || link == 14 || link == RAW_IPV4 || link == RAW_IPV6
+}
+
+/// Whether the recording's start is there and is one.
+priv fn CaptureReader.open(mut r: CaptureReader) -> bool fails { CaptureFileError } {
+    if r.format is .Some(_) { return true }
+    if r.data.len() < 4 { return false }
+    let magic = be32(r.data, 0)
+    if magic == SECTION {
+        r.format = .Some(.Pcapng { little: false, links: [] })
+        return true
+    }
+    let little = magic == 0xD4C3B2A1 || magic == 0x4D3CB2A1
+    if !little && magic != 0xA1B2C3D4 && magic != 0xA1B23C4D { fail .NotACapture }
+    if r.data.len() < 24 { return false }
+    r.format = .Some(.Pcap { little, link: read32(r.data, 20, little) & 0xFFFF })
+    r.at = 24
+    true
+}
+
+/// The next packet the game could have sent or got, as an Ethernet frame: only UDP on its ports,
+/// directly over IP. `.None` when it takes more of the recording to tell.
+pub fn CaptureReader.next(mut r: CaptureReader) -> Option<Vec<u8>> fails { CaptureFileError } {
+    if !r.open()? { return .None }
+    while !r.broken {
+        let packet = match r.format {
+            .Some(.Pcap { little, link }) => r.pcap_packet(little, link),
+            .Some(.Pcapng { little: _, links: _ }) => r.pcapng_block()?,
+            .None => return .None,
+        }
+        let .Some((link, start, end)) = packet else { return .None }
+        // A block without a packet
+        if start == end { continue }
+        if !is_known(link) { fail .UnknownLink(link) }
+        let .Some(frame) = ethernet_frame(link, r.data[start..end]) else { continue }
+        if is_game_frame(frame) { return .Some(move frame) }
+    }
+    .None
+}
+
+/// Whether the rest of the recording can't be read.
+pub fn CaptureReader.is_damaged(r: CaptureReader) -> bool { r.broken }
+
+/// Whether the recording was fed at least its start.
+pub fn CaptureReader.is_open(r: CaptureReader) -> bool { r.format is .Some(_) }
+
+/// A packet as an Ethernet frame, when what it starts with is known: Ethernet, or right away IP.
+pub fn ethernet_frame(link: u32, packet: [u8]) -> Option<Vec<u8>> {
+    if link == ETHERNET { return .Some(packet.to_vec()) }
+    if !is_known(link) || packet.is_empty() { return .None }
+    let version = packet[0] >> 4
+    let kind: u16 = if link == RAW_IPV4 || (link != RAW_IPV6 && version == 4) {
+        IPV4
+    } else if link == RAW_IPV6 || version == 6 {
+        IPV6
+    } else {
+        return .None
+    }
+    let framed: Vec<u8> = Vec.with_capacity(14 + packet.len())
+    for _ in 0..12 { framed.push(0) }
+    framed.push_u16_be(kind)
+    framed.push_bytes(packet)
+    .Some(framed)
+}
+
+/// What the capture filter "udp portrange 23301-23302" lets through.
+pub fn is_game_frame(d: [u8]) -> bool {
+    if d.len() < 14 { return false }
+    let kind = be16(d, 12)
+    let udp: u64 = if kind == IPV4 {
+        if d.len() < 34 || d[23] != UDP || be16(d, 20) & 0x1FFF != 0 { return false }
+        14 + (d[14] & 0x0F).to_u64() * 4
+    } else if kind == IPV6 {
+        if d.len() < 54 || d[20] != UDP { return false }
+        54
+    } else {
+        return false
+    }
+    d.len() >= udp + 4 && (is_game_port(be16(d, udp)) || is_game_port(be16(d, udp + 2)))
+}
+
+priv fn read32(d: [u8], at: u64, little: bool) -> u32 {
+    let x = be32(d, at)
+    if little { x.swap_bytes() } else { x }
+}
+
+priv fn read16(d: [u8], at: u64, little: bool) -> u32 {
+    let x = be16(d, at)
+    (if little { x.swap_bytes() } else { x }).to_u32()
+}
+
+/// Steps over the next packet, and returns its link type and where it is.
+priv fn CaptureReader.pcap_packet(mut r: CaptureReader, little: bool, link: u32) -> Option<(u32, u64, u64)> {
+    if r.at + 16 > r.data.len() { return .None }
+    let start = r.at + 16
+    let end = start + read32(r.data, r.at + 8, little).to_u64()
+    if end > r.data.len() { return .None }
+    r.at = end
+    .Some((link, start, end))
+}
+
+priv const SECTION: u32 = 0x0A0D0D0A
+priv const INTERFACE: u32 = 1
+priv const OLD_PACKET: u32 = 2
+priv const SIMPLE_PACKET: u32 = 3
+priv const ENHANCED_PACKET: u32 = 6
+
+/// Steps over the next block, and returns its packet's link type and where it is. A block of another
+/// kind is a packet of nothing.
+priv fn CaptureReader.pcapng_block(mut r: CaptureReader) -> Option<(u32, u64, u64)> fails { CaptureFileError } {
+    let at = r.at
+    if at + 12 > r.data.len() { return .None }
+    let .Some(.Pcapng { little, links }) = r.format else { return .None }
+    let known: Vec<u32> = links.clone()
+    // Reads the same either way around
+    if be32(r.data, at) == SECTION {
+        let order = be32(r.data, at + 8)
+        if order != 0x1A2B3C4D && order != 0x4D3C2B1A { fail .NotACapture }
+        little = order == 0x4D3C2B1A
+        known.clear()
+    }
+    let kind = read32(r.data, at, little)
+    let length = read32(r.data, at + 4, little).to_u64()
+    if length < 12 || length % 4 != 0 {
+        r.broken = true
+        return .None
+    }
+    if at + length > r.data.len() { return .None }
+    // The length comes again at the block's end. The rest is damaged when they differ
+    if read32(r.data, at + length - 4, little).to_u64() != length {
+        r.broken = true
+        return .None
+    }
+    let body = at + 8
+    let body_end = at + length - 4
+    let packet: (u32, u64, u64) = (0, 0, 0)
+    if kind == INTERFACE && body + 8 <= body_end {
+        known.push(read16(r.data, body, little))
+    } else if (kind == ENHANCED_PACKET || kind == OLD_PACKET) && body + 20 <= body_end {
+        let interface = if kind == ENHANCED_PACKET { read32(r.data, body, little) } else { read16(r.data, body, little) }
+        let end = body + 20 + read32(r.data, body + 12, little).to_u64()
+        if interface.to_u64() < known.len() && end <= body_end { packet = (known[interface.to_u64()], body + 20, end) }
+    } else if kind == SIMPLE_PACKET && body + 4 <= body_end && !known.is_empty() {
+        packet = (known[0], body + 4, std.num.min(body + 4 + read32(r.data, body, little).to_u64(), body_end))
+    }
+    r.at = at + length
+    r.format = .Some(.Pcapng { little, links: known })
+    .Some(packet)
+}
+
+/// Every packet of a whole recording. One that was cut off keeps what's there.
+pub fn frames_in(data: [u8]) -> Vec<Vec<u8>> fails { CaptureFileError } {
+    let reader = CaptureReader.new()
+    reader.feed(data)
+    let frames: Vec<Vec<u8>> = []
+    while reader.next()? is .Some(frame) { frames.push(frame.clone()) }
+    if !reader.is_open() { fail .NotACapture }
+    frames
+}

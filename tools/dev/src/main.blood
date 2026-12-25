@@ -1,0 +1,22 @@
+/// Shows one of the window's scenes to `sp`, with nothing captured, served or saved. `RQA_SCENE` names it, `waiting` without,
+/// `RQA_WARP_ART` is a folder or URL to take the warp screen's art from, and `RELIQUARY_ARCHIVER_DATA_DIR` where it's kept.
+namespace rqa.dev
+
+pub fn main() -> u8
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots }
+{
+    provide { std.Unsafe } {
+        provide { sp.Dev } {
+            provide { sp.Dialogs, std.os.Libc, rqa.Shell, rqa.Kernel, rqa.Registry, rqa.Library, rqa.PktMonApi, rqa.Tracing, rqa.Wpcap, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live, std.Log.Null } {
+                let scene = std.sys.Env.var("RQA_SCENE") ?? "waiting"
+                let buffer = rqa.LogBuffer.new(rqa.console_rules(0, .None))
+                let code = rqa.gui.run_window(
+                    rqa.gui.Start { taps: [], folders: rqa.Folders.find(std.sys.Env.var("RELIQUARY_ARCHIVER_DATA_DIR")), no_update: true, token: .None, art: std.sys.Env.var("RQA_WARP_ART"), can_ask_for_admin: false, scene: .Some(scene) }
+                    buffer,
+                )
+                buffer.release()
+                code
+            }
+        }
+    }
+}

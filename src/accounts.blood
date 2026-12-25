@@ -1,0 +1,97 @@
+/// Keeps the exporters of the accounts a capture sees, one for each connection.
+namespace rqa
+
+/// Something learned about an account.
+pub struct Captured {
+    pub uid: u32
+    pub event: Event
+    /// The account's export was already complete, so the event changes what was exported rather than
+    /// making it up
+    pub live: bool
+}
+
+pub struct Accounts {
+    priv exporters: Map<u32, Exporter>
+    /// The connection each account logged in on last, by uid
+    priv connections: Map<u32, u32>
+    priv latest: Option<u32>
+}
+
+pub fn Accounts.new() -> Accounts {
+    Accounts { exporters: Map.new(), connections: Map.new(), latest: .None }
+}
+
+/// Hands a command to the exporter of its connection, and returns what it learned. Until the
+/// connection's account is known there's no account to tell it of.
+pub fn Accounts.read(mut a: Accounts, db: Database, conv: u32, command: Command, wall: i64) -> Vec<Captured>
+    needs { std.Log }
+{
+    let exporter = a.exporters.remove(conv) ?? Exporter.new()
+    let was_complete = exporter.is_initialized()
+    let events = exporter.read(db, command, wall)
+    let known = exporter.uid
+    a.exporters.insert(conv, move exporter)
+    let .Some(uid) = known else {
+        if events.any({ e => e is .Pulled(_) }) {
+            std.Log.warn("a warp was made before the account was known, it can't be kept")
+        }
+        return []
+    }
+    let logged_in = events.any({ e => e is .LoggedIn })
+    if logged_in { a.logged_in(conv, uid) }
+    // A login starts the export over
+    let live = was_complete && !logged_in
+    let learned: Vec<Captured> = []
+    for event in move events { learned.push(Captured { uid, event: move event, live }) }
+    learned
+}
+
+/// The exporter of an account.
+pub fn Accounts.exporter(a: Accounts, uid: u32) -> Option<view Exporter> from { a } {
+    let .Some(conv) = a.connections.get_cloned(uid) else { return .None }
+    a.exporters.get_view(conv)
+}
+
+/// An account's whole state as the optimizer reads it, or nothing while it isn't complete.
+pub fn Accounts.whole_state(a: Accounts, uid: u32) -> Option<Vec<u8>> needs { std.Log } {
+    let .Some(e) = a.exporter(uid) else { return .None }
+    if !e.is_initialized() { return .None }
+    let .Some(export) = e.export() else { return .None }
+    .Some(initial_scan(export))
+}
+
+/// Notes which connection an account is on. The exporter it had on another one is dropped, and so
+/// is the account that was on this one before.
+fn Accounts.logged_in(mut a: Accounts, conv: u32, uid: u32) needs { std.Log } {
+    a.latest = .Some(uid)
+    a.connections.retain { other, on => other == uid || on != conv }
+    let before = a.connections.get_cloned(uid)
+    a.connections.insert(uid, conv)
+    match before {
+        .None => std.Log.info("new account discovered", [.Uint("uid", uid.to_u64()), .Uint("conv", conv.to_u64())]),
+        .Some(old) if old != conv => {
+            std.Log.info("account reconnected, replacing old exporter", [
+                .Uint("uid", uid.to_u64()), .Uint("old_conv", old.to_u64()), .Uint("new_conv", conv.to_u64()),
+            ])
+            let _ = a.exporters.remove(old)
+        },
+        .Some(_) => {},
+    }
+}
+
+priv fn Accounts.latest_connection(a: Accounts) -> Option<u32> {
+    let .Some(uid) = a.latest else { return .None }
+    a.connections.get_cloned(uid)
+}
+
+/// Whether the account that logged in last has everything its export needs.
+pub fn Accounts.is_initialized(a: Accounts) -> bool {
+    let .Some(conv) = a.latest_connection() else { return false }
+    if a.exporters.get_view(conv) is .Some(e) { e.is_initialized() } else { false }
+}
+
+/// Exports the account that logged in last, with whatever has been captured of it.
+pub fn Accounts.export(a: Accounts) -> Option<Vec<u8>> needs { std.Log } {
+    let .Some(conv) = a.latest_connection() else { return .None }
+    if a.exporters.get_view(conv) is .Some(e) { e.export() } else { .None }
+}

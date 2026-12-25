@@ -1,0 +1,95 @@
+/// Calling Windows: memory it can hold on to, its UTF-16 text, and its errors in words.
+namespace rqa
+
+shareable extern service Kernel {
+    fn allocate(at: u64, size: u64, kind: u32, protection: u32) -> u64 = "VirtualAlloc"
+    fn free(at: u64, size: u64, kind: u32) -> i32 = "VirtualFree"
+    fn copy(to: u64, from: u64, size: u64) = "RtlMoveMemory"
+    fn last_error() -> u32 = "GetLastError"
+    fn describe(flags: u32, source: u64, code: u32, language: u32, @ptr mut into: [u16], size: u32, arguments: u64) -> u32 = "FormatMessageW"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn lock(at: u64) = "AcquireSRWLockExclusive"
+    fn unlock(at: u64) = "ReleaseSRWLockExclusive"
+    fn sleep(condition: u64, lock: u64, ms: u32, flags: u32) -> i32 = "SleepConditionVariableSRW"
+    fn wake(condition: u64) = "WakeAllConditionVariable"
+}
+
+priv const RESERVE_AND_COMMIT: u32 = 0x3000
+priv const RELEASE: u32 = 0x8000
+priv const READ_WRITE: u32 = 4
+/// From the system, without inserts
+priv const SYSTEM_MESSAGE: u32 = 0x1200
+
+/// Zeroed memory that stays where it is until it's freed, unlike Blood's own values. Fields of the
+/// structs in it go by their offset. Callbacks use it too, so nothing here allocates.
+@derive(Copy)
+pub struct Memory { pub at: u64 }
+
+/// None when there's none left.
+pub fn Memory.new(size: u64) -> Option<Memory> needs { Kernel } {
+    let at = Kernel.allocate(0, size, RESERVE_AND_COMMIT, READ_WRITE)
+    if at == 0 { .None } else { .Some(Memory { at }) }
+}
+
+pub fn Memory.free(m: Memory) needs { Kernel } { let _ = Kernel.free(m.at, 0, RELEASE) }
+
+@overflow(wrap)
+pub fn Memory.get<T: Copy>(m: Memory, offset: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(m.at + offset).read() }
+
+@overflow(wrap)
+pub fn Memory.set<T: Copy>(m: Memory, offset: u64, move value: T) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<T>(m.at + offset).write(move value)
+}
+
+/// Writes text with a zero at its end. Returns where it is.
+pub fn Memory.set_wide(m: Memory, offset: u64, text: str) -> u64 needs { std.Unsafe } {
+    let units = wide(text)
+    for i in 0..units.len() { m.set(offset + i * 2, units[i]) }
+    m.at + offset
+}
+
+/// The text at `offset`, up to its zero or `most` units.
+pub fn Memory.wide_at(m: Memory, offset: u64, most: u64) -> str needs { std.Unsafe } {
+    let units: Vec<u16> = []
+    while units.len() < most {
+        let unit: u16 = m.get(offset + units.len() * 2)
+        if unit == 0 { break }
+        units.push(unit)
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+/// Windows' own text: UTF-16 with a zero at the end.
+pub fn wide(text: str) -> Vec<u16> {
+    let units = std.utf16.utf8_to_utf16(text)
+    units.push(0)
+    units
+}
+
+/// What an error code of Windows means, in its words.
+pub fn windows_error(code: u32) -> str needs { Kernel } {
+    let into = [0u16; 512]
+    let length = Kernel.describe(SYSTEM_MESSAGE, 0, code, 0, mut into, 512, 0).to_u64()
+    if length == 0 { return "error $code" }
+    std.utf16.utf16_to_utf8_lossy(into[0..length]).trim().clone()
+}
+
+test "windows says what went wrong" {
+    provide { Kernel } {
+        assert windows_error(2).len() > 5
+        assert windows_error(0x2000_0001) == "error 536870913"
+    }
+}
+
+test "text goes to windows and back" {
+    provide { Kernel, std.Unsafe } {
+        let .Some(memory) = Memory.new(4096) else { assert false }
+        for text in ["", "crash log.txt", "\u{e9}\u{4e2d}\u{1f600}"] {
+            let _ = memory.set_wide(8, text)
+            assert memory.wide_at(8, 100) == text
+        }
+        assert memory.wide_at(8, 1) == "\u{e9}"
+        memory.free()
+    }
+}

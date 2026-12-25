@@ -1,0 +1,3 @@
+[submodule "spectrin"]
+	path = spectrin
+	url = https://github.com/emmachase/spectrin.git

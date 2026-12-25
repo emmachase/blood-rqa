@@ -1,0 +1,142 @@
+/// What the warp service has to tell, in words. The service reports a [[Notice]] with what happened. The
+/// window and the headless log show it as its title and detail.
+namespace rqa.warps
+
+/// Something the warp service did, or couldn't do, that the user should hear about.
+@derive(Eq)
+pub enum Notice {
+    /// The game's web cache had no usable authkey, for this reason
+    NoCachedKey(str),
+    /// A pasted link has no authkey in it
+    NotAHistoryLink,
+    /// The authkey works, but its account has never warped
+    NoWarps,
+    /// The authkey is too old
+    KeyExpired,
+    /// A new authkey couldn't be checked
+    KeyFailed(ApiError),
+    /// A new authkey couldn't be saved
+    KeySaveFailed(str),
+    /// A sync was asked for, but no authkey is kept for the account
+    NoKeyToSync,
+    /// The kept authkey turned out to be this account's, and was dropped
+    KeyOfAnotherAccount(u32),
+    /// The history refused the kept authkey, which was dropped
+    KeyRefused(ApiError),
+    /// A sync stopped partway. When `retrying`, what synced is kept and the rest is tried again soon
+    SyncFailed { error: ApiError, retrying: bool },
+    Synced { added: u64, confirmed: u64, waiting: u64 },
+    /// The synced pulls couldn't be written to the database
+    KeepFailed(str),
+    /// A Star Rail Station backup has no warps in it
+    BackupEmpty,
+    /// A file to import couldn't be read
+    Unreadable { path: Option<str>, error: str },
+    /// A Star Rail Station profile's pull ids don't end in the account's uid
+    ProfileOfAnotherAccount(u32),
+    SrsImported { new: u64, known: u64 },
+    SrsImportFailed(str),
+    /// The pulls couldn't be read from the database to export them
+    ExportUnreadable(str),
+    Exported { pulls: u64, path: str },
+    ExportFailed { path: str, error: str },
+    /// A CSV file isn't a warp history
+    NotAHistory(str),
+    /// A CSV file has no pulls with the game's ids
+    NoPullsWithIds,
+    /// A CSV file's pull `pull` doesn't end in the account's uid
+    PullsOfAnotherAccount { pull: i64, uid: u32 },
+    CsvImported { new: u64, known: u64, without_id: u64 },
+    CsvImportFailed(str),
+    /// A correction to the pity couldn't be kept
+    CorrectionFailed(str),
+}
+
+/// Whether it says something went wrong.
+pub fn Notice.is_error(n: Notice) -> bool {
+    match n {
+        .NoWarps | .Synced { .. } | .SrsImported { .. } | .Exported { .. } | .CsvImported { .. } => false,
+        _ => true,
+    }
+}
+
+pub fn Notice.title(n: Notice) -> str {
+    match n {
+        .NoCachedKey(_) => "No authkey found",
+        .NotAHistoryLink => "That isn't a warp history link",
+        .NoWarps => "No warps on this account",
+        .KeyExpired => "The authkey has expired",
+        .KeyFailed(_) => "The authkey didn't work",
+        .KeySaveFailed(_) => "Couldn't save the authkey",
+        .NoKeyToSync => "No authkey to sync with",
+        .KeyOfAnotherAccount(_) => "That authkey belongs to another account",
+        .KeyRefused(_) => "The authkey was refused",
+        .SyncFailed { .. } => "Couldn't sync warps",
+        .Synced { .. } => "Warps synced",
+        .KeepFailed(_) => "Couldn't save the synced warps",
+        .BackupEmpty => "The backup has no warps in it",
+        .Unreadable { .. } | .NotAHistory(_) => "Couldn't import that file",
+        .ProfileOfAnotherAccount(_) => "That profile is another account's",
+        .SrsImported { .. } => "Imported from Star Rail Station",
+        .SrsImportFailed(_) => "Couldn't import the backup",
+        .ExportUnreadable(_) => "Couldn't read the warps to export",
+        .Exported { .. } => "Exported the warp history",
+        .ExportFailed { .. } => "Couldn't write the CSV",
+        .NoPullsWithIds => "The file has no warps with ids in it",
+        .PullsOfAnotherAccount { .. } => "Those are another account's warps",
+        .CsvImported { .. } => "Imported the warp history",
+        .CsvImportFailed(_) => "Couldn't import the CSV",
+        .CorrectionFailed(_) => "Couldn't save the change",
+    }
+}
+
+pub fn Notice.detail(n: Notice) -> Option<str> {
+    let detail: str = match n {
+        .NoWarps | .BackupEmpty | .NoPullsWithIds => "",
+        .NoCachedKey(why) => why.clone(),
+        .NotAHistoryLink => "It needs to have an authkey in it",
+        .KeyExpired => "Open Warp → View Details in the game for a new one",
+        .KeyFailed(error) | .KeyRefused(error) => error.text(),
+        .NoKeyToSync => "Open Warp → View Details in the game while the archiver runs",
+        .KeyOfAnotherAccount(other) => "It belongs to UID $other",
+        .SyncFailed { error, retrying } => {
+            if retrying {
+                "${error.text()}. What synced so far is saved, the rest is tried again in a few minutes."
+            } else { error.text() }
+        },
+        .Synced { added, confirmed, waiting } => {
+            let parts: Vec<str> = []
+            if added > 0 { parts.push("$added new pulls") }
+            if confirmed > 0 { parts.push("$confirmed live pulls confirmed") }
+            if waiting > 0 { parts.push("$waiting still waiting for the history") }
+            if parts.is_empty() { "Already up to date" } else { std.text.join(parts, ", ") }
+        },
+        .KeySaveFailed(error) | .KeepFailed(error) | .SrsImportFailed(error) | .ExportUnreadable(error) | .CsvImportFailed(error)
+            | .CorrectionFailed(error) => error.clone(),
+        .Unreadable { path, error } => match path {
+            .Some(p) => "$p: $error",
+            .None => error.clone(),
+        },
+        .ExportFailed { path, error } => "$path: $error",
+        .ProfileOfAnotherAccount(uid) => "Pull IDs don't match UID $uid",
+        .SrsImported { new, known } => "$new new pulls, $known already saved",
+        .Exported { pulls, path } => "$pulls pulls to $path",
+        .NotAHistory(error) => "It isn't a warp history: $error",
+        .PullsOfAnotherAccount { pull, uid } => "Pull $pull doesn't match UID $uid",
+        .CsvImported { new, known, without_id } => {
+            let skipped: str = if without_id == 0 { "" } else {
+                ", $without_id without an id skipped (the game's history fills those in)"
+            }
+            "$new new pulls, $known already saved$skipped"
+        },
+    }
+    if detail.is_empty() { .None } else { .Some(detail) }
+}
+
+/// The notice on one line, as the log has it.
+pub fn Notice.line(n: Notice) -> str {
+    match n.detail() {
+        .Some(detail) => "${n.title()}: $detail",
+        .None => n.title(),
+    }
+}

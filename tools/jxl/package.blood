@@ -1,0 +1,10 @@
+/// Decodes JPEG XL files, to compare with another decoder's pixels.
+Package {
+    name: "jxl"
+    version: "0.1.0"
+    entry: "jxl.main"
+    src: "src"
+    deps: [
+        Dep { name: "rqa", source: .Path { path: "../.." }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+    ]
+}

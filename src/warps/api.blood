@@ -1,0 +1,227 @@
+/// The game's warp history, as its in-game page fetches it.
+///
+/// Each pool is listed newest first, twenty pulls a page, each page continuing from the last id of the one
+/// before. Times are in the server's time zone, which the response names. The history reaches back about six
+/// months and lags up to an hour behind.
+namespace rqa.warps
+
+/// Why the history couldn't be read.
+@derive(Eq, Show)
+pub enum ApiError {
+    /// The authkey is too old, the game hands out a new one when the history page is opened
+    Expired,
+    /// The authkey isn't one the history takes
+    Rejected(str),
+    /// Asked too often, try again later
+    Throttled,
+    Network(str),
+    /// The server answered with something that isn't a history page
+    Malformed(str),
+    Other { code: i64, message: str },
+}
+
+pub fn ApiError.text(e: ApiError) -> str {
+    match e {
+        .Expired => "the authkey has expired",
+        .Rejected(message) => "the authkey was refused ($message)",
+        .Throttled => "the server asks to slow down",
+        .Network(message) => "couldn't reach the server: $message",
+        .Malformed(message) => "the server's answer didn't make sense: $message",
+        .Other { code, message } => "the server said $message ($code)",
+    }
+}
+
+/// The longest wait after being told to slow down, in seconds. The waits before it double up from 2.
+priv const THROTTLE_GIVE_UP: i64 = 32
+/// The pause between pages, the server refuses clients that ask too fast.
+priv const PACE_MS: i64 = 600
+priv const TIMEOUT_MS: u64 = 20_000
+/// The most pulls the server gives in a page.
+priv const PAGE_SIZE: u64 = 20
+
+/// The address of a page of a pool's history. It has the authkey in it, so it goes nowhere but to the
+/// server.
+///
+/// As the game's own page on PC asks, in its order, without what describes the machine (os_system,
+/// device_model) or the game build. authkey_ver and sign_type are the page's whatever the authkey response
+/// said.
+fn page_url(key: HistoryKey, pool: Pool, end_id: i64, size: u64) -> str {
+    let endpoint = if pool.is_collab() { "getLdGachaLog" } else { "getGachaLog" }
+    let kind = pool.gacha_type()
+    let url = "https://${key.host()}/common/hkrpg_gacha_record/api/$endpoint?win_direction=landscape&authkey_ver=1&sign_type=2&auth_appid=webview_gacha&win_mode=fullscreen&default_gacha_type=$kind&lang=en&plat_type=pc&authkey="
+    push_escaped(mut url, key.authkey)
+    url.push("&game_biz=${key.game_biz()}&page=1&size=$size&gacha_type=$kind&end_id=$end_id")
+    url
+}
+
+/// Adds a value of a query, everything but letters, digits and `-_.*` escaped.
+priv fn push_escaped(mut out: str, value: str) {
+    let digits: [u8] = std.bytes.of_str("0123456789ABCDEF")
+    let escaped = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(value) {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '*'
+        if plain { escaped.push_byte(b) } else {
+            escaped.push_byte('%')
+            escaped.push_byte(digits[(b >> 4).to_u64()])
+            escaped.push_byte(digits[(b & 15).to_u64()])
+        }
+    }
+    out.push((move escaped).into_str_lossy())
+}
+
+/// One page of a pool, the pulls before `end_id` (0 for the newest). When the server asks to slow down,
+/// waits longer each time before asking again, for about a minute in all.
+priv fn read_page(key: HistoryKey, pool: Pool, end_id: i64, size: u64) -> Vec<Pull>
+    needs { http.Client, std.Log, std.sys.Clock } fails { ApiError } {
+    let wait: i64 = 2
+    while true {
+        let page = try read_page_once(key, pool, end_id, size)
+        match page {
+            .Ok(pulls) => { return pulls },
+            .Err(e) => {
+                if e != .Throttled || wait > THROTTLE_GIVE_UP { fail e }
+                std.Log.debug("the warp history asks to slow down, waiting", [.Str("pool", pool.label()), .Int("seconds", wait)])
+                std.sys.Clock.sleep(std.time.seconds(wait))
+                wait *= 2
+            },
+        }
+    }
+    []
+}
+
+priv fn read_page_once(key: HistoryKey, pool: Pool, end_id: i64, size: u64) -> Vec<Pull> needs { http.Client } fails { ApiError } {
+    // Not following it elsewhere: the authkey goes to the history's own server only
+    let ask = rqa.Ask { url: page_url(key, pool, end_id, size), timeout_ms: TIMEOUT_MS }
+    let answer = rqa.fetch(ask, { _ => true }) catch {
+        e => fail ApiError.Network(e.text)
+    }
+    if answer.status == 429 || answer.status == 503 { fail ApiError.Throttled }
+    if answer.status < 200 || answer.status >= 300 {
+        fail ApiError.Other { code: answer.status.to_i64(), message: status_text(answer.status) }
+    }
+    parse_page(answer.body)?
+}
+
+priv fn status_text(status: u32) -> str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        504 => "Gateway Timeout",
+        _ => "something unexpected",
+    }
+}
+
+/// The pulls in a page of the history.
+fn parse_page(body: [u8]) -> Vec<Pull> fails { ApiError } {
+    let doc = std.json.Doc.parse_bytes(body) catch { _ => fail ApiError.Malformed("it isn't JSON") }
+    let root = doc.root()
+    let .Some(code) = whole_at(root, "retcode") else { fail ApiError.Malformed("it has no retcode") }
+    let message = text_at(root, "message") ?? ""
+    match code {
+        0 => {},
+        -101 => fail ApiError.Expired,
+        -100 | -109 => fail ApiError.Rejected(message),
+        -110 => fail ApiError.Throttled,
+        _ => fail ApiError.Other { code, message },
+    }
+    let .Some(data) = root.get("data") else { fail ApiError.Malformed("no data") }
+    let .Some(list) = data.get("list") else { fail ApiError.Malformed("no data") }
+    let pulls: Vec<Pull> = []
+    if list.len() == 0 { return pulls }
+    // Times are the server's own, without it every one would be hours off
+    let .Some(zone) = whole_at(data, "region_time_zone") else { fail ApiError.Malformed("no time zone for the history's times") }
+    if zone < -25 || zone > 25 { fail ApiError.Malformed("unexpected time zone in the history: $zone") }
+    let it = list.elems()
+    while it.next(list) is .Some(record) { pulls.push(read_record(record, zone)?) }
+    pulls
+}
+
+priv fn whole_at(n: std.json.DocNode, name: str) -> Option<i64> {
+    let .Some(v) = n.get(name) else { return .None }
+    v.as_i64()
+}
+
+priv fn text_at(n: std.json.DocNode, name: str) -> Option<str> {
+    let .Some(v) = n.get(name) else { return .None }
+    v.as_str()
+}
+
+/// A number the history writes as text, as it does every one.
+priv fn number_at(record: std.json.DocNode, name: str) -> i64 fails { ApiError } {
+    let .Some(n) = whole(text_at(record, name) ?? "") else { fail ApiError.Malformed("a pull has no usable $name") }
+    n
+}
+
+priv fn small_at(record: std.json.DocNode, name: str) -> u32 fails { ApiError } {
+    let .Some(n) = as_u32(.Some(number_at(record, name)?)) else { fail ApiError.Malformed("a pull has no usable $name") }
+    n
+}
+
+/// A pull as the history lists it. `zone` is how many hours the server's own time of day is ahead of UTC.
+priv fn read_record(record: std.json.DocNode, zone: i64) -> Pull fails { ApiError } {
+    let kind = small_at(record, "gacha_type")?
+    let .Some(pool) = Pool.from_gacha_type(kind) else { fail ApiError.Malformed("unknown warp type in the history: $kind") }
+    let time = text_at(record, "time") ?? ""
+    let .Some(local) = parse_datetime(time) else { fail ApiError.Malformed("unexpected time in the history: $time") }
+    Pull {
+        id: .Some(number_at(record, "id")?),
+        uid: small_at(record, "uid")?,
+        pool,
+        gacha_id: small_at(record, "gacha_id")?,
+        item_id: small_at(record, "item_id")?,
+        rarity: small_at(record, "rank_type")?,
+        time: local - zone * 3600,
+        request_no: .None,
+        batch_index: 0,
+        sources: FROM_API,
+        row: .None,
+    }
+}
+
+/// The pause the server wants between requests.
+fn pause_between() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: PACE_MS * 1_000_000 }) }
+
+/// Which account the key belongs to, from its newest pull in any pool. None for an account that never
+/// warped.
+pub fn key_account(key: HistoryKey) -> Option<u32> needs { http.Client, std.Log, std.sys.Clock } fails { ApiError } {
+    for i in 0..POOLS.len() {
+        if i > 0 { pause_between() }
+        let page = read_page(key, POOLS[i], 0, 1)?
+        if !page.is_empty() {
+            std.Log.info("authkey works", [.Uint("uid", page[0].uid.to_u64())])
+            return .Some(page[0].uid)
+        }
+    }
+    std.Log.info("authkey works")
+    .None
+}
+
+/// A pool's new pulls, newest first, until a page's worth in a row `known` has are already kept, or the
+/// history ends. Going a page past the first kept pull finds any the history published late, under ones kept
+/// before. `progress` hears how many were fetched so far.
+pub fn read_history(key: HistoryKey, pool: Pool, known: Set<i64>, progress: |u64|) -> Vec<Pull>
+    needs { http.Client, std.Log, std.sys.Clock } fails { ApiError } {
+    let pulls: Vec<Pull> = []
+    let end_id: i64 = 0
+    let known_in_a_row: u64 = 0
+    while true {
+        let page = read_page(key, pool, end_id, PAGE_SIZE)?
+        if page.is_empty() { break }
+        end_id = page[page.len() - 1].id ?? 0
+        for pull in page {
+            if known.contains(pull.id ?? 0) { known_in_a_row += 1 } else {
+                known_in_a_row = 0
+                pulls.push(pull)
+            }
+        }
+        progress(pulls.len())
+        if known_in_a_row >= PAGE_SIZE || page.len() != PAGE_SIZE { break }
+        pause_between()
+    }
+    std.Log.debug("fetched warp history", [.Str("pool", pool.label()), .Uint("fetched", pulls.len())])
+    pulls
+}

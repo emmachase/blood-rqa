@@ -1,0 +1,81 @@
+/// The warp tracker's plate on the main window: each warp's pity, and the way into the warp screen, which has
+/// the rest.
+namespace rqa.gui
+
+/// How wide the plate's stub is
+priv const STUB: f32 = 56.0
+
+/// A warp ticket: the pity on its face, the way in on its stub. All of it opens the warp screen, and the stub
+/// lights up to say so. It's the stub that's the button for the keyboard and screen readers, so they still
+/// read the numbers.
+fn warps_plate(mut a: App, mut ui: sp.Ui, t: Theme) needs { std.sys.Clock } {
+    let status = SyncStatus.of(a)
+    let words = status.long()
+    ui.stack(key: "warps", w: .Fill, align: .Stretch, role: .Group, label: "Warps", pressable: true, cursor: .Pointer) { ui =>
+        let lit = ui.hovered()
+        if ui.clicked() { a.open_warps() }
+        plate(mut ui, t, .{ key: "ticket", tag: "Warps", tint: t.secondary, stub: STUB }) { ui =>
+            ui.col(w: .Fill, pad_r: STUB) { ui =>
+                ui.row(w: .Fill, pad_l: 22.0, pad_r: 12.0, pad_t: 8.0, gap: 10.0, align: .Center) { ui =>
+                    for pool in [rqa.warps.Pool.Character, rqa.warps.Pool.LightCone, rqa.warps.Pool.Standard] { counter(a, mut ui, pool, t) }
+                }
+                ui.row(w: .Fill, pad_l: 22.0, pad_r: 12.0, pad_t: 8.0, pad_b: 14.0, gap: 8.0, align: .Center) { ui => status_line(a, mut ui, status.tone(), words, t) }
+            }
+            // It fills up to the plate's edge, so it has the plate's corners and notches there
+            let shape = ui.outline { mut s =>
+                s.fill(0.0, corners: .Some(sp.Corners { tr: 14.0, br: 14.0 }))
+                s.from(.TopLeft) { mut s => s.cut_circle(sp.vec2(0.0, 0.0), NOTCH) }
+                s.from(.BottomLeft) { mut s => s.cut_circle(sp.vec2(0.0, 0.0), NOTCH) }
+            }
+            ui.stack(
+                key: "open-warps", label: "Open the warp screen", role: .Button, focusable: true, pressable: true, place: .Absolute, right: 0.0, top: 0.0, bottom: 0.0, w: .Px(STUB)
+                align: .Center, justify: .Center, outline: shape, bg: t.secondary.alpha(if lit { 0.12 } else { 0.04 }), focus: ui.theme.ring_look()
+            ) { ui =>
+                if ui.clicked() { a.open_warps() }
+                ui.canvas(place: .Absolute, left: -1.0, top: 0.0, bottom: 0.0, w: .Px(2.0), ghost: true) { mut p =>
+                    p.line(sp.vec2(1.0, NOTCH + 5.0), sp.vec2(1.0, p.size.y - NOTCH - 5.0), width: 1.5, dash: 3.0, space: 5.0, cap: .Round, color: t.text.alpha(0.2))
+                }
+                ui.stack(pad_t: 12.0, x: if lit { 2.0 } else { 0.0 }) { ui => glyph(mut ui, CHEVRON, 18.0, if lit { t.text } else { t.muted }) }
+            }
+        }
+    }
+}
+
+/// What a warp is called where there's little room.
+fn pool_label(pool: rqa.warps.Pool) -> str {
+    match pool {
+        .Character => "Character"
+        .LightCone => "Light cone"
+        .Standard => "Standard"
+        .CollabCharacter => "Collab"
+        .CollabLightCone => "Collab cone"
+        .Departure => "Departure"
+    }
+}
+
+/// One pool's pity in big numbers, the 4 star pity under it.
+priv fn counter(a: App, mut ui: sp.Ui, pool: rqa.warps.Pool, t: Theme) {
+    let (pity5, pity4, sure) = ("–", "4★ –", false)
+    if a.warps_summary() is .Some(summary) && summary.pool(pool) is .Some(s) {
+        pity5 = "${s.pity5}"
+        pity4 = "4★ ${s.pity4}"
+        sure = s.guarantee5 is .Some(g) && g
+    }
+    ui.col(key: "counter-${pool.gacha_type()}", w: .Share(1.0), min_w: 0.0, gap: 1.0) { ui =>
+        ui.text(pool_label(pool), .{ nowrap: true, ..GROUP.ink(t.muted) })
+        ui.row(gap: 3.0, align: .End) { ui =>
+            ui.text(pity5, COUNTER.ink(if sure { t.accent } else { t.text }))
+            ui.row(pad_b: 4.0) { ui => ui.text("/${pool.hard_pity()}", SMALL.ink(t.faint)) }
+        }
+        ui.row(gap: 6.0, align: .Center) { ui =>
+            ui.text(pity4, .{ nowrap: true, ..SMALL.ink(t.muted) })
+            if sure { ui.text("guaranteed", .{ min_w: 0.0, lines: 1, ..SMALL.ink(t.accent) }) }
+        }
+    }
+}
+
+/// Where syncing stands, in a line with a dot. Goes into a row.
+fn status_line(a: App, mut ui: sp.Ui, tone: Tone, words: str, t: Theme) {
+    status_dot(mut ui, tone.dot(t), a.warps.busy is .Some(_))
+    ui.text(words, .{ key: "warps-status", w: .Fill, min_w: 0.0, lines: 1, ..SMALL.ink(tone.ink(t)) })
+}

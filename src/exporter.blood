@@ -1,0 +1,293 @@
+/// Gathers what the game sends about one account, and keeps it up to date as it changes.
+namespace rqa
+
+pub struct Exporter {
+    priv initialized: bool
+    pub uid: Option<u32>
+    priv trailblazer: Option<str>
+    priv funds: Funds
+    // In the order they're exported in, by unique id for relics and light cones
+    priv materials: std.BTreeMap<u32, Material>
+    priv light_cones: std.BTreeMap<u32, LightCone>
+    priv relics: std.BTreeMap<u32, Relic>
+    priv characters: std.BTreeMap<u32, Character>
+    priv banners: Map<u32, BannerInfo>
+    /// Relic recon's, by ids that stay the same throughout the event
+    priv recon_relics: Vec<u32>
+    /// What characters' levels are kept under
+    priv base_avatars: Map<u32, rqa.wire.Avatar>
+    /// Characters whose base avatar hasn't been seen
+    priv unresolved: Map<u32, bool>
+}
+
+pub fn Exporter.new() -> Exporter {
+    Exporter {
+        initialized: false,
+        uid: .None,
+        trailblazer: .None,
+        funds: Funds {},
+        materials: std.BTreeMap.new(),
+        light_cones: std.BTreeMap.new(),
+        relics: std.BTreeMap.new(),
+        characters: std.BTreeMap.new(),
+        banners: Map.new(),
+        recon_relics: [],
+        base_avatars: Map.new(),
+        unresolved: Map.new(),
+    }
+}
+
+/// Everything the export needs has arrived.
+pub fn Exporter.is_initialized(e: Exporter) -> bool { e.initialized }
+
+priv fn Exporter.is_complete(e: Exporter) -> bool {
+    e.trailblazer is .Some(_) && e.uid is .Some(_) && !e.relics.is_empty() && !e.light_cones.is_empty()
+        // At least one character has its level
+        && e.characters.len() > e.unresolved.len()
+}
+
+pub fn Exporter.is_empty(e: Exporter) -> bool {
+    e.trailblazer is .None && e.uid is .None && e.relics.is_empty() && e.light_cones.is_empty()
+        && e.characters.is_empty()
+}
+
+/// Reads a command and returns what it learned from it. Once it has everything for the export, the
+/// last is the whole export. `wall` is the time now, in Unix nanoseconds.
+pub fn Exporter.read(mut e: Exporter, db: Database, command: Command, wall: i64) -> Vec<Event> needs { std.Log } {
+    let events: Vec<Event> = []
+    let failed = false
+    e.apply(db, command, wall, mut events) catch { proto.Error { .. } => { failed = true } }
+    if failed {
+        std.Log.warn("could not parse command", [.Uint("id", command.id.to_u64())])
+    }
+    if !e.initialized && e.is_complete() {
+        e.initialized = true
+        std.Log.info("finished initialization")
+        let j = Json.new(false)
+        if e.write(mut j) { events.push(.Initialized(j.out.into_vec())) }
+    }
+    events
+}
+
+priv fn Exporter.apply(mut e: Exporter, db: Database, command: Command, wall: i64, mut events: Vec<Event>)
+    needs { std.Log } fails { proto.Error }
+{
+    match command.id {
+        rqa.wire.PLAYER_GET_TOKEN_SC_RSP => {
+            std.Log.info("detected new login attempt, resetting state")
+            e = Exporter.new()
+            e.uid = .Some(rqa.wire.PlayerGetTokenScRsp.decode(command.data)?.uid)
+            events.push(.LoggedIn)
+        },
+        rqa.wire.PLAYER_LOGIN_SC_RSP => {
+            e.set_funds(rqa.wire.PlayerLoginScRsp.decode(command.data)?.basic_info)
+        },
+        rqa.wire.GET_BAG_SC_RSP => {
+            let bag = rqa.wire.GetBagScRsp.decode(command.data)?
+            let _ = e.take_items(db, bag.relic_list, bag.equipment_list, bag.material_list)
+            std.Log.info("found items", [
+                .Uint("relics", e.relics.len()), .Uint("light_cones", e.light_cones.len()),
+                .Uint("materials", e.materials.len()),
+            ])
+        },
+        rqa.wire.GET_AVATAR_DATA_SC_RSP => {
+            let all = rqa.wire.GetAvatarDataScRsp.decode(command.data)?
+            let _ = e.take_characters(db, all.avatar_list, all.avatar_path_data_info_list)
+            std.Log.info("found characters", [.Uint("num", e.characters.len())])
+        },
+        rqa.wire.PLAYER_SYNC_SC_NOTIFY => e.sync(db, rqa.wire.PlayerSyncScNotify.decode(command.data)?, mut events),
+        rqa.wire.SET_AVATAR_ENHANCED_ID_SC_RSP => {
+            let set = rqa.wire.SetAvatarEnhancedIdScRsp.decode(command.data)?
+            match e.characters.remove(set.growth_avatar_id) {
+                .Some(c) => {
+                    c.ability_version = set.skilltree_version
+                    events.push(.CharactersChanged([c.clone()]))
+                    e.characters.insert(set.growth_avatar_id, move c)
+                },
+                .None => std.Log.warn("character not found when setting enhanced id, skipping", [
+                    .Uint("avatar_id", set.growth_avatar_id.to_u64()),
+                ]),
+            }
+        },
+        // Lists every relic the event has given so far
+        rqa.wire.GET_RELIC_BOX_DATA_SC_RSP => {
+            let given = rqa.wire.GetRelicBoxDataScRsp.decode(command.data)?
+            for id in given.relic_id_list { events.push(.RelicBox(.Add(id))) }
+            e.recon_relics = given.relic_id_list.clone()
+        },
+        rqa.wire.OPEN_RELIC_BOX_SC_RSP => {
+            // Without an id there's a relic to choose first
+            let opened = rqa.wire.OpenRelicBoxScRsp.decode(command.data)?
+            if opened.relic_id != 0 {
+                e.recon_relics.push(opened.relic_id)
+                events.push(.RelicBox(.Add(opened.relic_id)))
+            } else if db.box_relic(opened.box_relic) is .Some(r) {
+                events.push(.RelicBox(.Open(r.clone())))
+            } else {
+                std.Log.warn("could not read the relic a box offers")
+            }
+        },
+        rqa.wire.CONFIRM_RELIC_BOX_SC_RSP => events.push(.RelicBox(.Confirmed)),
+        rqa.wire.GET_GACHA_INFO_SC_RSP => {
+            let info = rqa.wire.GetGachaInfoScRsp.decode(command.data)?
+            let banners: Vec<Banner> = [Banner.read(b) for b in info.gacha_info_list]
+            for b in banners { e.banners.insert(b.gacha_id, BannerInfo { rate_up: b.rate_up.clone(), kind: b.kind(db) }) }
+            events.push(.Banners(move banners))
+        },
+        rqa.wire.DO_GACHA_SC_RSP => {
+            let done = rqa.wire.DoGachaScRsp.decode(command.data)?
+            if e.pull(db, done, wall) is .Some(p) { events.push(.Pulled(p.clone())) }
+        },
+        // The game asks for others too, for its surveys at login for one
+        rqa.wire.GET_AUTHKEY_SC_RSP => {
+            let key = rqa.wire.GetAuthkeyScRsp.decode(command.data)?
+            if key.retcode == 0 && key.auth_appid == WARP_HISTORY_APP && !key.authkey.is_empty() {
+                events.push(.WarpAuthkey(key.authkey.clone()))
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn Exporter.set_funds(mut e: Exporter, info: rqa.wire.PlayerBasicInfo) {
+    e.funds = Funds { stellar_jade: info.stellar_jade_count, oneiric_shards: info.oneric_shard_count }
+}
+
+/// A pull, with what's known of its banner and items. A refused request pulled nothing.
+priv fn Exporter.pull(e: Exporter, db: Database, g: rqa.wire.DoGachaScRsp, wall: i64) -> Option<Pull> needs { std.Log } {
+    if g.retcode != 0 || g.gacha_item_list.is_empty() { return .None }
+    let banner = e.banners.get_cloned(g.gacha_id)
+    if banner is .None {
+        std.Log.warn("gacha info not found, the optimizer won't get this pull's pity", [
+            .Uint("gacha_id", g.gacha_id.to_u64()),
+        ])
+    }
+    let items: Vec<PulledItem> = []
+    for i in g.gacha_item_list {
+        let item = i.gacha_item.item_id
+        let rarity = db.warp_item_rarity(item)
+        if rarity is .None {
+            std.Log.warn("pulled an item of unknown rarity, the optimizer won't get this pull's pity", [
+                .Uint("item_id", item.to_u64()),
+            ])
+        }
+        items.push(PulledItem { item, rarity })
+    }
+    // The response has the counter of the account's next request, one more than this one's
+    let request_no: Option<u32> = if g.next_gacha_random == 0 { .None } else { .Some(g.next_gacha_random - 1) }
+    .Some(Pull { gacha_id: g.gacha_id, request_no, captured_at: wall, banner, items })
+}
+
+struct Items { relics: Vec<Relic>, light_cones: Vec<LightCone>, materials: Vec<Material> }
+
+/// Keeps the items and returns the ones it knows.
+priv fn Exporter.take_items(
+    mut e: Exporter, db: Database,
+    relics: [rqa.wire.Relic], light_cones: [rqa.wire.Equipment], materials: [rqa.wire.Material],
+) -> Items needs { std.Log } {
+    let taken = Items { relics: [], light_cones: [], materials: [] }
+    for r in relics {
+        if db.relic(r) is .Some(relic) {
+            taken.relics.push(relic.clone())
+            e.relics.insert(relic.uid, move relic)
+        }
+    }
+    for l in light_cones {
+        if db.light_cone(l) is .Some(cone) {
+            taken.light_cones.push(cone.clone())
+            e.light_cones.insert(cone.uid, move cone)
+        }
+    }
+    for m in materials {
+        if db.material(m) is .Some(material) {
+            taken.materials.push(material.clone())
+            e.materials.insert(material.id, move material)
+        }
+    }
+    taken
+}
+
+/// Keeps the characters and returns the ones whose level is known.
+fn Exporter.take_characters(
+    mut e: Exporter, db: Database, avatars: [rqa.wire.Avatar], characters: [rqa.wire.AvatarPathData],
+) -> Vec<Character> needs { std.Log } {
+    let taken: Vec<Character> = []
+    for a in avatars { e.base_avatars.insert(a.base_avatar_id, a) }
+    if !avatars.is_empty() {
+        for id in e.unresolved.keys() { e.resolve(db, id) }
+    }
+    for a in characters {
+        let .Some(character) = db.character(a) else {
+            std.Log.warn("character config not found, skipping", [.Uint("avatar_id", a.avatar_id.to_u64())])
+            continue
+        }
+        let id = character.id
+        if is_trailblazer(id) {
+            // Each path has one of either gender: Stelle on even ids, Caelus on odd ones
+            e.trailblazer = .Some(if id % 2 == 0 { "Stelle" } else { "Caelus" })
+        }
+        e.characters.insert(id, move character)
+        e.unresolved.insert(id, true)
+        e.resolve(db, id)
+        if e.unresolved.contains(id) { continue }
+        if e.characters.get_cloned(id) is .Some(c) { taken.push(c.clone()) }
+    }
+    taken
+}
+
+/// Fills in a character's level and ascension, once the avatar they're kept under is known.
+priv fn Exporter.resolve(mut e: Exporter, db: Database, id: u32) {
+    let .Some(base) = e.base_avatars.get_view(db.base_avatar(id)) else { return }
+    let .Some(c) = e.characters.remove(id) else { return }
+    c.level = base.level
+    c.ascension = base.promotion
+    e.characters.insert(id, move c)
+    let _ = e.unresolved.remove(id)
+}
+
+fn Exporter.sync(mut e: Exporter, db: Database, s: rqa.wire.PlayerSyncScNotify, mut events: Vec<Event>) needs { std.Log } {
+    let Items { relics, light_cones, materials } = e.take_items(db, s.relic_list, s.equipment_list, s.material_list)
+    if !relics.is_empty() { events.push(.RelicsChanged(move relics)) }
+    if !light_cones.is_empty() { events.push(.LightConesChanged(move light_cones)) }
+    if !materials.is_empty() { events.push(.MaterialsChanged(move materials)) }
+    if s.basic_info is .Some(info) {
+        e.set_funds(info)
+        events.push(.FundsChanged(e.funds))
+    }
+    for uid in s.del_relic_list {
+        if e.relics.remove(uid) is .None {
+            std.Log.warn("deleted relic not found", [.Uint("uid", uid.to_u64())])
+        }
+    }
+    if !s.del_relic_list.is_empty() { events.push(.RelicsDeleted(s.del_relic_list.clone())) }
+    for uid in s.del_equipment_list {
+        if e.light_cones.remove(uid) is .None {
+            std.Log.warn("deleted light cone not found", [.Uint("uid", uid.to_u64())])
+        }
+    }
+    if !s.del_equipment_list.is_empty() { events.push(.LightConesDeleted(s.del_equipment_list.clone())) }
+    let characters = e.take_characters(db, s.avatar_sync.avatar_list, s.avatar_sync.avatar_path_data_info_list)
+    if !characters.is_empty() { events.push(.CharactersChanged(move characters)) }
+}
+
+pub fn Exporter.trailblazer(e: Exporter) -> Option<str> { e.trailblazer.clone() }
+pub fn Exporter.funds(e: Exporter) -> Funds { e.funds }
+pub fn Exporter.relic_count(e: Exporter) -> u64 { e.relics.len() }
+pub fn Exporter.light_cone_count(e: Exporter) -> u64 { e.light_cones.len() }
+pub fn Exporter.character_count(e: Exporter) -> u64 { e.characters.len() }
+/// How many of an item the account has.
+pub fn Exporter.count_of(e: Exporter, item: u32) -> u32 { if e.materials.get_view(item) is .Some(m) { m.count } else { 0 } }
+/// Each character's eidolon, by its id.
+pub fn Exporter.eidolons(e: Exporter) -> Map<u32, u32> {
+    let out: Map<u32, u32> = Map.new()
+    e.characters.for_each { id, c => out.insert(id, c.eidolon) }
+    out
+}
+/// The best superimposition the account has of each light cone, by the cone's id.
+pub fn Exporter.superimpositions(e: Exporter) -> Map<u32, u32> {
+    let out: Map<u32, u32> = Map.new()
+    let cones = e.light_cones.entries_cloned()
+    for (_, c) in cones { out.insert(c.id, std.num.max(out.get_cloned(c.id) ?? 0, c.superimposition)) }
+    out
+}
+pub fn Exporter.material_count(e: Exporter) -> u64 { e.materials.len() }

@@ -1,0 +1,223 @@
+/// Gives live pulls their ids, once the game's history has them.
+///
+/// The capture sees a request's banner, items and when it happened. The history has the same, with ids.
+/// A live request is the history request on the same banner, with the same items, at about the same
+/// time. Identical requests (single pulls of the same 3 star, minutes apart) are told apart by order:
+/// both sides are in the order they were made, so they are matched in order, and by how close their
+/// times are, so a request the capture missed doesn't shift the rest.
+namespace rqa.warps
+
+/// How far apart the capture's clock and the server's may be, in seconds.
+pub const TOLERANCE: i64 = 15 * 60
+
+/// The most pulls one request makes.
+priv const MAX_REQUEST: u64 = 10
+
+/// Splits pulls that have ids into the requests that made them, as indices into `pulls`, oldest first.
+///
+/// One request's pulls have consecutive ids, but so can two requests' when nobody else on the server
+/// pulled in between. A request's pulls also share a second (give or take one, a ten-pull can straddle
+/// one) and a banner, and there are at most ten of them. Two requests can't meet all of that, since a
+/// pull takes longer than a second.
+pub fn group_requests(pulls: [Pull]) -> Vec<Vec<u64>> {
+    let order: Vec<u64> = [i for i in 0..pulls.len() if pulls[i].id is .Some(_)]
+    order.sort_by({ a, b => (pulls[a].id ?? 0).cmp(pulls[b].id ?? 0) })
+    let groups: Vec<Vec<u64>> = []
+    for i in order {
+        let joins = false
+        if groups.len() > 0 {
+            let group = groups[groups.len() - 1]
+            let last = pulls[group[group.len() - 1]]
+            joins = group.len() < MAX_REQUEST
+                && last.gacha_id == pulls[i].gacha_id
+                && (pulls[i].id ?? 0) - (last.id ?? 0) == ID_STEP
+                && (pulls[i].time - last.time).abs() <= 1
+        }
+        if joins { groups[groups.len() - 1].push(i) } else { groups.push([i]) }
+    }
+    groups
+}
+
+/// A live pull still waiting for its id, as the store keeps it.
+@derive(Copy, Eq, Show)
+pub struct LiveRow {
+    pub rowid: i64
+    pub gacha_id: u32
+    pub item_id: u32
+    pub time: i64
+    pub request_no: Option<u32>
+}
+
+/// What tells live requests apart: the request counter, or without one, the banner and second. Two
+/// requests can't share a second, the warp animation alone takes longer.
+@derive(Copy, Eq, Hash, Show)
+pub enum LiveKey { Counter(u32), Seen { gacha_id: u32, time: i64 } }
+
+pub fn LiveKey.new(gacha_id: u32, time: i64, request_no: Option<u32>) -> LiveKey {
+    match request_no {
+        .Some(n) => .Counter(n),
+        .None => .Seen { gacha_id, time },
+    }
+}
+
+/// Gathers live pulls into the requests that made them, as indices into the pulls' order, each request
+/// where its first pull comes.
+pub fn group_live(keys: [LiveKey]) -> Vec<Vec<u64>> {
+    let groups: Vec<Vec<u64>> = []
+    let at: Map<LiveKey, u64> = Map.new()
+    for i in 0..keys.len() {
+        match at.get_cloned(keys[i]) {
+            .Some(group) => groups[group].push(i),
+            .None => {
+                at.insert(keys[i], groups.len())
+                groups.push([i])
+            },
+        }
+    }
+    groups
+}
+
+/// Which `history` pulls the `live` ones are, as (live, history) indices. `live` is in the order the
+/// requests were made, by request counter.
+pub fn confirm(live: [LiveRow], history: [Pull]) -> Vec<(u64, u64)> {
+    let pairs: Vec<(u64, u64)> = []
+    let .Some((from, to)) = reach(live) else { return pairs }
+    let keys: Vec<LiveKey> = [LiveKey.new(row.gacha_id, row.time, row.request_no) for row in live]
+    let live_groups = group_live(keys)
+    let live_requests: Vec<Request> = []
+    for group in live_groups {
+        let first = live[group[0]]
+        live_requests.push(Request.new(first.gacha_id, [live[i].item_id for i in group], first.time))
+    }
+
+    // Matching weighs every live request against every history one, so the history is cut to what can be
+    // any of them
+    let history_groups: Vec<Vec<u64>> = []
+    let history_requests: Vec<Request> = []
+    for group in group_requests(history) {
+        let first = history[group[0]]
+        if first.time < from || first.time > to { continue }
+        history_requests.push(Request.new(first.gacha_id, [history[i].item_id for i in group], first.time))
+        history_groups.push(group.clone())
+    }
+
+    for (l, h) in match_requests(live_requests, history_requests) {
+        let rows: Vec<u64> = live_groups[l].clone()
+        // The history's order within the request is the real one, the items are the same
+        for i in history_groups[h] {
+            for at in 0..rows.len() {
+                if live[rows[at]].item_id == history[i].item_id {
+                    pairs.push((rows[at], i))
+                    let _ = rows.try_remove(at)
+                    break
+                }
+            }
+        }
+    }
+    pairs
+}
+
+/// When history requests that can match the live pulls were made: a match is within [[TOLERANCE]] of the
+/// clock skew, which is itself at most that. `.None` without live pulls.
+fn reach(live: [LiveRow]) -> Option<(i64, i64)> {
+    if live.is_empty() { return .None }
+    let oldest = live[0].time
+    let newest = oldest
+    for row in live {
+        oldest = std.num.min(oldest, row.time)
+        newest = std.num.max(newest, row.time)
+    }
+    .Some((oldest - 2 * TOLERANCE, newest + 2 * TOLERANCE))
+}
+
+/// A request to match: what it pulled, and when.
+@derive(Eq, Show)
+pub struct Request {
+    pub gacha_id: u32
+    /// What it pulled, sorted, since the order within a request is the history's to give
+    pub items: Vec<u32>
+    pub time: i64
+}
+
+pub fn Request.new(gacha_id: u32, move items: Vec<u32>, time: i64) -> Request {
+    items.sort()
+    Request { gacha_id, items, time }
+}
+
+fn Request.is_like(a: Request, b: Request) -> bool { a.gacha_id == b.gacha_id && a.items == b.items }
+
+/// Pairs live requests with history requests, as (live, history) indices.
+///
+/// Both lists are in the order the requests were made: live ones by their request counter, history ones
+/// by id. Every pair matches on banner and items, pairs keep both lists' order, and of the ways to pair
+/// as many as possible, the one whose times agree best wins.
+pub fn match_requests(live: [Request], history: [Request]) -> Vec<(u64, u64)> {
+    let skew = clock_skew(live, history)
+    let n = live.len()
+    let m = history.len()
+    // The most pairs, and their least total time difference, among live[i..] and history[j..], in rows
+    // of history
+    let width = m + 1
+    let best: Vec<(u64, i64)> = Vec.filled((n + 1) * width, (0u64, 0i64))
+    let i = n
+    while i > 0 {
+        i -= 1
+        let j = m
+        while j > 0 {
+            j -= 1
+            let choice = best[(i + 1) * width + j]
+            if is_better(best[i * width + j + 1], choice) { choice = best[i * width + j + 1] }
+            if cost(live[i], history[j], skew) is .Some(c) {
+                let rest = best[(i + 1) * width + j + 1]
+                let paired = (rest.0 + 1, rest.1 + c)
+                if is_better(paired, choice) { choice = paired }
+            }
+            best[i * width + j] = choice
+        }
+    }
+
+    let pairs: Vec<(u64, u64)> = []
+    let j: u64 = 0
+    i = 0
+    while i < n && j < m {
+        if cost(live[i], history[j], skew) is .Some(c) {
+            let rest = best[(i + 1) * width + j + 1]
+            if best[i * width + j] == (rest.0 + 1, rest.1 + c) {
+                pairs.push((i, j))
+                i += 1
+                j += 1
+                continue
+            }
+        }
+        if best[i * width + j] == best[(i + 1) * width + j] { i += 1 } else { j += 1 }
+    }
+    pairs
+}
+
+priv fn is_better(a: (u64, i64), b: (u64, i64)) -> bool { a.0 > b.0 || (a.0 == b.0 && a.1 < b.1) }
+
+/// How far the times of two requests that can be each other disagree.
+priv fn cost(l: Request, h: Request, skew: i64) -> Option<i64> {
+    if !l.is_like(h) { return .None }
+    let off = (h.time - l.time - skew).abs()
+    if off <= TOLERANCE { .Some(off) } else { .None }
+}
+
+/// How many seconds the server's clock is ahead of the capture's, from the requests that can only be
+/// each other.
+priv fn clock_skew(live: [Request], history: [Request]) -> i64 {
+    let offsets: Vec<i64> = []
+    for l in live {
+        let found: Vec<u64> = [j for j in 0..history.len() if can_be(l, history[j])]
+        if found.len() != 1 { continue }
+        let h = history[found[0]]
+        let rivals: u64 = 0
+        for other in live { if can_be(other, h) { rivals += 1 } }
+        if rivals == 1 { offsets.push(h.time - l.time) }
+    }
+    if offsets.is_empty() { return 0 }
+    offsets.sort()
+    offsets[offsets.len() / 2]
+}
+
+priv fn can_be(l: Request, h: Request) -> bool { l.is_like(h) && (h.time - l.time).abs() <= TOLERANCE }

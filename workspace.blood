@@ -1,0 +1,6 @@
+Workspace {
+    members: [
+        ".", "tools/dev", "tools/dump", "tools/jxl",
+        "spectrin/bus", "spectrin/cocoa", "spectrin/com", "spectrin/core", "spectrin/coretext", "spectrin/d3d12", "spectrin/drive", "spectrin/dwrite", "spectrin/freetype", "spectrin/metal", "spectrin/run", "spectrin/tools/sp", "spectrin/vulkan", "spectrin/wayland", "spectrin/win",
+    ]
+}

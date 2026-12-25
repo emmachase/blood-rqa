@@ -1,0 +1,138 @@
+/// JPEG XL, which the warp art is stored as. It reads what libjxl's `cjxl` writes for a still
+/// picture: lossy and lossless, with alpha, patches and the smoothing filters. What that never
+/// has (animation, JPEG transcodes, embedded color profiles) is refused.
+///
+/// Ported from jxl-oxide, whose names it keeps where the format has one.
+namespace rqa.jxl
+
+@derive(Eq, Show)
+pub enum JxlError {
+    /// The file ends early
+    Truncated,
+    /// It breaks the format's rules
+    Broken(str),
+    /// It uses a part of the format this doesn't read
+    Unsupported(str),
+}
+
+pub fn JxlError.text(e: JxlError) -> str {
+    match e {
+        .Truncated => "the image is cut off",
+        .Broken(what) => "the image is damaged ($what)",
+        .Unsupported(what) => "the image uses $what, which isn't supported",
+    }
+}
+
+/// Zeros after the end, so a read never has to look where the data ends
+priv const SPARE: u64 = 16
+
+/// Reads bits, the lowest of each byte first. Past the end they're all 0: `check` tells, and has
+/// to be asked before what was read counts.
+pub struct Bits {
+    priv data: Vec<u8>
+    /// Where the data really ends
+    priv len: u64
+    priv at: u64 = 0
+    priv buf: u64 = 0
+    priv have: u64 = 0
+}
+
+pub fn Bits.of(data: [u8]) -> Bits {
+    let all = Vec.with_capacity<u8>(data.len() + SPARE)
+    all.push_bytes(data)
+    for _ in 0..SPARE { all.push(0) }
+    Bits { data: move all, len: data.len() }
+}
+
+/// Makes at least 56 bits ready to `peek`.
+@inline @overflow(wrap)
+pub fn Bits.fill(mut b: Bits) {
+    if b.at + 8 <= b.data.len() {
+        b.buf = b.buf | (std.bytes.load_u64_le(b.data, b.at) << b.have)
+    }
+    b.at += (63 - b.have) >> 3
+    b.have = b.have | 56
+}
+
+/// The next `n` bits of those that are ready, up to 32.
+@inline @overflow(wrap)
+pub fn Bits.peek(b: Bits, n: u64) -> u64 { b.buf & ((1u64 << n) - 1) }
+
+@inline @overflow(wrap)
+pub fn Bits.skip(mut b: Bits, n: u64) {
+    b.buf = b.buf >> n
+    b.have -= n
+}
+
+/// Up to 32 bits.
+@inline
+pub fn Bits.read(mut b: Bits, n: u64) -> u32 {
+    b.fill()
+    let v = b.peek(n)
+    b.skip(n)
+    v.to_u32()
+}
+
+@inline
+pub fn Bits.flag(mut b: Bits) -> bool { b.read(1) != 0 }
+
+/// How many bits have been read.
+pub fn Bits.used(b: Bits) -> u64 { b.at * 8 - b.have }
+
+pub fn Bits.check(b: Bits) fails { JxlError } {
+    if b.used() > b.len * 8 { fail .Truncated }
+}
+
+/// Skips to the next whole byte.
+pub fn Bits.align(mut b: Bits) fails { JxlError } {
+    let over = b.used() % 8
+    if over != 0 && b.read(8 - over) != 0 { fail .Broken("padding") }
+}
+
+/// One of the four ways a number can be written: `base` plus this many bits.
+@derive(Copy)
+pub struct Way { base: u32, bits: u64 = 0 }
+
+pub fn Bits.pick(mut b: Bits, ways: [Way; 4]) -> u32 {
+    let w = ways[b.read(2).to_u64()]
+    w.base + b.read(w.bits)
+}
+
+/// A number up to 64 bits, short when it's small.
+pub fn Bits.long(mut b: Bits) -> u64 {
+    match b.read(2) {
+        0 => 0,
+        1 => b.read(4).to_u64() + 1,
+        2 => b.read(8).to_u64() + 17,
+        _ => {
+            let v = b.read(12).to_u64()
+            let shift: u64 = 12
+            while b.flag() {
+                if shift == 60 {
+                    v = v | (b.read(4).to_u64() << 60)
+                    break
+                }
+                v = v | (b.read(8).to_u64() << shift)
+                shift += 8
+            }
+            v
+        }
+    }
+}
+
+/// A 16-bit float.
+pub fn Bits.half(mut b: Bits) -> f32 fails { JxlError } {
+    let v = b.read(16)
+    if (v >> 10) & 31 == 31 { fail .Broken("a number") }
+    std.f16.from_bits(v.to_u16()).to_f32()
+}
+
+/// Numbers are stored with their sign in the lowest bit.
+@inline @overflow(wrap)
+pub fn signed(v: u32) -> i32 { (v >> 1).to_i32() ^ (0i32 - (v & 1).to_i32()) }
+
+/// How many bits it takes to tell `n` things apart.
+pub fn bits_for(n: u64) -> u64 {
+    if n <= 1 { return 0 }
+    64 - std.u64.leading_zeros(n - 1)
+}

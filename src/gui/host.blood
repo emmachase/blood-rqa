@@ -1,0 +1,635 @@
+/// Runs the window, and everything that feeds it: the capture, the live sync server, the warp database, the files
+/// and the updates. Each has a thread of its own, and tells the window's what happened. The window's thread
+/// never waits for them.
+namespace rqa.gui
+
+/// What the window starts from.
+pub struct Start {
+    /// Where packets are captured from
+    pub taps: Vec<rqa.Tap>
+    pub folders: rqa.Folders
+    /// Updates were turned off
+    pub no_update: bool
+    /// For looking for updates
+    pub token: Option<str>
+    /// Where the warp screen's art comes from, when it isn't its usual place
+    pub art: Option<str>
+    /// Administrator rights can be asked for: the app doesn't have them, and wasn't just started to get them
+    pub can_ask_for_admin: bool
+    /// For working on the window: it shows one of the [[SCENES]], and nothing is captured, served or saved
+    pub scene: Option<str>
+}
+
+priv const TITLE_TEXT: str = "Reliquary Archiver"
+priv const USUAL: (f32, f32) = (540.0, 828.0)
+priv const LEAST: (f32, f32) = (420.0, 648.0)
+/// How many threads do what's asked of [[Desk.chores]]: a download doesn't hold up saving a file
+priv const HANDS: u64 = 4
+/// Packets waiting to be read
+priv const MOST_REPORTS: u64 = 4096
+/// Settings are written at most this often, as dragging a slider changes them all the time
+priv const SAVE_EVERY: u64 = 500_000_000
+/// How often the open logs are looked at for more, in seconds
+priv const LOGS_EVERY: f64 = 0.2
+/// How often what says how long ago something was is drawn again, in seconds
+priv const TIMES_EVERY: f64 = 15.0
+/// What the tray's icon and the file dialogs answer to
+priv const TRAY: str = "tray"
+priv const DIALOG: str = "file"
+
+/// What the other threads tell the window's.
+enum News {
+    Traffic
+    CaptureFailed(str)
+    Session(rqa.SessionEvent)
+    LoggedIn(u32)
+    Holds { uid: u32, inventory: Inventory, roster: Roster }
+    Server(rqa.ServerReport)
+    Warps(rqa.warps.WarpUpdate)
+    Checked(Option<rqa.Release>)
+    CheckFailed(str)
+    Updated
+    UpdateFailed(str)
+    CaptureRead(Option<Vec<u8>>)
+    CantRead(str)
+    Saved { title: str, path: str }
+    NotSaved { title: str, why: str }
+    Art(ArtNews)
+    Background(Prepared)
+    NoBackground { path: str, why: str }
+}
+
+/// Work that would hold the window up.
+enum Chore {
+    Check
+    Install { release: rqa.Release, exe: str }
+    ReadCapture(str)
+    SaveExport { uid: u32, path: str }
+    Write { title: str, failed: str, data: Vec<u8>, path: str }
+    LoadBackground(str)
+    PruneCache
+}
+
+/// What the threads share.
+struct Desk {
+    /// What's told, which [[relay]] passes on to the window
+    told: std.sync.Channel<News>
+    chores: std.sync.Channel<Chore>
+    art: ArtDesk
+    session: std.sync.Mutex<rqa.Session>
+    server: rqa.Server
+    warps: rqa.warps.WarpService
+    stopping: std.sync.Atomic<bool>
+}
+
+fn Desk.tell(d: Desk, move news: News) { let _ = d.told.try_send(move news) }
+
+/// Passes what's told on to the window, and wakes it. The other threads can tell without being able to wake a window.
+fn relay(d: Desk, waker: sp.Waker, to: std.sync.Sink<News>) needs { sp.Waking } { while (try d.told.recv()) is .Ok(news) { if !waker.send(to, move news) { return } } }
+
+fn Desk.ask(d: Desk, move chore: Chore) { let _ = d.chores.try_send(move chore) }
+
+/// Opens the window and runs until the app quits. Returns the program's exit code.
+pub fn run_window(start: Start, buffer: rqa.LogBuffer) -> u8
+    needs {
+        sp.Native, sp.Asking, rqa.Registry, rqa.Library, rqa.Kernel, rqa.PktMonApi, rqa.Tracing, rqa.Shell, rqa.Wpcap, http.Client, std.Log, std.Unsafe,
+        std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks,
+    }
+{
+    let (settings, file) = SettingsFile.load(if start.scene is .Some(_) { Option<str>.None } else { start.folders.config.clone() })
+    if start.scene is .None {
+        // The registry has the last word, as the program may have moved since. The first change saves it
+        settings.run_on_start = rqa.starts_on_login()
+        // Before anything is on screen or the live sync port is open. If the user says no the app goes on without
+        if settings.start_as_admin && start.can_ask_for_admin {
+            let asked = try rqa.restart_as_admin()
+            match asked {
+                .Ok(_) => return 0
+                .Err(e) => std.Log.warn("going on without administrator rights", [.Str("why", e.text)])
+            }
+        }
+    }
+    let windows = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+    let profile = std.sys.Env.var("USERPROFILE") ?? ""
+    let reports: std.sync.Channel<rqa.TapReport> = std.sync.Channel.new(MOST_REPORTS)
+    let desk = Desk {
+        told: std.sync.Channel.unbounded(), chores: std.sync.Channel.unbounded(), art: ArtDesk.new(std.os.cpu_count()), session: std.sync.Mutex.new(rqa.Session.new(std.sys.Clock.now()))
+        server: rqa.Server.new(), warps: rqa.warps.WarpService.new(), stopping: std.sync.Atomic.new(false)
+    }
+    let inbox: sp.Inbox<News> = sp.Inbox.new()
+    let to = inbox.sink()
+    let win = open_window(settings)
+    let waker = win.waker()
+    let staged = start.scene is .Some(_)
+    scope {
+        let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        running.push_linear(fork { relay(desk, waker, to) })
+        if !staged {
+            running.push_linear(fork { serve(desk) })
+            running.push_linear(fork { provide { std.Unsafe } { desk.warps.run(start.folders.warps(), profile, { move u => desk.tell(.Warps(move u)) }) } })
+        }
+        for i in 0..start.taps.len() {
+            running.push_linear(fork {
+                let sink = reports.sink()
+                provide { std.Unsafe } { start.taps[i].run(i, windows, sink, desk.stopping) }
+                std.sync.Sink.release(move sink)
+            })
+        }
+        running.push_linear(fork { read_reports(start.taps, reports, desk) })
+        for _ in 0..HANDS { running.push_linear(fork { provide { std.Unsafe } { do_chores(desk, start) } }) }
+        for _ in 0..ART_HANDS {
+            running.push_linear(fork { desk.art.run(ArtPlace.of(start.art, start.folders.cache), || { !desk.stopping.load(.Acquire) }, { move news => desk.tell(.Art(move news)) }) })
+        }
+        run_loop(mut win, start, move settings, move file, desk, inbox, buffer)
+
+        // What the capture saw last, a pull or an authkey and the sync it starts, is kept before exiting
+        let _ = desk.warps.send(.Stop)
+        desk.stopping.store(true, .Release)
+        desk.server.send(.Stop)
+        std.sync.Channel.close(desk.told)
+        std.sync.Channel.close(desk.chores)
+        desk.art.close()
+        std.sync.Channel.close(reports)
+        Vec.drain_with(move running) { move t => t.join_ok() }
+    }
+    to.release()
+    inbox.close()
+    let Desk { told, chores, art, session, server, warps, .. } = move desk
+    std.sync.Channel.release(move told)
+    std.sync.Channel.release(move chores)
+    art.release()
+    std.sync.Channel.release(move reports)
+    let _ = std.sync.Mutex.into_inner(move session)
+    server.release()
+    warps.release()
+    0
+}
+
+/// The window where it was last time, not seen before it's drawn.
+fn open_window(settings: Settings) -> sp.Window needs { sp.Native, std.Unsafe } {
+    let place: Option<sp.Placement> = if settings.window is .Some(at) {
+        .Some(sp.Placement { x: at.x, y: at.y, w: at.w.to_i32() + EDGES.0.to_i32(), h: at.h.to_i32() + EDGES.1.to_i32(), maximized: at.maximized })
+    } else { .None }
+    let hidden = settings.start_minimized && settings.close_to_tray
+    let win = sp.open(title: TITLE_TEXT, w: USUAL.0, h: USUAL.1, min_w: LEAST.0, min_h: LEAST.1, own_bar: true, dark: forced(settings.theme), hidden: hidden, placement: place)
+    win.set_icon(icons())
+    // One family with a face for each weight
+    for face in [rqa.assets.REGULAR, rqa.assets.MEDIUM, rqa.assets.SEMIBOLD] {
+        if (try std.enc.base64_decode_vec(std.bytes.of_str(face), .Standard)) is .Ok(bytes) {
+            let names = sp.Fonts.add(bytes)
+            if !names.is_empty() { win.ui.font = names[0].clone() }
+        }
+    }
+    win
+}
+
+/// How much larger than its inside the window is, with the borders it's resized by, on a display at 100%
+priv const EDGES: (f32, f32) = (16.0, 8.0)
+
+/// Whether the window is dark, when the settings say so.
+priv fn forced(mode: ThemeMode) -> Option<bool> { match mode { .System => .None, .Dark => .Some(true), .Light => .Some(false) } }
+
+/// The app's icon at 16, 32 and 48 pixels, from the .ico file.
+fn icons() -> Vec<sp.TrayIcon> {
+    let out: Vec<sp.TrayIcon> = []
+    let .Ok(ico) = (try std.enc.base64_decode_vec(std.bytes.of_str(rqa.assets.ICON), .Standard)) else { return out }
+    for i in 0..ico[4].to_u64() {
+        // Each has 16 bytes that say where it is; those that are bitmaps have rows of BGRA after 40 bytes, the last first
+        let entry = 6 + i * 16
+        let side = ico[entry].to_u64()
+        let from: u64 = 0
+        for b in 0..4u64 { from = from | (ico[entry + 12 + b].to_u64() << (b * 8)) }
+        if side == 0 || from + 40 + side * side * 4 > ico.len() || ico[from] != 40 { continue }
+        let rgba: Vec<u8> = []
+        for y in 0..side {
+            for x in 0..side {
+                let p = from + 40 + ((side - 1 - y) * side + x) * 4
+                rgba.push(ico[p + 2])
+                rgba.push(ico[p + 1])
+                rgba.push(ico[p])
+                rgba.push(ico[p + 3])
+            }
+        }
+        out.push(sp.TrayIcon { w: side.to_u32(), h: side.to_u32(), rgba: move rgba })
+    }
+    out
+}
+
+test "the icon has the sizes windows ask for" {
+    let sizes: Vec<u32> = [i.w for i in icons()]
+    assert(sizes == [16, 32, 48])
+}
+
+fn whole_state(desk: Desk, uid: u32) -> Option<Vec<u8>> needs { std.Log } { desk.session.with { s => s.accounts.whole_state(uid) } }
+
+/// Serves live sync for as long as the app runs.
+fn serve(desk: Desk) needs { std.Log, std.sys.Net, std.sys.Poll } {
+    desk.server.run(
+        { uid => whole_state(desk, uid) },
+        { move r => desk.tell(.Server(move r)) },
+    ) catch { e => desk.tell(.Server(.Failed(.Other(e.kind.message())))) }
+}
+
+/// Reads what the taps deliver, and hands what it learns about accounts to the warp database and live sync.
+fn read_reports(taps: [rqa.Tap], reports: std.sync.Channel<rqa.TapReport>, desk: Desk) needs { std.Log, std.sys.Clock } {
+    if taps.is_empty() { return }
+    std.Log.info("instructions: go to main menu screen and go to the \"Click to Start\" screen")
+    let names: Vec<str> = [t.name() for t in taps]
+    let watch = rqa.TapWatch.new(names)
+    // Every packet is reported, the window only needs to hear about the first one
+    let traffic = false
+    while !desk.stopping.load(.Acquire) {
+        let .Ok(report) = reports.recv_timeout(100_000_000) else { continue }
+        if watch.heard(report.tap, report.event) is .Some(why) {
+            std.Log.warn(why)
+            traffic = false
+            desk.tell(.CaptureFailed(why.clone()))
+        }
+        let .Packet { source, data } = report.event else { continue }
+        if !traffic {
+            traffic = true
+            desk.tell(.Traffic)
+        }
+        let events = desk.session.with { mut s => s.handle(source, data, std.sys.Clock.now(), std.time.wall_ns()) }
+        for event in move events {
+            let .Captured(c) = event else {
+                // Most packets only decode, which the window hears of once
+                if !(event is .Decoded(0)) { desk.tell(.Session(event.clone())) }
+                continue
+            }
+            if c.event is .LoggedIn { desk.tell(.LoggedIn(c.uid)) }
+            let _ = desk.warps.send(.Capture(c.clone()))
+            if c.event.message() is .Some(message) {
+                desk.server.send(.Learned { uid: c.uid, live: c.live || c.event is .Initialized(_), message: message.clone() })
+            }
+            let holds = desk.session.with { s => holdings(s, c.uid) }
+            if move holds is .Some(h) { desk.tell(move h) }
+        }
+    }
+}
+
+/// Counts what an account holds, once all of it arrived.
+fn holdings(s: rqa.Session, uid: u32) -> Option<News> {
+    let .Some(e) = s.accounts.exporter(uid) else { return .None }
+    if !e.is_initialized() { return .None }
+    let funds = Purse {
+        stellar_jade: e.funds().stellar_jade, passes: e.count_of(101), special_passes: e.count_of(102), undying_starlight: e.count_of(252)
+        oneiric_shards: e.funds().oneiric_shards
+    }
+    let inventory = Inventory { relics: e.relic_count(), light_cones: e.light_cone_count(), characters: e.character_count(), materials: e.material_count(), funds }
+    .Some(.Holds { uid, inventory, roster: Roster { eidolons: e.eidolons(), superimpositions: e.superimpositions() } })
+}
+
+/// Does what the window asks for until it closes.
+fn do_chores(desk: Desk, start: Start)
+    needs {
+        rqa.Library, rqa.Kernel, rqa.PktMonApi, rqa.Tracing, rqa.Shell, http.Client, std.Log, std.Unsafe, std.sys.Clock, std.sys.Fs,
+        std.tasks.Tasks,
+    }
+{
+    while (try desk.chores.recv()) is .Ok(chore) {
+        match move chore {
+            .Check => {
+                let found = try rqa.check_for_update(start.token)
+                match move found {
+                    .Ok(release) => {
+                        if release is .Some(r) { std.Log.info("update available", [.Str("version", r.version)]) } else { std.Log.info("already up to date") }
+                        desk.tell(.Checked(move release))
+                    }
+                    .Err(e) => {
+                        std.Log.error("couldn't check for updates: ${e.text}")
+                        desk.tell(.CheckFailed(e.text.clone()))
+                    }
+                }
+            }
+            .Install { release, exe } => {
+                let done = try rqa.install_update(release, exe, { _p => !desk.stopping.load(.Acquire) })
+                if done is .Err(e) {
+                    std.Log.error("couldn't update: ${e.text}")
+                    desk.tell(.UpdateFailed(e.text.clone()))
+                } else { desk.tell(.Updated) }
+            }
+            .ReadCapture(path) => {
+                let name = std.text.ascii_lower_str(path)
+                if name.ends_with(".pcap") || name.ends_with(".pcapng") || name.ends_with(".etl") { desk.tell(.CaptureRead(rqa.replay(path))) } else { desk.tell(.CantRead(file_name(path))) }
+            }
+            .SaveExport { uid, path } => {
+                let export = desk.session.with { s => if s.accounts.exporter(uid) is .Some(e) { e.export() } else { Option<Vec<u8>>.None } }
+                if move export is .Some(data) { save(desk, "Export saved", "Couldn't save the export", data, path) } else {
+                    desk.tell(.NotSaved { title: "Couldn't export", why: "The account's data isn't complete yet" })
+                }
+            }
+            .Write { title, failed, data, path } => save(desk, title, failed, data, path)
+            .LoadBackground(path) => {
+                let read = try prepare(path, start.folders.cache)
+                match move read {
+                    .Ok(image) => desk.tell(.Background(move image))
+                    .Err(e) => {
+                        std.Log.warn("couldn't read the background image: ${e.text}")
+                        desk.tell(.NoBackground { path: path.clone(), why: e.text.clone() })
+                    }
+                }
+            }
+            .PruneCache => start.folders.prune_cache()
+        }
+    }
+}
+
+fn save(desk: Desk, title: str, failed: str, data: Vec<u8>, path: str) needs { std.Log, std.sys.Fs } {
+    let done = try std.sys.Fs.write(path, data)
+    if done is .Err(e) {
+        std.Log.error("couldn't save $path: ${e.kind.message()}")
+        desk.tell(.NotSaved { title: failed.clone(), why: e.kind.message() })
+        return
+    }
+    std.Log.info("saved $path")
+    desk.tell(.Saved { title: title.clone(), path: path.clone() })
+}
+
+/// The time where the user is, for a file's name.
+fn dated(pattern: str) -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) catch { std.sys.IoError { .. } => 0 }
+    std.time.format_civil(std.time.at_offset(now, offset), pattern)
+}
+
+/// What the window's thread has besides the app's state.
+struct Host {
+    file: SettingsFile
+    /// When settings that changed are to be written
+    save_at: Option<u64>
+    /// Not in the tray
+    shown: bool
+    quits: bool
+    release: Option<rqa.Release>
+    /// What the open file dialog is for
+    asked: Option<Question>
+    /// The export a capture file held, until it's saved
+    found: Option<Vec<u8>>
+    /// How many log lines the log view has seen
+    seen: u64
+    /// It only shows a scene
+    staged: bool
+    tray: Vec<sp.TrayIcon>
+}
+
+/// Runs the window itself.
+fn run_loop(mut win: sp.Window, start: Start, move settings: Settings, move file: SettingsFile, desk: Desk, inbox: sp.Inbox<News>, buffer: rqa.LogBuffer)
+    needs { sp.Native, sp.Asking, rqa.Registry, rqa.Kernel, rqa.Shell, std.Log, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+{
+    let a = App.new(settings, std.sys.Clock.now(), std.time.wall_ns() / 1_000_000_000)
+    let staged = start.scene is .Some(_)
+    let h = Host { file: move file, save_at: .None, shown: !(settings.start_minimized && settings.close_to_tray), quits: false, release: .None, asked: .None, found: .None, seen: 0, staged, tray: icons() }
+    a.has_tray = true
+    a.updates_supported = !start.no_update
+    a.visible = h.shown
+    if start.scene is .Some(scene) { if !set_scene(mut a, scene, rqa.Database.load()) { std.Log.warn("there's no scene \"$scene\"") } } else {
+        h.show_tray(win)
+        desk.server.send(.Open(settings.ws_port))
+        desk.ask(.PruneCache)
+        a.check_for_update()
+    }
+    if !a.settings.background_image.is_empty() { a.order(.LoadBackground(a.settings.background_image.clone())) }
+    let fresh = true
+    while win.frame() {
+        a.clock = std.sys.Clock.now()
+        a.now = std.time.wall_ns() / 1_000_000_000
+        if fresh {
+            fresh = false
+            // The borders are only known on the display it's on
+            if settings.window is .Some(at) && !at.maximized {
+                let size = sp.vec2(at.w.to_f32() / win.ui.scale, at.h.to_f32() / win.ui.scale)
+                if size != win.ui.size { win.resize(size.x, size.y) }
+            }
+            if settings.start_minimized && h.shown { win.minimize() }
+        }
+        for news in move inbox.take() { a.heard(mut h, mut win.ui.images, move news) }
+        a.window_visible(!win.ui.hidden)
+        let _ = a.expire()
+        if a.panel == .Some(Panel.Logs) && !staged {
+            a.read_logs(mut h, buffer)
+            win.ui.wake_in(LOGS_EVERY)
+        }
+        if win.ui.answer(DIALOG) is .Some(answer) {
+            let asked = std.mem.take(mut h.asked)
+            if answer is .Paths(paths) && !paths.is_empty() && move asked is .Some(question) { a.answered(question, paths[0]) }
+        }
+        // A click on the icon counts as its first item
+        if win.ui.answer(TRAY) is .Some(answer) {
+            if answer is .Item(n) { if n == 0 { a.show_window(mut h, mut win, !h.shown || win.ui.hidden) } else { h.quits = true } }
+        }
+        view(mut a, mut win.ui)
+        win.set_dark(forced(a.settings.theme))
+        // What one of them asks for is carried out too
+        while !a.orders.is_empty() {
+            let orders = std.mem.take(mut a.orders)
+            for order in move orders { a.carry_out(mut h, mut win, desk, buffer, order) }
+        }
+        let jobs = a.art.jobs(a.clock)
+        if !jobs.is_empty() { desk.art.ask(move jobs) }
+        if h.save_at is .Some(at) && a.clock >= at {
+            h.save_at = .None
+            h.file.save(a.settings)
+        }
+        if h.quits { win.close() } else if win.closing && a.settings.close_to_tray && a.has_tray && !staged {
+            win.keep_open()
+            a.show_window(mut h, mut win, false)
+        }
+        // Once it's closed it's nowhere
+        if win.closing && (h.quits || !(a.settings.close_to_tray && a.has_tray)) { a.remember_frame(win) }
+        a.wake_for(h, mut win.ui)
+    }
+    if !staged { h.file.save(a.settings) }
+}
+
+/// Draws the window again when something is due, though nothing happens.
+fn App.wake_for(a: App, h: Host, mut ui: sp.Ui) {
+    for at in [a.next_expiry(), a.art_rest_at, h.save_at] { if at is .Some(at) { ui.wake_in(if at > a.clock { (at - a.clock).to_f64() / 1.0e9 } else { 0.0 }) } }
+    if a.visible { ui.wake_in(TIMES_EVERY) }
+}
+
+/// Keeps where the window is in the settings, to open it there next time.
+fn App.remember_frame(mut a: App, win: sp.Window) needs { sp.Native, std.Unsafe } {
+    let at = win.placement()
+    if at.w <= 0 { return }
+    let k = win.ui.scale
+    // The size it goes back to is only known with its borders, when it isn't that size now
+    let (w, h) = if at.maximized || win.ui.hidden { (at.w.to_f32() - EDGES.0 * k, at.h.to_f32() - EDGES.1 * k) } else { (win.ui.size.x * k, win.ui.size.y * k) }
+    a.settings.window = .Some(WindowFrame { x: at.x, y: at.y, w: std.f32.max(std.f32.round(w), 0.0).to_u32(), h: std.f32.max(std.f32.round(h), 0.0).to_u32(), maximized: at.maximized })
+}
+
+/// Applies what another thread told the window's.
+fn App.heard(mut a: App, mut h: Host, mut images: sp.Images, move news: News) {
+    match move news {
+        .Traffic => a.traffic_seen()
+        .CaptureFailed(why) => a.capture_failed(why)
+        .Session(event) => { let _ = a.session_event(event) }
+        .LoggedIn(uid) => a.account_logged_in(uid)
+        .Holds { uid, inventory, roster } => {
+            let _ = a.inventory_changed(uid, inventory)
+            let _ = a.roster_changed(uid, move roster)
+        }
+        .Server(report) => match report {
+            .Opened(port) => a.sync_opened(port)
+            .Failed(e) => a.sync_failed(e)
+            .Clients(count) => a.sync_clients(count)
+        }
+        .Warps(update) => a.warp_update(move update)
+        .Checked(release) => {
+            let found: Update = if release is .Some(r) { .Available(r.version.clone()) } else { .UpToDate }
+            h.release = move release
+            a.update_checked(move found)
+        }
+        .CheckFailed(why) => a.update_checked(.Failed(move why))
+        .Updated => a.order(.Relaunch)
+        .UpdateFailed(why) => a.update_failed(why)
+        .CaptureRead(export) => {
+            let found = export is .Some(_)
+            h.found = move export
+            a.capture_file_read(found)
+        }
+        .CantRead(name) => {
+            a.reading_file = false
+            a.notify_error("Can't read that file", "$name isn't a capture file this version can read")
+        }
+        .Saved { title, path } => a.notify_saved(title, path)
+        .NotSaved { title, why } => a.notify_error(title, why)
+        .Art(news) => {
+            if a.art.take(mut images, move news) { a.preload_art() }
+        }
+        .Background(image) => {
+            // Another may have been picked since
+            if image.path != a.settings.background_image { return }
+            a.background.show(mut images, move image)
+        }
+        .NoBackground { path, why } => {
+            if path != a.settings.background_image { return }
+            a.background.clear(mut images)
+            a.background.error = .Some(move why)
+        }
+    }
+}
+
+/// Shows the latest log lines.
+fn App.read_logs(mut a: App, mut h: Host, buffer: rqa.LogBuffer) {
+    let (new, seen) = buffer.since(h.seen)
+    if seen == h.seen { return }
+    h.seen = seen
+    let lines = std.mem.take(mut a.log_tail)
+    lines.append_move(move new)
+    if lines.len() > LOG_TAIL { a.log_first += lines.len() - LOG_TAIL }
+    if lines.len() > LOG_TAIL { lines = [lines[i].clone() for i in lines.len() - LOG_TAIL..lines.len()] }
+    a.log_tail = move lines
+}
+
+/// Puts the icon in the tray, with what it offers now.
+fn Host.show_tray(h: Host, win: sp.Window) needs { sp.Native, std.Unsafe } {
+    let first: str = if h.shown { "Hide window" } else { "Show window" }
+    // The larger one is sharp on displays above 100% too
+    let i: u64 = if h.tray.len() > 1 { 1 } else { 0 }
+    win.tray(TRAY, TITLE_TEXT, [first, "", "Quit"], if h.tray.is_empty() { sp.TrayIcon {} } else { h.tray[i].clone() })
+}
+
+/// Hides the window in the tray, or brings it back from there or from under other windows.
+fn App.show_window(mut a: App, mut h: Host, mut win: sp.Window, shown: bool) needs { sp.Native, std.Unsafe } {
+    if shown { win.show() } else {
+        a.remember_frame(win)
+        win.hide()
+    }
+    h.shown = shown
+    h.show_tray(win)
+}
+
+/// The dialog that asks for a file.
+fn Question.dialog(question: Question) -> sp.Question needs { std.sys.Clock } {
+    match question {
+        .Export(_) | .FileExport => .SaveFile { title: "Save export", kinds: [kind("JSON files", ["json"])], name: dated("archive_output-%Y-%m-%dT%H-%M-%S.json"), folder: "" }
+        .CaptureFile => .OpenFile { title: "Open capture file", kinds: [kind("Packet captures", ["pcap", "pcapng", "etl"])], many: false, folder: "" }
+        .Logs => .SaveFile { title: "Save logs", kinds: [kind("Text files", ["txt"])], name: "reliquary-archiver-log.txt", folder: "" }
+        .Background => .OpenFile { title: "Choose a background image", kinds: [kind("Images", ["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg"])], many: false, folder: "" }
+        .ImportSrs(_) => .OpenFile { title: "Import a Star Rail Station backup", kinds: [kind("Star Rail Station backups", ["dat"])], many: false, folder: "" }
+        .ImportCsv(_) => .OpenFile { title: "Import a warp history", kinds: [kind("CSV files", ["csv"])], many: false, folder: "" }
+        .ExportCsv(uid) => .SaveFile { title: "Export the warp history", kinds: [kind("CSV files", ["csv"])], name: dated("warps-$uid-%Y-%m-%d.csv"), folder: "" }
+    }
+}
+
+priv fn kind(name: str, endings: [str]) -> sp.FileKind { sp.FileKind { name: name.clone(), endings: [e.clone() for e in endings] } }
+
+/// Does what a change in the window asked of the rest of the program.
+fn App.carry_out(mut a: App, mut h: Host, mut win: sp.Window, desk: Desk, buffer: rqa.LogBuffer, order: Order)
+    needs { sp.Native, rqa.Registry, rqa.Kernel, rqa.Shell, std.Log, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs }
+{
+    if h.staged && !(order is .LoadBackground(_) || order is .Preload || order is .ReleaseArt || order is .Ask(_) || order is .Copy(_)) { return }
+    match order {
+        .SaveSettings => { if h.save_at is .None { h.save_at = .Some(a.clock + SAVE_EVERY) } }
+        .SelectAccount(uid) => desk.server.send(.Select(.Some(uid)))
+        .OpenPort(port) => desk.server.send(.Open(port))
+        .ClosePort => desk.server.send(.Close)
+        .CheckForUpdate => desk.ask(.Check)
+        .InstallUpdate => {
+            let exe = rqa.exe_path()
+            if h.release is .Some(r) && exe is .Some(at) { desk.ask(.Install { release: r.clone(), exe: at.clone() }) } else { a.update_failed("couldn't find where the archiver is") }
+        }
+        .SaveExport { uid, path } => desk.ask(.SaveExport { uid, path: path.clone() })
+        .ReadCapture(path) => desk.ask(.ReadCapture(path.clone()))
+        .SaveFileExport(path) => {
+            let found = std.mem.take(mut h.found)
+            if move found is .Some(data) { desk.ask(.Write { title: "Export saved", failed: "Couldn't save the export", data: move data, path: path.clone() }) }
+        }
+        .SaveLogs(path) => desk.ask(.Write { title: "Saved logs", failed: "Couldn't save logs", data: log_bytes(buffer), path: path.clone() })
+        .CopyLogs => win.ui.copy_text(all_logs(buffer))
+        .SetLogLevel(level) => buffer.set_level(level)
+        .RunOnStart(on) => {
+            let done = try rqa.set_run_on_start(on)
+            a.run_on_start_set(on, if done is .Err(e) { .Some(e.text.clone()) } else { .None })
+        }
+        .Warp { command, busy } => {
+            let job = desk.warps.send(command.clone())
+            if busy { a.warps.busy_job = .Some(job) }
+        }
+        .Ask(question) => {
+            if h.asked is .Some(_) { return }
+            win.ui.ask(DIALOG, question.dialog())
+            h.asked = .Some(question.clone())
+        }
+        .LoadBackground(path) => {
+            if path.is_empty() { a.background.clear(mut win.ui.images) } else {
+                a.background.loading = .Some(path.clone())
+                desk.ask(.LoadBackground(path.clone()))
+            }
+        }
+        .OpenUrl(url) => { let _ = win.ui.open_url(url) }
+        .Reveal(path) => win.reveal(path)
+        .Copy(text) => win.ui.copy_text(text)
+        .RestartAsAdmin => {
+            // The new instance reads the settings and opens the server before this one has quit
+            a.remember_frame(win)
+            h.file.save(a.settings)
+            a.close_sync()
+            let asked = try rqa.restart_as_admin()
+            if asked is .Err(e) {
+                std.Log.error("couldn't restart as administrator: ${e.text}")
+                a.reopen_sync()
+            } else { h.quits = true }
+        }
+        .Relaunch => {
+            a.remember_frame(win)
+            h.file.save(a.settings)
+            let done = if a.update is .Installing { try rqa.restart_updated() } else { try rqa.restart() }
+            if done is .Err(e) { std.Log.error("couldn't restart: ${e.text}") } else { h.quits = true }
+        }
+        .Preload => a.preload_art()
+        .ReleaseArt => a.release_art(mut win.ui.images)
+    }
+}
+
+priv fn all_logs(buffer: rqa.LogBuffer) -> str {
+    let (lines, _) = buffer.since(0)
+    std.text.join(lines, "\n")
+}
+
+priv fn log_bytes(buffer: rqa.LogBuffer) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str(all_logs(buffer)))
+    out
+}

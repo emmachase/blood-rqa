@@ -1,0 +1,80 @@
+/// Numbers, times and words as the window writes them.
+namespace rqa.gui
+
+/// A whole number with its thousands set apart, 7418 as 7,418.
+pub fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push_byte(',') }
+        out.push_byte(digits.byte(i))
+    }
+    out
+}
+
+/// `capture` as `Capture`. The rest is left as it is, so `UID` stays in capitals.
+pub fn sentence(words: str) -> str {
+    if words.is_empty() { return "" }
+    let first = words.byte(0)
+    if first < 'a' || first > 'z' { return words.clone() }
+    let out = ""
+    out.push_byte(first - 32)
+    out.push(words[1..words.len()])
+    out
+}
+
+/// A chance as a whole percent, never rounded to a certainty it isn't.
+pub fn percent(p: f64) -> str {
+    if p >= 0.9995 { return "100%" }
+    if p > 0.995 { return ">99%" }
+    if p > 0.0 && p < 0.005 { return "<1%" }
+    "${fixed(p * 100.0, 0)}%"
+}
+
+/// A number with so many decimals.
+pub fn fixed(v: f64, decimals: u8) -> str {
+    let out = ""
+    std.text.push_f64_ties_even(mut out, v, decimals)
+    out
+}
+
+/// A Unix time in the system's time zone, as `format` (strftime) writes it.
+pub fn local(at: i64, format: str) -> str needs { std.sys.Clock } {
+    let ts = std.time.Timestamp { ns: at * 1_000_000_000 }
+    let offset = std.sys.Clock.zone_offset(ts) catch { std.sys.IoError { .. } => 0 }
+    std.time.format_civil(std.time.at_offset(ts, offset), format)
+}
+
+/// A Unix time in UTC, as `format` (strftime) writes it.
+pub fn utc(at: i64, format: str) -> str { std.time.format_civil(std.time.at_offset(std.time.Timestamp { ns: at * 1_000_000_000 }, 0), format) }
+
+/// How long ago a Unix time was, roughly.
+pub fn ago(now: i64, then: i64) -> str {
+    let seconds = std.num.max(now - then, 0)
+    if seconds < 60 { return "just now" }
+    if seconds < 3600 { return "${seconds / 60} min ago" }
+    if seconds < 86400 { return "${seconds / 3600} h ago" }
+    if seconds < 604800 { return "${seconds / 86400} days ago" }
+    utc(then, "%Y-%m-%d")
+}
+
+test "numbers are grouped by thousands" {
+    assert(grouped(0) == "0" && grouped(999) == "999" && grouped(1000) == "1,000")
+    assert(grouped(1234567) == "1,234,567" && grouped(18446744073709551615) == "18,446,744,073,709,551,615")
+}
+
+test "sentences start with a capital" {
+    assert(sentence("capture") == "Capture" && sentence("UID 7") == "UID 7" && sentence("") == "")
+}
+
+test "percentages round honestly" {
+    assert(percent(1.0) == "100%" && percent(0.9991) == ">99%" && percent(0.4449) == "44%")
+    assert(percent(0.001) == "<1%" && percent(0.0) == "0%")
+}
+
+test "times read as how long ago" {
+    assert(ago(1000, 990) == "just now")
+    assert(ago(10_000, 10_000 - 300) == "5 min ago")
+    assert(ago(100_000, 100_000 - 7200) == "2 h ago")
+    assert(ago(2_000_000, 86400) == "1970-01-02")
+}

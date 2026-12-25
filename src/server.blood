@@ -1,0 +1,425 @@
+/// Live sync: a WebSocket server that sends the optimizer the selected account, and what changes
+/// about it from then on.
+///
+/// One thread serves everyone. It's told what to do through its inbox, and says what became of it
+/// through `report`.
+namespace rqa
+
+pub enum ServerCommand {
+    /// Serve on this port. A server that runs keeps running when it can't move there
+    Open(u16),
+    Close,
+    /// Send this account's data from now on
+    Select(Option<u32>),
+    /// What the capture learned about an account, as the optimizer reads it
+    Learned { uid: u32, live: bool, message: Vec<u8> },
+    /// Stop serving for good
+    Stop,
+}
+
+@derive(std.Eq)
+pub enum ServerReport {
+    Opened(u16),
+    Failed(ServerError),
+    /// How many clients are connected
+    Clients(u64),
+}
+
+/// Why the server couldn't start.
+@derive(std.Eq)
+pub enum ServerError {
+    /// Something else listens on the port
+    PortInUse(u16),
+    Other(str),
+}
+
+pub fn ServerError.text(e: ServerError) -> str {
+    match e {
+        .PortInUse(_) => "Address already in use, please close any other instances of the application or try another address",
+        .Other(why) => why.clone(),
+    }
+}
+
+/// How many messages can wait for a client. One that falls further behind gets the whole state again.
+priv const MOST_WAITING: u64 = 100
+/// The longest request a browser would send, and the most a client can say in one message
+priv const MOST_RECEIVED: u64 = 65536
+/// Clients have the tokens after the listeners', each port served gets one of its own.
+priv linear struct Listener { fd: std.os.Fd, token: u64, port: u16 }
+
+priv linear struct Client {
+    fd: std.os.Fd
+    token: u64
+    received: std.bytes.Bytes
+    /// What's still to be sent, a message each, and how much of the first already was
+    waiting: Vec<Vec<u8>>
+    sent: u64
+    /// It's past the handshake
+    live: bool
+    /// Hang up once everything is sent
+    leaving: bool
+    /// The socket is full, wait until it takes more
+    blocked: bool
+}
+
+/// The end the rest of the program holds.
+pub struct Server {
+    priv inbox: std.sync.Channel<ServerCommand>
+    /// Wakes the serving thread. There's one while it runs
+    priv wakers: std.sync.Mutex<Vec<std.sys.Waker>>
+}
+
+/// A server that isn't running yet, see [[Server.run]].
+pub fn Server.new() -> Server {
+    Server { inbox: std.sync.Channel.unbounded(), wakers: std.sync.Mutex.new(Vec.new_linear()) }
+}
+
+pub fn Server.send(s: Server, move command: ServerCommand) {
+    let _ = s.inbox.try_send(move command)
+    s.wakers.with { all => for w in all { w.wake() } }
+}
+
+pub fn Server.release(move s: Server) {
+    let Server { inbox, wakers } = move s
+    std.sync.Channel.release(move inbox)
+    Vec.drain_with(std.sync.Mutex.into_inner(move wakers)) { move w => w.release() }
+}
+
+/// What the serving thread keeps.
+priv linear struct Serving {
+    poller: std.sys.Poller
+    /// None or one
+    listeners: Vec<Listener>
+    clients: Vec<Client>
+    selected: Option<u32>
+    next_token: u64
+}
+
+/// Serves until it's told to stop, once. `scan` gives an account's whole state as the optimizer reads it,
+/// or nothing while it isn't complete.
+pub fn Server.run(s: Server, scan: |u32| -> Option<Vec<u8>>, report: |move ServerReport| -> ())
+    needs { std.Log, std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    let poller = std.sys.Poll.open()?
+    let waker = poller.waker(std.sys.WAKE_TOKEN)?
+    s.wakers.with { mut all => all.push_linear(move waker) }
+    let serving = Serving { poller, listeners: Vec.new_linear(), clients: Vec.new_linear(), selected: .None, next_token: 1 }
+    let ready: Vec<std.sys.PollEvent> = []
+    // What was said before there was a waker
+    let running = !s.commands(mut serving, scan, report)
+    while running {
+        let waited = try std.sys.Poll.wait(mut serving.poller, mut ready, .None)
+        if waited is .Err(e) {
+            std.Log.error("the WebSocket server stopped", [.Str("error", e.kind.message())])
+            break
+        }
+        if s.commands(mut serving, scan, report) { running = false }
+        for event in ready {
+            if event.token != std.sys.WAKE_TOKEN { serving.turn(event, scan, report) }
+        }
+    }
+    serving.hang_up()
+    let Serving { poller, listeners, clients, selected: _, next_token: _ } = move serving
+    Vec.drain_with(move listeners) { move l => l.close() }
+    Vec.drain_with(move clients) { move c => c.close() }
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+/// Does what it was told since, and returns whether that's to stop.
+priv fn Server.commands(s: Server, mut serving: Serving, scan: |u32| -> Option<Vec<u8>>, report: |move ServerReport| -> ()) -> bool
+    needs { std.Log, std.sys.Net, std.sys.Poll }
+{
+    let stop = false
+    while s.inbox.try_recv() is .Ok(command) {
+        if command is .Stop { stop = true } else { serving.obey(move command, scan, report) }
+    }
+    stop
+}
+
+priv fn Serving.obey(mut s: Serving, move command: ServerCommand, scan: |u32| -> Option<Vec<u8>>, report: |move ServerReport| -> ())
+    needs { std.Log, std.sys.Net, std.sys.Poll }
+{
+    match move command {
+        .Stop => {},
+        .Close => s.hang_up(),
+        .Open(port) => {
+            let opened = try s.open_port(port)
+            match opened {
+                .Ok(port) => {
+                    std.Log.info("starting WebSocket server on 0.0.0.0:$port")
+                    report(.Opened(port))
+                },
+                .Err(e) => report(.Failed(e.clone())),
+            }
+        },
+        .Select(uid) => {
+            if uid == s.selected { return }
+            s.selected = uid
+            if uid is .Some(uid) {
+                std.Log.info("WebSocket switched to account", [.Uint("uid", uid.to_u64())])
+                if scan(uid) is .Some(state) { s.tell(state, scan, report) }
+            }
+        },
+        // Only the selected account's, and nothing before its initial scan, which has it all
+        .Learned { uid, live, message } => {
+            if live && s.selected == .Some(uid) { s.tell(message, scan, report) }
+        },
+    }
+}
+
+/// Listens on `port` (any free one for 0) in place of the port before. Returns the port.
+priv fn Serving.open_port(mut s: Serving, port: u16) -> u16 needs { std.Log, std.sys.Net, std.sys.Poll } fails { ServerError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, port), std.sys.ListenOptions {}) catch {
+        e => {
+            if e.kind == (std.sys.IoKind.Other { code: std.os.EADDRINUSE }) { fail ServerError.PortInUse(port) }
+            fail ServerError.Other(e.kind.message())
+        }
+    }
+    let ready = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut s.poller, fd.borrow(), std.sys.Token { raw: s.next_token }, std.sys.Interest.of(.Readable))?
+        std.sys.Net.local_port(fd)?
+    }
+    match ready {
+        .Ok(port) => {
+            s.hang_up()
+            s.listeners.push_linear(Listener { fd, token: s.next_token, port })
+            s.next_token += 1
+            port
+        },
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail ServerError.Other(e.kind.message())
+        },
+    }
+}
+
+/// Stops listening. Clients that are connected stay.
+priv fn Serving.hang_up(mut s: Serving) needs { std.Log, std.sys.Net, std.sys.Poll } {
+    if s.listeners.try_pop() is .Some(l) {
+        std.Log.info("terminating WebSocket server on 0.0.0.0:${l.port}")
+        let _ = try std.sys.Poll.deregister_fd(mut s.poller, l.fd.borrow())
+        l.close()
+    }
+}
+
+priv fn Listener.close(move l: Listener) needs { std.sys.Net } {
+    let Listener { fd, token: _, port: _ } = move l
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn Client.close(move c: Client) needs { std.sys.Net } {
+    let Client { fd, token: _, received: _, waiting: _, sent: _, live: _, leaving: _, blocked: _ } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// How many clients are connected.
+priv fn Serving.connected(s: Serving) -> u64 { s.clients.count({ c => c.live }) }
+
+/// Sends a message to every client.
+priv fn Serving.tell(mut s: Serving, message: [u8], scan: |u32| -> Option<Vec<u8>>, report: |move ServerReport| -> ())
+    needs { std.Log, std.sys.Net, std.sys.Poll }
+{
+    let i: u64 = 0
+    while i < s.clients.len() {
+        if !s.clients[i].live {
+            i += 1
+            continue
+        }
+        if s.clients[i].waiting.len() >= MOST_WAITING {
+            // The client missed updates, the whole state brings it up to date again
+            let skipped = s.clients[i].skip()
+            std.Log.warn("WebSocket client fell behind, sending the whole state again", [.Uint("skipped", skipped)])
+            if s.selected is .Some(uid) {
+                if scan(uid) is .Some(state) { s.clients[i].queue(state) }
+            }
+        } else {
+            s.clients[i].queue(message)
+        }
+        if s.settle(i, true, report) { i += 1 }
+    }
+}
+
+/// Handles what the poller says of one socket.
+priv fn Serving.turn(mut s: Serving, event: std.sys.PollEvent, scan: |u32| -> Option<Vec<u8>>, report: |move ServerReport| -> ())
+    needs { std.Log, std.sys.Net, std.sys.Poll }
+{
+    if s.listeners.any({ l => l.token == event.token.raw }) {
+        s.accept()
+        return
+    }
+    let .Some(i) = s.clients.find_index({ c => c.token == event.token.raw }) else { return }
+    let was_live = s.clients[i].live
+    let stays = if event.readable || event.hangup || event.error { s.clients[i].read() } else { true }
+    if stays && s.clients[i].live && !was_live {
+        let count = s.connected()
+        std.Log.info("new client connected, total clients: $count")
+        report(.Clients(count))
+        if s.selected is .Some(uid) {
+            if scan(uid) is .Some(state) { s.clients[i].queue(state) }
+        }
+    }
+    let _ = s.settle(i, stays, report)
+}
+
+priv fn Serving.accept(mut s: Serving) needs { std.Log, std.sys.Net, std.sys.Poll } {
+    while true {
+        let accepted = try std.sys.Net.accept_nonblocking(s.listeners[0].fd)
+        match move accepted {
+            .Err(_) => return,
+            .Ok(fd) => {
+                let token = s.next_token
+                s.next_token += 1
+                let watched = try std.sys.Poll.register_fd(mut s.poller, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))
+                if watched is .Err(_) {
+                    std.sys.Net.close_quiet(move fd)
+                    return
+                }
+                s.clients.push_linear(Client {
+                    fd, token, received: std.bytes.Bytes.new(), waiting: [], sent: 0, live: false, leaving: false, blocked: false,
+                })
+            },
+        }
+    }
+}
+
+/// Sends what a client's socket takes now, and lets go of one that's gone. Returns whether it stays.
+priv fn Serving.settle(mut s: Serving, i: u64, stays: bool, report: |move ServerReport| -> ()) -> bool
+    needs { std.Log, std.sys.Net, std.sys.Poll }
+{
+    let was_blocked = s.clients[i].blocked
+    if stays && s.clients[i].flush() {
+        let blocked = s.clients[i].blocked
+        if blocked == was_blocked { return true }
+        let wanted = std.sys.Interest.of(.Readable)
+        if blocked { wanted = wanted.with(.Writable) }
+        let token = std.sys.Token { raw: s.clients[i].token }
+        let watched = try std.sys.Poll.modify_fd(mut s.poller, s.clients[i].fd.borrow(), token, wanted)
+        if watched is .Ok(_) { return true }
+    }
+    let .Some(client) = s.clients.try_remove(i) else { return false }
+    let was_live = client.live
+    let _ = try std.sys.Poll.deregister_fd(mut s.poller, client.fd.borrow())
+    client.close()
+    if was_live {
+        let count = s.connected()
+        std.Log.info("client disconnected, total clients: $count")
+        report(.Clients(count))
+    }
+    false
+}
+
+/// Queues a text message.
+priv fn Client.queue(mut c: Client, message: [u8]) {
+    c.waiting.push(http.ws_encode_frame(true, http.WS_OPCODE_TEXT, message, .None).into_vec())
+}
+
+/// Forgets what's waiting, other than a message that's partly sent. Returns how many it forgot.
+priv fn Client.skip(mut c: Client) -> u64 {
+    let kept: u64 = if c.sent > 0 { 1 } else { 0 }
+    let before = c.waiting.len()
+    while c.waiting.len() > kept { let _ = c.waiting.try_pop() }
+    before - c.waiting.len()
+}
+
+/// Sends as much as the socket takes. Returns whether the client stays.
+priv fn Client.flush(mut c: Client) -> bool needs { std.sys.Net } {
+    c.blocked = false
+    while !c.waiting.is_empty() {
+        let total = c.waiting[0].len()
+        let sent = try std.sys.Net.send_vectored2(c.fd, c.waiting[0][c.sent..], [])
+        match sent {
+            .Ok(n) => {
+                c.sent += n
+                if c.sent >= total {
+                    let _ = c.waiting.try_remove(0)
+                    c.sent = 0
+                }
+            },
+            .Err(e) => {
+                c.blocked = e.kind == .WouldBlock
+                return c.blocked
+            },
+        }
+    }
+    !c.leaving
+}
+
+/// Reads what the client sent, and answers it. Returns whether the client stays.
+priv fn Client.read(mut c: Client) -> bool needs { std.sys.Net } {
+    while true {
+        let got = try std.sys.Net.recv(c.fd, mut c.received)
+        match got {
+            .Ok(0) => return false,
+            .Ok(_) => {},
+            .Err(e) if e.kind == .WouldBlock => break,
+            .Err(_) => return false,
+        }
+        if c.received.len() > MOST_RECEIVED { return false }
+    }
+    if c.live { c.read_frames() } else { c.shake_hands() }
+}
+
+/// Nothing a client says matters, but it wants its pings and its goodbye answered.
+priv fn Client.read_frames(mut c: Client) -> bool {
+    while true {
+        match http.ws_decode_frame(c.received.view_of(), MOST_RECEIVED) {
+            .Incomplete => return true,
+            .TooLarge { .. } | .Malformed => return false,
+            .Frame { frame, consumed } => {
+                c.received.consume(consumed)
+                if frame.opcode == http.WS_OPCODE_PING {
+                    c.waiting.push(http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload, .None).into_vec())
+                }
+                if frame.opcode == http.WS_OPCODE_CLOSE {
+                    c.waiting.push(http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, frame.payload, .None).into_vec())
+                    c.leaving = true
+                    return true
+                }
+            },
+        }
+    }
+    true
+}
+
+/// Answers an HTTP request: `/ws` turns into a WebSocket, `/` says the archiver is there.
+priv fn Client.shake_hands(mut c: Client) -> bool {
+    let text = std.bytes.to_str(c.received.view_of()) ?? ""
+    let end = text.find("\r\n\r\n") catch { std.NotFound {} => return true }
+    let answer = answer_request(text[..end])
+    c.live = answer.starts_with("HTTP/1.1 101")
+    c.leaving = !c.live
+    c.received.consume(end + 4)
+    c.waiting.push([b for b in std.bytes.of_str(answer)])
+    true
+}
+
+/// The response to a request's head.
+fn answer_request(head: str) -> str {
+    let lines = head.split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() != 3 { return plain("400 Bad Request", "") }
+    let path = words[1].split("?")[0]
+    if path != "/" && path != "/ws" { return plain("404 Not Found", "") }
+    if words[0] != "GET" { return plain("405 Method Not Allowed", "") }
+    if path == "/" { return plain("200 OK", "OK") }
+    let key = header(lines, "sec-websocket-key")
+    let accept = http.websocket_accept_key(key)
+    let upgrades = std.text.eq_ignore_ascii_case(header(lines, "upgrade"), "websocket")
+        && std.text.ascii_lower_str(header(lines, "connection")).contains("upgrade")
+    if !upgrades || accept == "" { return plain("400 Bad Request", "this is a WebSocket") }
+    "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+}
+
+priv fn plain(status: str, body: str) -> str {
+    "HTTP/1.1 $status\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n$body"
+}
+
+/// A request's header, or nothing without it.
+priv fn header(lines: [str], name: str) -> str {
+    for line in lines {
+        let colon = line.find(":") catch { std.NotFound {} => continue }
+        if std.text.eq_ignore_ascii_case(line[..colon], name) { return line[colon + 1..].trim().clone() }
+    }
+    ""
+}

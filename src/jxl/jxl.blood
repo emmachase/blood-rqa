@@ -1,0 +1,334 @@
+/// Reading a whole picture.
+namespace rqa.jxl
+
+/// A picture as red, green, blue and alpha, a byte each, from the top left.
+pub struct Picture { w: u64, h: u64, px: Vec<u8> }
+
+/// How a file in its container starts, one that isn't starts with ff 0a
+priv const CONTAINER: [u8; 12] = [0, 0, 0, 12, 0x4a, 0x58, 0x4c, 0x20, 13, 10, 0x87, 10]
+
+/// Whether this looks like a JPEG XL file.
+pub fn is_jxl(data: [u8]) -> bool {
+    data.len >= 2 && data[0] == 0xff && data[1] == 0x0a || is_container(data)
+}
+
+priv fn is_container(data: [u8]) -> bool {
+    if data.len < 12 { return false }
+    for i in 0..12u64 { if data[i] != CONTAINER[i] { return false } }
+    true
+}
+
+/// The picture in a container: its pieces, put together.
+priv fn unpack(data: [u8]) -> Vec<u8> fails { JxlError } {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at + 8 <= data.len {
+        let size = std.bytes.load_u32_be(data, at).to_u64()
+        let start = at + 8
+        if size == 1 {
+            if at + 16 > data.len { fail .Truncated }
+            size = std.bytes.load_u64_be(data, at + 8)
+            start = at + 16
+        }
+        if size > data.len { fail .Truncated }
+        let end = if size == 0 { data.len } else { at + size }
+        if end > data.len || end < start { fail .Truncated }
+        // "jxlc" is all of it, "jxlp" a piece after its number
+        if data[at + 4] == 0x6a && data[at + 5] == 0x78 && data[at + 6] == 0x6c {
+            if data[at + 7] == 0x63 { out.push_bytes(data[start..end]) }
+            if data[at + 7] == 0x70 {
+                if end - start < 4 { fail .Truncated }
+                out.push_bytes(data[start + 4..end])
+            }
+        }
+        at = end
+    }
+    move out
+}
+
+/// A frame's colors, either as they were stored or on the way to being shown.
+priv enum Colors { Stored(Vec<Channel>), Mixed(Field) }
+
+priv struct Frame { colors: Colors, extras: Vec<Channel> }
+
+pub fn decode(data: [u8]) -> Picture needs { std.tasks.Tasks } fails { JxlError } {
+    if is_container(data) {
+        let whole = unpack(data)?
+        return decode_bare(whole)?
+    }
+    decode_bare(data)?
+}
+
+priv fn decode_bare(data: [u8]) -> Picture needs { std.tasks.Tasks } fails { JxlError } {
+    let b = Bits.of(data)
+    let image = ImageHeader.read(mut b)?
+    for e in image.extras { if e.dim_shift != 0 || e.premultiplied { fail .Unsupported("this kind of alpha") } }
+    let at = b.used() / 8
+    let saved: Vec<Option<Frame>> = [.None, .None, .None, .None]
+    loop {
+        if at >= data.len { fail .Truncated }
+        let rest = data[at..data.len]
+        let head = Bits.of(rest)
+        let f = FrameHeader.read(mut head, image)?
+        let sections = read_sections(mut head, f)?
+        let end: u64 = 0
+        for (from, size) in sections { end = std.num.max(end, from + size) }
+        if end > rest.len { fail .Truncated }
+        let frame = read_frame(rest, f, image, sections, saved)?
+        if f.last { return show(frame, f, image) }
+        if f.kind == .Reference {
+            // One that's saved after its colors are turned would need turning back
+            if image.xyb && !f.before_colors { fail .Unsupported("this kind of frame") }
+            saved[f.save_as] = .Some(move frame)
+        }
+        at += end
+    }
+}
+
+priv fn show(frame: Frame, f: FrameHeader, image: ImageHeader) -> Picture needs { std.tasks.Tasks } {
+    let alpha: Option<Channel> = .None
+    let bits: u32 = 8
+    for i in 0..image.extras.len() {
+        if image.extras[i].alpha {
+            alpha = .Some(frame.extras[i].clone())
+            bits = image.extras[i].bits
+            break
+        }
+    }
+    let alpha_top = (1i64 << bits.to_i64()) - 1
+    let px = match frame.colors {
+        .Mixed(field) => field.to_rgba(image, alpha, alpha_top),
+        .Stored(colors) => {
+            let top = (1i64 << image.bits.to_i64()) - 1
+            let out = Vec.filled(f.w * f.h * 4, 255u8)
+            for c in 0..3u64 {
+                let from = if colors.len() == 1 { 0u64 } else { c }
+                for i in 0..f.w * f.h { out[i * 4 + c] = to_byte(colors[from].px[i], top) }
+            }
+            if alpha is .Some(a) { for i in 0..f.w * f.h { out[i * 4 + 3] = to_byte(a.px[i], alpha_top) } }
+            move out
+        }
+    }
+    Picture { w: f.w, h: f.h, px }
+}
+
+// ---- a frame ------------------------------------------------------------------------------------
+
+/// What the first section says, that all the others need.
+priv struct Start {
+    patches: Vec<Patch>
+    low_steps: [f32; 3]
+    /// Empty in a modular frame
+    lossy: Lossy
+    tree: Option<Tree>
+    modular: Modular
+}
+
+priv fn read_start(mut b: Bits, f: FrameHeader, image: ImageHeader) -> Start fails { JxlError } {
+    let patches = if f.patches { read_patches(mut b, image, f)? } else { [] }
+    let low_steps = read_low_steps(mut b)?
+    let lossy = if f.modular { Lossy.none() } else { Lossy.read(mut b, f, low_steps)? }
+    let tree: Option<Tree> = .None
+    if b.flag() { tree = .Some(Tree.read(mut b)?) }
+    let channels: Vec<Channel> = []
+    let colors = if !f.modular { 0u64 } else if image.gray && !image.xyb { 1 } else { 3 }
+    for _ in 0..colors + image.extras.len() { channels.push(Channel.sized(f.w, f.h)) }
+    let modular = read_modular(mut b, move channels, tree, 0, f.group_dim)?
+    b.check()?
+    Start { patches: move patches, low_steps, lossy: move lossy, tree: move tree, modular: move modular }
+}
+
+/// Part of a channel that a section holds.
+priv struct Piece { channel: u64, x: u64, y: u64, part: Channel }
+
+/// Reads the parts of the channels in a square of `size` pixels, of those channels shrunk by at
+/// least `min` and at most `max` halvings.
+priv fn read_pieces(mut b: Bits, m: Modular, tree: Option<Tree>, x: u64, y: u64, size: u64, min: i32, max: i32, stream: u64, bits: u32) -> Vec<Piece> fails { JxlError } {
+    let out: Vec<Piece> = []
+    let channels: Vec<Channel> = []
+    for i in m.ready..m.channels.len() {
+        let (w, h) = (m.channels[i].w, m.channels[i].h)
+        let (hs, vs) = (m.channels[i].hshift, m.channels[i].vshift)
+        let shift = std.num.min(hs, vs)
+        if shift < min || shift > max { continue }
+        let (x0, y0) = (x >> hs.to_u64(), y >> vs.to_u64())
+        if x0 >= w || y0 >= h { continue }
+        let part = Channel { w: std.num.min(w - x0, size >> hs.to_u64()), h: std.num.min(h - y0, size >> vs.to_u64()), hshift: hs, vshift: vs }
+        if part.w == 0 || part.h == 0 { continue }
+        out.push(Piece { channel: i, x: x0, y: y0, part: Channel.sized(0, 0) })
+        channels.push(move part)
+    }
+    if out.len() == 0 { return move out }
+    let own = read_modular(mut b, move channels, tree, stream, 0xffffffff)?
+    own.finish(bits)?
+    for i in 0..out.len() { out[i].part = std.mem.replace(mut own.channels[i], Channel.sized(0, 0)) }
+    move out
+}
+
+priv fn put_pieces(mut m: Modular, pieces: Vec<Piece>) {
+    for p in pieces {
+        let w = m.channels[p.channel].w
+        for y in 0..p.part.h { for x in 0..p.part.w {
+            m.channels[p.channel].px[(p.y + y) * w + p.x + x] = p.part.px[y * p.part.w + x]
+        } }
+    }
+}
+
+/// A group of up to 256 pixels a side (or what the frame says), read.
+priv struct Group { colors: Vec<f32>, pieces: Vec<Piece> }
+
+/// Reads one group from the section of each pass. When it's all in one section, `only` is that.
+priv fn read_group(start: Start, fine: Option<Fine>, f: FrameHeader, image: ImageHeader, g: u64, move sections: Vec<Bits>) -> Group fails { JxlError } {
+    let gx = g % f.columns()
+    let gy = g / f.columns()
+    let group = Group { colors: [], pieces: [] }
+    if fine is .Some(how) {
+        let passes: Vec<Pass> = []
+        let i: u64 = 0
+        for b in move sections {
+            passes.push(how.begin(start.lossy, f, i, move b)?)
+            i += 1
+        }
+        let side = f.group_dim / 8
+        let (x, y) = (gx * side, gy * side)
+        group.colors = start.lossy.read_group(how, f, image.opsin, mut passes, x, y, std.num.min(start.lossy.w - x, side), std.num.min(start.lossy.h - y, side))?
+        sections = []
+        for p in move passes { sections.push(p.into_bits()) }
+    }
+    for i in 0..sections.len() {
+        let (min, max) = f.pass_ranges[i]
+        let stream = 1 + 3 * f.low_groups() + 17 + i * f.groups() + g
+        let pieces = read_pieces(mut sections[i], start.modular, start.tree, gx * f.group_dim, gy * f.group_dim, f.group_dim, min, max, stream, image.bits)?
+        sections[i].check()?
+        for p in move pieces { group.pieces.push(move p) }
+    }
+    move group
+}
+
+/// The averages, blocks and small channels of a part of the frame eight groups a side.
+priv fn read_low_group(mut start: Start, mut b: Bits, f: FrameHeader, image: ImageHeader, g: u64) fails { JxlError } {
+    if !f.modular { start.lossy.read_low(mut b, f, start.tree, g, image.bits)? }
+    let size = f.group_dim * 8
+    let (x, y) = (g % f.low_columns() * size, g / f.low_columns() * size)
+    let pieces = read_pieces(mut b, start.modular, start.tree, x, y, size, 3, 1000, 1 + f.low_groups() + g, image.bits)?
+    put_pieces(mut start.modular, pieces)
+    if !f.modular { start.lossy.read_blocks(mut b, f, start.tree, g, image.bits)? }
+    b.check()?
+}
+
+priv fn section(data: [u8], sections: Vec<(u64, u64)>, i: u64) -> Bits {
+    let (from, size) = sections[i]
+    Bits.of(data[from..from + size])
+}
+
+priv fn read_frame(data: [u8], f: FrameHeader, image: ImageHeader, sections: Vec<(u64, u64)>, saved: Vec<Option<Frame>>) -> Frame needs { std.tasks.Tasks } fails { JxlError } {
+    let single = sections.len() == 1
+    let b = section(data, sections, 0)
+    let start = read_start(mut b, f, image)?
+    for i in start.modular.ready..start.modular.channels.len() {
+        let n = start.modular.channels[i].w * start.modular.channels[i].h
+        start.modular.channels[i].px = Vec.filled(n, 0i32)
+    }
+    for g in 0..f.low_groups() {
+        if !single { b = section(data, sections, 1 + g) }
+        read_low_group(mut start, mut b, f, image, g)?
+    }
+    if !single { b = section(data, sections, 1 + f.low_groups()) }
+    let fine: Option<Fine> = .None
+    if !f.modular {
+        if f.smooth_low { start.lossy.smooth_low() }
+        fine = .Some(start.lossy.read_fine(mut b, f, start.tree, image.bits)?)
+        b.check()?
+    }
+    let field = if f.modular { Field.new(0, 0) } else { Field.new(f.w, f.h) }
+    if single {
+        let group = read_group(start, fine, f, image, 0, [move b])?
+        put_group(mut start.modular, mut field, f, 0, group)
+    } else {
+        let groups: Vec<u64> = []
+        for g in 0..f.groups() { groups.push(g) }
+        let first = 2 + f.low_groups()
+        let read = std.tasks.par_map_dynamic(groups.view_of(), 1, |g: u64| -> Result<Group, JxlError> {
+            let own: Vec<Bits> = []
+            for p in 0..f.passes() {
+                own.push(section(data, sections, first + p * f.groups() + g))
+            }
+            try read_group(start, fine, f, image, g, move own)
+        })
+        let g: u64 = 0
+        for r in move read {
+            let group = (move r)?
+            put_group(mut start.modular, mut field, f, g, group)
+            g += 1
+        }
+    }
+    finish_frame(move start, move field, f, image, saved)?
+}
+
+priv fn put_group(mut m: Modular, mut field: Field, f: FrameHeader, g: u64, group: Group) {
+    put_pieces(mut m, group.pieces)
+    if !f.modular {
+        let (x, y) = (g % f.columns() * f.group_dim, g / f.columns() * f.group_dim)
+        let w = std.num.min((f.w + 7) / 8 * 8 - x, f.group_dim)
+        let h = std.num.min((f.h + 7) / 8 * 8 - y, f.group_dim)
+        for c in 0..3u64 { for row in 0..std.num.min(h, f.h - y) {
+            let at = field.at(c, y + row) + x
+            let from = (c * h + row) * w
+            std.slice.copy_from(mut field.px[at..at + w], group.colors[from..from + w])
+        } }
+    }
+}
+
+/// Undoes the modular transforms, then filters and patches.
+priv fn finish_frame(move start: Start, move blocks: Field, f: FrameHeader, image: ImageHeader, saved: Vec<Option<Frame>>) -> Frame needs { std.tasks.Tasks } fails { JxlError } {
+    let Start { patches, low_steps, lossy, tree: _, modular } = move start
+    modular.finish(image.bits)?
+    let channels = std.mem.replace(mut modular.channels, [])
+    let extras: Vec<Channel> = []
+    let colors: Vec<Channel> = []
+    let own = channels.len() - image.extras.len()
+    for c in move channels { if colors.len() < own { colors.push(move c) } else { extras.push(move c) } }
+    for p in patches {
+        if saved[p.from] is .Some(old) {
+            for i in 0..extras.len() { extras[i].patch(p, i, old.extras[i], (1i32 << image.extras[i].bits.to_i32()) - 1) }
+        } else { fail .Broken("a patch from nowhere") }
+    }
+    let plain = f.modular && !image.xyb && !image.linear && patches.len() == 0 && f.blur is .None && f.edges.rounds == 0
+    if plain { return Frame { colors: .Stored(move colors), extras: move extras } }
+    let field = if f.modular { mix(colors, image, low_steps) } else { move blocks }
+    field.smooth(f, lossy.sigma, lossy.w)
+    for p in patches {
+        if saved[p.from] is .Some(old) {
+            match old.colors {
+                .Mixed(from) => field.patch(p, from),
+                .Stored(from) => field.patch(p, mix(from, image, low_steps)),
+            }
+        }
+    }
+    Frame { colors: .Mixed(move field), extras: move extras }
+}
+
+/// Colors stored as whole numbers, as the filters and patches need them.
+priv fn mix(colors: Vec<Channel>, image: ImageHeader, steps: [f32; 3]) -> Field {
+    let (w, h) = (colors[0].w, colors[0].h)
+    let out = Field.new(w, h)
+    let top = ((1i64 << image.bits.to_i64()) - 1).to_f32()
+    for y in 0..h {
+        let (r, g, b) = (out.at(0, y), out.at(1, y), out.at(2, y))
+        for x in 0..w {
+            let i = y * w + x
+            if image.xyb {
+                // They come as Y, X, and B less Y
+                out.px[r + x] = colors[1].px[i].to_f32() * steps[0] / 128.0
+                out.px[g + x] = colors[0].px[i].to_f32() * steps[1] / 128.0
+                out.px[b + x] = (colors[2].px[i] + colors[0].px[i]).to_f32() * steps[2] / 128.0
+            } else {
+                let last = colors.len() - 1
+                out.px[r + x] = colors[0].px[i].to_f32() / top
+                out.px[g + x] = colors[std.num.min(1u64, last)].px[i].to_f32() / top
+                out.px[b + x] = colors[last].px[i].to_f32() / top
+            }
+        }
+    }
+    move out
+}

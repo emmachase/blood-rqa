@@ -1,0 +1,62 @@
+/// Writes an account's export, the way serde_json's pretty printer does.
+namespace rqa
+
+/// The version of the archiver whose exports these match.
+pub const BUILD: str = "0.21.0"
+priv const FORMAT_VERSION: u32 = 4
+
+/// The export as the JSON that's saved, or `.None` when nothing was captured.
+pub fn Exporter.export(e: Exporter) -> Option<Vec<u8>> needs { std.Log } {
+    let j = Json.new(true)
+    if e.write(mut j) { .Some(j.out.into_vec()) } else { .None }
+}
+
+/// Writes the export, unless nothing was captured.
+fn Exporter.write(e: Exporter, mut j: Json) -> bool needs { std.Log } {
+    if e.is_empty() {
+        std.Log.warn("no data was recorded")
+        return false
+    }
+    if e.trailblazer is .None { std.Log.warn("trailblazer gender was not recorded") }
+    if e.uid is .None { std.Log.warn("uid was not recorded") }
+    if e.relics.is_empty() { std.Log.warn("relics were not recorded") }
+    if e.light_cones.is_empty() { std.Log.warn("light cones were not recorded") }
+    if e.characters.is_empty() { std.Log.warn("characters were not recorded") }
+    if !e.unresolved.is_empty() {
+        std.Log.warn("some characters' levels were not recorded", [.Uint("num", e.unresolved.len())])
+    }
+
+    j.open('{')
+    j.str("source", "reliquary_archiver")
+    j.str("build", BUILD)
+    j.number("version", FORMAT_VERSION)
+
+    j.key("metadata")
+    j.open('{')
+    if e.uid is .Some(uid) { j.number("uid", uid) } else { j.key("uid"); j.out.push_str("null") }
+    if e.trailblazer is .Some(t) { j.str("trailblazer", t) } else { j.key("trailblazer"); j.out.push_str("null") }
+    j.close('}')
+
+    j.key("gacha")
+    j.funds(e.funds)
+
+    j.key("materials")
+    j.open('[')
+    e.materials.for_each { _, m => j.material(m) }
+    j.close(']')
+    j.key("light_cones")
+    j.open('[')
+    e.light_cones.for_each { _, l => j.light_cone(l) }
+    j.close(']')
+    j.key("relics")
+    j.open('[')
+    e.relics.for_each { _, r => j.relic(r) }
+    j.close(']')
+    j.key("characters")
+    j.open('[')
+    e.characters.for_each { _, c => j.character(c) }
+    j.close(']')
+    j.numbers("recon_relics", e.recon_relics)
+    j.close('}')
+    true
+}

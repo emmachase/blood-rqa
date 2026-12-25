@@ -1,0 +1,829 @@
+/// Modular images: channels of whole numbers, each predicted from its neighbors with a decision
+/// tree picking how. Lossless images are these, and so are the parts of lossy ones that
+/// aren't pixels.
+namespace rqa.jxl
+
+/// One channel. `hshift` and `vshift` say how much smaller than the image it is, -1 for a table
+/// that isn't part of the picture.
+pub struct Channel {
+    w: u64
+    h: u64
+    hshift: i32 = 0
+    vshift: i32 = 0
+    px: Vec<i32> = []
+}
+
+pub fn Channel.sized(w: u64, h: u64) -> Channel { Channel { w, h } }
+
+/// The same size and shift, without the pixels.
+priv fn Channel.alike(c: Channel) -> Channel { Channel { w: c.w, h: c.h, hshift: c.hshift, vshift: c.vshift } }
+
+priv fn Channel.fits(a: Channel, b: Channel) -> bool {
+    a.w == b.w && a.h == b.h && a.hshift == b.hshift && a.vshift == b.vshift
+}
+
+// ---- the tree -----------------------------------------------------------------------------------
+
+/// A node: a question about a pixel's neighborhood, or at a leaf (`prop` -1) how to predict it.
+@derive(Copy)
+priv struct Node {
+    prop: i32
+    /// Above this it goes `left`, else `right`
+    value: i32 = 0
+    left: u32 = 0
+    right: u32 = 0
+    cluster: u32 = 0
+    predictor: u32 = 0
+    offset: i32 = 0
+    mul: i32 = 1
+}
+
+pub struct Tree {
+    priv nodes: Vec<Node>
+    priv code: Code
+}
+
+priv const MAX_NODES: u64 = 0x400000
+
+pub fn Tree.read(mut b: Bits) -> Tree fails { JxlError } {
+    let code = Code.read(mut b, 6)?
+    if code.constant(code.clusters[1].to_u64()) > 0 { fail .Broken("an endless tree") }
+    let s = code.begin(mut b)
+    let nodes: Vec<Node> = []
+    let left: u64 = 1
+    let leaves: u32 = 0
+    while left > 0 {
+        if nodes.len() >= MAX_NODES { fail .Broken("a tree") }
+        if nodes.len() % 1024 == 0 { b.check()? }
+        left -= 1
+        let prop = code.number(mut b, mut s, 1)
+        if prop > 0 {
+            if prop > 0x10000 { fail .Broken("a tree") }
+            let value = signed(code.number(mut b, mut s, 0))
+            // Children follow in the order their parents came
+            let first = (nodes.len() + 1 + left).to_u32()
+            nodes.push(Node { prop: prop.to_i32() - 1, value, left: first, right: first + 1 })
+            left += 2
+        } else {
+            let predictor = code.number(mut b, mut s, 2)
+            if predictor > 13 { fail .Broken("a predictor") }
+            let offset = signed(code.number(mut b, mut s, 3))
+            let log = code.number(mut b, mut s, 4)
+            if log > 30 { fail .Broken("a tree") }
+            let bits = code.number(mut b, mut s, 5)
+            if bits.to_u64() + 2 > (1u64 << (31 - log.to_u64())) { fail .Broken("a tree") }
+            nodes.push(Node { prop: -1, cluster: leaves, predictor, offset, mul: ((bits + 1) << log).to_i32() })
+            leaves += 1
+        }
+    }
+    code.finish(s)?
+    b.check()?
+    let numbers = Code.read(mut b, leaves.to_u64())?
+    for i in 0..nodes.len() {
+        if nodes[i].prop < 0 { nodes[i].cluster = numbers.clusters[nodes[i].cluster.to_u64()].to_u32() }
+    }
+    Tree { nodes: move nodes, code: move numbers }
+}
+
+/// The tree with the questions answered that are the same all over a channel.
+priv fn Tree.pruned(t: Tree, channel: u64, stream: u64) -> Vec<Node> {
+    let out: Vec<Node> = []
+    // Where each kept node came from, in the order they're kept
+    let from: Vec<u32> = [t.settle(0, channel, stream)]
+    let i: u64 = 0
+    while i < from.len() {
+        let n = t.nodes[from[i].to_u64()]
+        if n.prop >= 0 {
+            from.push(t.settle(n.left, channel, stream))
+            from.push(t.settle(n.right, channel, stream))
+            n.left = from.len().to_u32() - 2
+            n.right = from.len().to_u32() - 1
+        }
+        out.push(n)
+        i += 1
+    }
+    move out
+}
+
+priv fn Tree.settle(t: Tree, start: u32, channel: u64, stream: u64) -> u32 {
+    let at = start
+    loop {
+        let n = t.nodes[at.to_u64()]
+        if n.prop != 0 && n.prop != 1 { return at }
+        let v = if n.prop == 0 { channel.to_i64() } else { stream.to_i64() }
+        at = if v > n.value.to_i64() { n.left } else { n.right }
+    }
+}
+
+// ---- the predictor that corrects itself ---------------------------------------------------------
+
+@derive(Copy)
+pub struct Weights { p1: i64 = 16, p2: i64 = 10, p3: [i64; 5] = [7, 7, 7, 0, 0], w: [u32; 4] = [13, 12, 12, 12] }
+
+priv fn Weights.read(mut b: Bits) -> Weights {
+    let out = Weights {}
+    if b.flag() { return out }
+    out.p1 = b.read(5).to_i64()
+    out.p2 = b.read(5).to_i64()
+    for i in 0..5u64 { out.p3[i] = b.read(5).to_i64() }
+    for i in 0..4u64 { out.w[i] = b.read(4) }
+    out
+}
+
+/// It makes four guesses and mixes them by how well each did nearby.
+priv struct Corrector {
+    weights: Weights
+    w: u64
+    /// How far off the guesses were, for the row above and this one: four for each pixel
+    misses: Vec<u32>
+    /// And what it made of them
+    errors: Vec<i64>
+    guesses: [i64; 4] = [0; 4]
+    mixed: i64 = 0
+    /// The largest error nearby, which trees ask for
+    worst: i32 = 0
+}
+
+priv fn Corrector.of(weights: Weights, w: u64) -> Corrector {
+    Corrector { weights, w, misses: Vec.filled((w + 2) * 8, 0u32), errors: Vec.filled((w + 2) * 2, 0i64) }
+}
+
+/// 2^24 divided by 1 to 64.
+priv const SHARES: [u32; 64] = [
+    16777216, 8388608, 5592405, 4194304, 3355443, 2796202, 2396745, 2097152,
+    1864135, 1677721, 1525201, 1398101, 1290555, 1198372, 1118481, 1048576,
+    986895, 932067, 883011, 838860, 798915, 762600, 729444, 699050,
+    671088, 645277, 621378, 599186, 578524, 559240, 541200, 524288,
+    508400, 493447, 479349, 466033, 453438, 441505, 430185, 419430,
+    409200, 399457, 390167, 381300, 372827, 364722, 356962, 349525,
+    342392, 335544, 328965, 322638, 316551, 310689, 305040, 299593,
+    294337, 289262, 284359, 279620, 275036, 270600, 266305, 262144,
+]
+
+@inline @overflow(wrap)
+priv fn log2(v: u64) -> u64 { 63 - std.u64.leading_zeros(v) }
+
+@inline @overflow(wrap)
+priv fn share(miss: u32, most: u32) -> u64 {
+    let log = log2(miss.to_u64() + 1)
+    let shift = if log > 5 { log - 5 } else { 0 }
+    4 + ((most.to_u64() * SHARES[(miss.to_u64() >> shift) & 63].to_u64()) >> shift)
+}
+
+@inline
+priv fn larger(a: i64, b: i64) -> i64 {
+    let x = if a < 0 { 0 - a } else { a }
+    let y = if b < 0 { 0 - b } else { b }
+    if y > x { b } else { a }
+}
+
+/// Guesses a pixel, times 8.
+@overflow(wrap)
+priv fn Corrector.guess(mut c: Corrector, x: u64, odd: bool, n0: i32, w0: i32, ne0: i32, nw0: i32, nn0: i32) {
+    let here: u64 = if odd { 0 } else { c.w + 2 }
+    let above = c.w + 2 - here
+    let at = above + x
+    let at_ne = if x + 1 < c.w { at + 1 } else { at }
+    let at_nw = if x > 0 { at - 1 } else { at }
+    let shares: [u64; 4] = [0; 4]
+    let sum: u64 = 0
+    for i in 0..4u64 {
+        let miss = c.misses[at * 4 + i] + c.misses[at_ne * 4 + i] + c.misses[at_nw * 4 + i]
+        let s = share(miss, c.weights.w[i])
+        shares[i] = s
+        sum += s
+    }
+    let (n, w, ne, nw, nn) = (n0.to_i64() << 3, w0.to_i64() << 3, ne0.to_i64() << 3, nw0.to_i64() << 3, nn0.to_i64() << 3)
+    let ew = if x == 0 { 0i64 } else { c.errors[here + x - 1] }
+    let en = c.errors[at]
+    let enw = c.errors[at_nw]
+    let ene = c.errors[at_ne]
+    let p = c.weights.p3
+    let g0 = w + ne - n
+    let g1 = n - (((en + ew + ene) * c.weights.p1) >> 5)
+    let g2 = w - (((en + ew + enw) * c.weights.p2) >> 5)
+    let g3 = n - ((enw * p[0] + en * p[1] + ene * p[2] + (nn - n) * p[3] + (nw - w) * p[4]) >> 5)
+    c.guesses = [g0, g1, g2, g3]
+    c.worst = larger(larger(larger(ew, en), enw), ene).to_i32()
+
+    let down = log2(sum) - 4
+    let s0 = shares[0] >> down
+    let s1 = shares[1] >> down
+    let s2 = shares[2] >> down
+    let s3 = shares[3] >> down
+    let whole = s0 + s1 + s2 + s3
+    let total = (whole >> 1).to_i64() - 1 + g0 * s0.to_i64() + g1 * s1.to_i64() + g2 * s2.to_i64() + g3 * s3.to_i64()
+    let mixed = (total * SHARES[(whole - 1) & 63].to_i64()) >> 24
+    if ((en ^ ew) | (en ^ enw)) <= 0 {
+        let lo = std.num.min(std.num.min(n, w), ne)
+        let hi = std.num.max(std.num.max(n, w), ne)
+        mixed = std.num.min(std.num.max(mixed, lo), hi)
+    }
+    c.mixed = mixed
+}
+
+/// Learns from what the pixel really was.
+@overflow(wrap)
+priv fn Corrector.learn(mut c: Corrector, x: u64, odd: bool, v: i32) {
+    let here: u64 = if odd { 0 } else { c.w + 2 }
+    let above = c.w + 2 - here
+    let v8 = v.to_i64() << 3
+    c.errors[here + x] = c.mixed - v8
+    for i in 0..4u64 {
+        let off = c.guesses[i] - v8
+        let miss = (((if off < 0 { 0 - off } else { off }) + 3) >> 3).to_u32()
+        c.misses[(here + x) * 4 + i] = miss
+        c.misses[(above + x + 1) * 4 + i] = c.misses[(above + x + 1) * 4 + i] + miss
+    }
+}
+
+// ---- channels -----------------------------------------------------------------------------------
+
+@inline @overflow(wrap)
+priv fn between(n: i32, w: i32, nw: i32) -> i32 {
+    let lo = std.num.min(n, w)
+    let hi = std.num.max(n, w)
+    if nw > hi { lo } else if nw < lo { hi } else { n + w - nw }
+}
+
+@inline @overflow(wrap)
+priv fn size_of(v: i32) -> i32 { if v < 0 { 0 - v } else { v } }
+
+/// A pixel's surroundings.
+@derive(Copy)
+priv struct Near { n: i32, w: i32, nw: i32, ne: i32, nn: i32, ww: i32, nee: i32 }
+
+/// The ones a row's `x` has. `up` and `up2` are the rows above.
+@inline(always)
+priv fn Near.at(x: u64, y: u64, w: u64, row: [i32], up: [i32], up2: [i32]) -> Near {
+    let west = if x > 0 { row[x - 1] } else if y > 0 { up[0] } else { 0i32 }
+    let north = if y > 0 { up[x] } else { west }
+    let ne = if y > 0 && x + 1 < w { up[x + 1] } else { north }
+    Near {
+        n: north, w: west, ne,
+        nw: if x > 0 && y > 0 { up[x - 1] } else { west },
+        nn: if y > 1 { up2[x] } else { north },
+        ww: if x > 1 { row[x - 2] } else { west },
+        nee: if y > 0 && x + 2 < w { up[x + 2] } else { ne },
+    }
+}
+
+/// What a predictor makes of them. `mixed` is the correcting predictor's guess.
+@inline @overflow(wrap)
+priv fn predict(which: u32, a: Near, mixed: i64) -> i32 {
+    let (n, w, nw) = (a.n.to_i64(), a.w.to_i64(), a.nw.to_i64())
+    match which {
+        0 => 0,
+        1 => a.w,
+        2 => a.n,
+        3 => ((w + n) / 2).to_i32(),
+        4 => if std.i64.abs(n - nw) < std.i64.abs(w - nw) { a.w } else { a.n },
+        5 => between(a.n, a.w, a.nw),
+        6 => ((mixed + 3) >> 3).to_i32(),
+        7 => a.ne,
+        8 => a.nw,
+        9 => a.ww,
+        10 => ((w + nw) / 2).to_i32(),
+        11 => ((n + nw) / 2).to_i32(),
+        12 => ((n + a.ne.to_i64()) / 2).to_i32(),
+        _ => ((6 * n - 2 * a.nn.to_i64() + 7 * w + a.ww.to_i64() + a.nee.to_i64() + 3 * a.ne.to_i64() + 8) / 16).to_i32(),
+    }
+}
+
+/// What a tree asks about the channels before this one: four things for each, nearest first.
+@overflow(wrap)
+priv fn earlier(q: u64, x: u64, y: u64, done: [Channel], before: [u64]) -> i32 {
+    if q / 4 >= before.len() { return 0 }
+    let k = before[q / 4]
+    let at = y * done[k].w + x
+    let v = done[k].px[at]
+    match q % 4 {
+        0 => size_of(v),
+        1 => v,
+        more => {
+            let w = if x > 0 { done[k].px[at - 1] } else { 0i32 }
+            let n = if y > 0 { done[k].px[at - done[k].w] } else { w }
+            if x == 0 { w = n }
+            let nw = if x > 0 && y > 0 { done[k].px[at - done[k].w - 1] } else { w }
+            let off = v - between(n, w, nw)
+            if more == 2 { size_of(off) } else { off }
+        }
+    }
+}
+
+/// Reads channel `i`, whose pixels are what the tree's numbers add to its predictions.
+@overflow(wrap)
+priv fn read_channel(mut b: Bits, mut s: Stream, t: Tree, weights: Weights, done: [Channel], i: u64, stream: u64, widest: u64) -> Vec<i32> {
+    let (w, h) = (done[i].w, done[i].h)
+    let nodes = t.pruned(i, stream)
+    let px = Vec.filled(w * h, 0i32)
+
+    let corrects = false
+    let looks_back = false
+    for n in nodes {
+        if n.prop == 15 || (n.prop < 0 && n.predictor == 6) { corrects = true }
+        if n.prop > 15 { looks_back = true }
+    }
+    let before: Vec<u64> = []
+    if looks_back {
+        let k = i
+        while k > 0 {
+            k -= 1
+            if done[k].fits(done[i]) { before.push(k) }
+        }
+    }
+
+    if nodes.len() == 1 {
+        let n = nodes[0]
+        let only = t.code.constant(n.cluster.to_u64())
+        if only >= 0 && n.predictor == 0 {
+            let v = signed(only.to_u32()) * n.mul + n.offset
+            if v != 0 { for k in 0..px.len() { px[k] = v } }
+            return move px
+        }
+    }
+
+    let c = Corrector.of(weights, if corrects { w } else { 0 })
+    let row = Vec.filled(w, 0i32)
+    let up = Vec.filled(w, 0i32)
+    let up2 = Vec.filled(w, 0i32)
+    for y in 0..h {
+        let odd = y & 1 == 1
+        let slope: i32 = 0
+        for x in 0..w {
+            let a = Near.at(x, y, w, row, up, up2)
+            if corrects { c.guess(x, odd, a.n, a.w, a.ne, a.nw, a.nn) }
+            let at: u64 = 0
+            let flat = a.w + a.n - a.nw
+            loop {
+                let prop = nodes[at].prop
+                if prop < 0 { break }
+                let v = match prop {
+                    2 => y.to_i32(),
+                    3 => x.to_i32(),
+                    4 => size_of(a.n),
+                    5 => size_of(a.w),
+                    6 => a.n,
+                    7 => a.w,
+                    8 => a.w - slope,
+                    9 => flat,
+                    10 => a.w - a.nw,
+                    11 => a.nw - a.n,
+                    12 => a.n - a.ne,
+                    13 => a.n - a.nn,
+                    14 => a.w - a.ww,
+                    15 => c.worst,
+                    q => earlier(q.to_u64() - 16, x, y, done, before),
+                }
+                at = if v > nodes[at].value { nodes[at].left.to_u64() } else { nodes[at].right.to_u64() }
+            }
+            slope = flat
+            let leaf = nodes[at]
+            let more = signed(t.code.next(mut b, mut s, leaf.cluster.to_u64(), widest))
+            let v = more * leaf.mul + leaf.offset + predict(leaf.predictor, a, c.mixed)
+            if corrects { c.learn(x, odd, v) }
+            row[x] = v
+        }
+        std.slice.copy_from(mut px[y * w..(y + 1) * w], row)
+        std.mem.swap(mut up, mut up2)
+        std.mem.swap(mut up, mut row)
+    }
+    move px
+}
+
+// ---- transforms ---------------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Squeeze { horizontal: bool, in_place: bool, first: u64, count: u64 }
+
+/// What was done to the channels before they were coded, to undo after.
+priv enum Transform {
+    /// Three channels mixed, as luma and chroma
+    Mix { first: u64, kind: u32 },
+    /// Channels replaced by places in a table
+    Palette { first: u64, count: u64, colors: u64, deltas: u64, predictor: u32 },
+    /// Channels halved again and again, with what's missing kept apart
+    Squeeze(Vec<Squeeze>),
+}
+
+priv const FIRST: [Way; 4] = [Way { base: 0, bits: 3 }, Way { base: 8, bits: 6 }, Way { base: 72, bits: 10 }, Way { base: 1096, bits: 13 }]
+
+priv fn Transform.read(mut b: Bits) -> Transform fails { JxlError } {
+    match b.read(2) {
+        0 => {
+            let first = b.pick(FIRST).to_u64()
+            let kind = b.pick([Way { base: 6 }, Way { base: 0, bits: 2 }, Way { base: 2, bits: 4 }, Way { base: 10, bits: 6 }])
+            if kind > 41 { fail .Broken("a color mix") }
+            .Mix { first, kind }
+        }
+        1 => {
+            let first = b.pick(FIRST).to_u64()
+            let count = b.pick([Way { base: 1 }, Way { base: 3 }, Way { base: 4 }, Way { base: 1, bits: 13 }]).to_u64()
+            let colors = b.pick([Way { base: 0, bits: 8 }, Way { base: 256, bits: 10 }, Way { base: 1280, bits: 12 }, Way { base: 5376, bits: 16 }]).to_u64()
+            let deltas = b.pick([Way { base: 0 }, Way { base: 1, bits: 8 }, Way { base: 257, bits: 10 }, Way { base: 1281, bits: 16 }]).to_u64()
+            let predictor = b.read(4)
+            if predictor > 13 { fail .Broken("a predictor") }
+            .Palette { first, count, colors, deltas, predictor }
+        }
+        2 => {
+            let n = b.pick([Way { base: 0 }, Way { base: 1, bits: 4 }, Way { base: 9, bits: 6 }, Way { base: 41, bits: 8 }])
+            let steps: Vec<Squeeze> = []
+            for _ in 0..n {
+                let horizontal = b.flag()
+                let in_place = b.flag()
+                let first = b.pick(FIRST).to_u64()
+                let count = b.pick([Way { base: 1 }, Way { base: 2 }, Way { base: 3 }, Way { base: 4, bits: 4 }]).to_u64()
+                steps.push(Squeeze { horizontal, in_place, first, count })
+            }
+            .Squeeze(move steps)
+        }
+        _ => { fail .Broken("a transform") }
+    }
+}
+
+/// A modular image, as it's coded: `tables` channels that aren't part of the picture, then those
+/// that are, maybe transformed.
+pub struct Modular {
+    channels: Vec<Channel>
+    tables: u64 = 0
+    priv transforms: Vec<Transform> = []
+    priv weights: Weights = Weights {}
+    /// How many channels, from the first, have their pixels
+    ready: u64 = 0
+}
+
+/// The steps a squeeze takes when it doesn't say.
+priv fn usual_squeeze(channels: [Channel], tables: u64) -> Vec<Squeeze> {
+    let out: Vec<Squeeze> = []
+    let count = channels.len() - tables
+    if count == 0 { return move out }
+    let w = channels[tables].w
+    let h = channels[tables].h
+    if count >= 3 && channels[tables + 1].w == w && channels[tables + 1].h == h {
+        out.push(Squeeze { horizontal: true, in_place: false, first: tables + 1, count: 2 })
+        out.push(Squeeze { horizontal: false, in_place: false, first: tables + 1, count: 2 })
+    }
+    if h >= w && h > 8 {
+        out.push(Squeeze { horizontal: false, in_place: true, first: tables, count })
+        h = (h + 1) / 2
+    }
+    while w > 8 || h > 8 {
+        if w > 8 {
+            out.push(Squeeze { horizontal: true, in_place: true, first: tables, count })
+            w = (w + 1) / 2
+        }
+        if h > 8 {
+            out.push(Squeeze { horizontal: false, in_place: true, first: tables, count })
+            h = (h + 1) / 2
+        }
+    }
+    move out
+}
+
+/// Changes the list of channels as the encoder did, so it says what was coded.
+priv fn Modular.prepare(mut m: Modular, t: Transform) -> Transform fails { JxlError } {
+    match t {
+        .Mix { first, kind } => {
+            m.check_alike(first, 3)?
+            .Mix { first, kind }
+        }
+        .Palette { first, count, colors, deltas, predictor } => {
+            m.check_alike(first, count)?
+            if first < m.tables {
+                if first + count > m.tables { fail .Broken("a palette") }
+                m.tables = m.tables + 2 - count
+            } else {
+                m.tables += 1
+            }
+            let kept: Vec<Channel> = [Channel { w: colors, h: count, hshift: -1, vshift: -1 }]
+            for i in 0..m.channels.len() {
+                if i <= first || i >= first + count { kept.push(m.channels[i].alike()) }
+            }
+            m.channels = move kept
+            .Palette { first, count, colors, deltas, predictor }
+        }
+        .Squeeze(given) => {
+            let steps = if given.len() == 0 { usual_squeeze(m.channels, m.tables) } else { given.clone() }
+            for q in steps {
+                let end = q.first + q.count
+                if end > m.channels.len() { fail .Broken("a squeeze") }
+                if q.first < m.tables {
+                    if !q.in_place || end > m.tables { fail .Broken("a squeeze") }
+                    m.tables += q.count
+                }
+                let rest: Vec<Channel> = []
+                for i in q.first..end {
+                    let c = m.channels[i].alike()
+                    if c.w == 0 || c.h == 0 || c.hshift > 30 || c.vshift > 30 { fail .Broken("a squeeze") }
+                    let r = c.alike()
+                    if q.horizontal {
+                        r.w = c.w / 2
+                        c.w = (c.w + 1) / 2
+                        if c.hshift >= 0 {
+                            c.hshift += 1
+                            r.hshift += 1
+                        }
+                    } else {
+                        r.h = c.h / 2
+                        c.h = (c.h + 1) / 2
+                        if c.vshift >= 0 {
+                            c.vshift += 1
+                            r.vshift += 1
+                        }
+                    }
+                    m.channels[i] = move c
+                    rest.push(move r)
+                }
+                let all: Vec<Channel> = []
+                let split = if q.in_place { end } else { m.channels.len() }
+                for i in 0..split { all.push(m.channels[i].alike()) }
+                for r in rest { all.push(r.alike()) }
+                for i in split..m.channels.len() { all.push(m.channels[i].alike()) }
+                m.channels = move all
+            }
+            .Squeeze(move steps)
+        }
+    }
+}
+
+priv fn Modular.check_alike(m: Modular, first: u64, count: u64) fails { JxlError } {
+    if first + count > m.channels.len() { fail .Broken("a transform") }
+    for i in first + 1..first + count {
+        if m.channels[i].w != m.channels[first].w || m.channels[i].h != m.channels[first].h { fail .Broken("a transform") }
+    }
+}
+
+/// Reads a modular image with these channels. With a `limit`, the pixels of channels larger than
+/// it are left for the sections that follow. `shared` is the tree images can use instead of
+/// their own.
+pub fn read_modular(mut b: Bits, move channels: Vec<Channel>, shared: Option<Tree>, stream: u64, limit: u64) -> Modular fails { JxlError } {
+    let m = Modular { channels: move channels }
+    if m.channels.len() == 0 { return move m }
+    let use_shared = b.flag()
+    m.weights = Weights.read(mut b)
+    let n = b.pick([Way { base: 0 }, Way { base: 1 }, Way { base: 2, bits: 4 }, Way { base: 18, bits: 8 }])
+    for _ in 0..n {
+        let t = Transform.read(mut b)?
+        b.check()?
+        let whole = m.prepare(t)?
+        m.transforms.push(move whole)
+        if m.channels.len() > 0x10000 { fail .Broken("too many channels") }
+    }
+    if use_shared {
+        if shared is .Some(t) { m.read_pixels(mut b, t, stream, limit)? } else { fail .Broken("a missing tree") }
+    } else {
+        let t = Tree.read(mut b)?
+        m.read_pixels(mut b, t, stream, limit)?
+    }
+    move m
+}
+
+priv fn Modular.read_pixels(mut m: Modular, mut b: Bits, t: Tree, stream: u64, limit: u64) fails { JxlError } {
+    let n: u64 = 0
+    let widest: u64 = 0
+    while n < m.channels.len() {
+        let (w, h) = (m.channels[n].w, m.channels[n].h)
+        if n >= m.tables && (w > limit || h > limit) { break }
+        if w > 0 && h > 0 { widest = std.num.max(widest, w) }
+        n += 1
+    }
+    m.ready = n
+    if n == 0 { return }
+    let s = t.code.begin(mut b)
+    for i in 0..n {
+        if m.channels[i].w == 0 || m.channels[i].h == 0 { continue }
+        let px = read_channel(mut b, mut s, t, m.weights, m.channels, i, stream, widest)
+        b.check()?
+        m.channels[i].px = move px
+    }
+    t.code.finish(s)?
+}
+
+/// Undoes the transforms, last first, and leaves the picture's own channels.
+pub fn Modular.finish(mut m: Modular, bits: u32) fails { JxlError } {
+    let k = m.transforms.len()
+    while k > 0 {
+        k -= 1
+        match m.transforms[k] {
+            .Mix { first, kind } => {
+                let (f, how) = (first, kind)
+                unmix(mut m.channels, f, how)
+            }
+            .Palette { first, count, colors, deltas, predictor } => {
+                let p = Table { first, count, colors: colors.to_i64(), deltas: deltas.to_i64(), predictor }
+                unpalette(mut m.channels, p, m.weights, bits)
+            }
+            .Squeeze(steps) => {
+                let own = steps.clone()
+                let i = own.len()
+                while i > 0 {
+                    i -= 1
+                    unsqueeze(mut m.channels, own[i])
+                }
+            }
+        }
+    }
+    m.transforms = []
+}
+
+@overflow(wrap)
+priv fn unmix(mut channels: Vec<Channel>, first: u64, how: u32) {
+    let c = std.mem.replace(mut channels[first + 2].px, [])
+    let b = std.mem.replace(mut channels[first + 1].px, [])
+    let a = std.mem.replace(mut channels[first].px, [])
+    let kind = how % 7
+    let n = a.len()
+    if kind == 6 {
+        for i in 0..n {
+            let t = a[i] - (c[i] >> 1)
+            let green = c[i] + t
+            let blue = t - (b[i] >> 1)
+            a[i] = blue + b[i]
+            b[i] = green
+            c[i] = blue
+        }
+    } else if kind != 0 {
+        for i in 0..n {
+            let first_one = a[i]
+            let third = if kind & 1 != 0 { c[i] + first_one } else { c[i] }
+            if kind >> 1 == 1 {
+                b[i] = b[i] + first_one
+            } else if kind >> 1 == 2 {
+                b[i] = b[i] + ((first_one + third) >> 1)
+            }
+            c[i] = third
+        }
+    }
+    // Where each of the three goes
+    let to: [u64; 3] = match how / 7 {
+        0 => [0, 1, 2],
+        1 => [1, 2, 0],
+        2 => [2, 0, 1],
+        3 => [0, 2, 1],
+        4 => [1, 0, 2],
+        _ => [2, 1, 0],
+    }
+    channels[first + to[0]].px = move a
+    channels[first + to[1]].px = move b
+    channels[first + to[2]].px = move c
+}
+
+@derive(Copy)
+priv struct Table { first: u64, count: u64, colors: i64, deltas: i64, predictor: u32 }
+
+@overflow(wrap)
+priv fn unpalette(mut channels: Vec<Channel>, p: Table, weights: Weights, bits: u32) {
+    let .Some(taken) = channels.try_remove(0) else { return }
+    let table = taken.px.clone()
+    let (w, h) = (channels[p.first].w, channels[p.first].h)
+    let indices = std.mem.replace(mut channels[p.first].px, [])
+    let depth = bits.to_i64()
+    let top = (1i64 << depth) - 1
+    let made: Vec<Channel> = []
+    for c in 0..p.count {
+        let out = Vec.filled(w * h, 0i32)
+        for i in 0..indices.len() {
+            let at = indices[i].to_i64()
+            if at >= 0 && at < p.colors {
+                out[i] = table[c * p.colors.to_u64() + at.to_u64()]
+                continue
+            }
+            // Colors that aren't in the table: a coarse cube, a fine one, and steps from before
+            let v: i64 = 0
+            if at >= p.colors {
+                let over = at - p.colors
+                if over < 64 {
+                    v = (if c < 3 { ((over >> (2 * c.to_i64())) & 3) * top / 4 } else { 0i64 }) + (1i64 << std.num.max(depth - 3, 0))
+                } else {
+                    over -= 64
+                    for _ in 0..c { over = over / 5 }
+                    v = (over % 5) * top / 4
+                }
+            } else if c < 3 {
+                let step = (0 - (at + 1)) % 143
+                v = STEPS[((step + 1) >> 1).to_u64() * 3 + c].to_i64()
+                if step & 1 == 0 { v = 0 - v }
+                if depth > 8 { v = v << (std.num.min(depth, 24) - 8) }
+            }
+            out[i] = v.to_i32()
+        }
+        if p.deltas > 0 { add_predictions(mut out, indices, w, h, p, weights) }
+        made.push(Channel { w, h, hshift: channels[p.first].hshift, vshift: channels[p.first].vshift, px: move out })
+    }
+    let all: Vec<Channel> = []
+    let old = std.mem.replace(mut channels, [])
+    let i: u64 = 0
+    for c in move old {
+        if i == p.first { all.append_move(std.mem.replace(mut made, [])) } else { all.push(move c) }
+        i += 1
+    }
+    channels = move all
+}
+
+/// Some of a palette's colors are differences from a prediction.
+@overflow(wrap)
+priv fn add_predictions(mut px: Vec<i32>, indices: Vec<i32>, w: u64, h: u64, p: Table, weights: Weights) {
+    let corrects = p.predictor == 6
+    let c = Corrector.of(weights, if corrects { w } else { 0 })
+    let none: Vec<i32> = Vec.filled(w, 0i32)
+    let up2 = none.clone()
+    let up = none.clone()
+    let row = move none
+    for y in 0..h {
+        let odd = y & 1 == 1
+        for x in 0..w {
+            let a = Near.at(x, y, w, row, up, up2)
+            if corrects { c.guess(x, odd, a.n, a.w, a.ne, a.nw, a.nn) }
+            let v = px[y * w + x]
+            if indices[y * w + x].to_i64() < p.deltas { v = v + predict(p.predictor, a, c.mixed) }
+            if corrects { c.learn(x, odd, v) }
+            px[y * w + x] = v
+            row[x] = v
+        }
+        std.mem.swap(mut up, mut up2)
+        std.mem.swap(mut up, mut row)
+    }
+}
+
+/// How much two pixels squeezed into one likely differ, from the averages around them.
+@inline @overflow(wrap)
+priv fn lean(a: i32, b: i32, c: i32) -> i32 {
+    if a >= b && b >= c {
+        let x = (4 * a - 3 * c - b + 6) / 12
+        if x - (x & 1) > 2 * (a - b) { x = 2 * (a - b) + 1 }
+        if x + (x & 1) > 2 * (b - c) { x = 2 * (b - c) }
+        x
+    } else if a <= b && b <= c {
+        let x = (4 * a - 3 * c - b - 6) / 12
+        if x + (x & 1) < 2 * (a - b) { x = 2 * (a - b) - 1 }
+        if x - (x & 1) < 2 * (b - c) { x = 2 * (b - c) }
+        x
+    } else {
+        0
+    }
+}
+
+@overflow(wrap)
+priv fn unsqueeze(mut channels: Vec<Channel>, q: Squeeze) {
+    let from = if q.in_place { q.first + q.count } else { channels.len() - q.count }
+    for i in 0..q.count {
+        let .Some(rest) = channels.try_remove(from) else { return }
+        let k = q.first + i
+        let avg = std.mem.replace(mut channels[k].px, [])
+        let (cw, ch) = (channels[k].w, channels[k].h)
+        if q.horizontal {
+            let w = cw + rest.w
+            let out = Vec.filled(w * ch, 0i32)
+            for y in 0..ch {
+                let left = avg[y * cw]
+                for x in 0..rest.w {
+                    let here = avg[y * cw + x]
+                    let next = if x + 1 < cw { avg[y * cw + x + 1] } else { here }
+                    let off = rest.px[y * rest.w + x] + lean(left, here, next)
+                    let first = here + off / 2
+                    left = first - off
+                    out[y * w + 2 * x] = first
+                    out[y * w + 2 * x + 1] = left
+                }
+                if w & 1 == 1 { out[y * w + w - 1] = avg[y * cw + cw - 1] }
+            }
+            channels[k].px = move out
+            channels[k].w = w
+            if channels[k].hshift > 0 { channels[k].hshift = channels[k].hshift - 1 }
+        } else {
+            let h = ch + rest.h
+            let out = Vec.filled(cw * h, 0i32)
+            for y in 0..rest.h {
+                for x in 0..cw {
+                    let here = avg[y * cw + x]
+                    let next = if y + 1 < ch { avg[(y + 1) * cw + x] } else { here }
+                    let up = if y > 0 { out[(2 * y - 1) * cw + x] } else { here }
+                    let off = rest.px[y * cw + x] + lean(up, here, next)
+                    let first = here + off / 2
+                    out[2 * y * cw + x] = first
+                    out[(2 * y + 1) * cw + x] = first - off
+                }
+            }
+            if h & 1 == 1 { for x in 0..cw { out[(h - 1) * cw + x] = avg[(ch - 1) * cw + x] } }
+            channels[k].px = move out
+            channels[k].h = h
+            if channels[k].vshift > 0 { channels[k].vshift = channels[k].vshift - 1 }
+        }
+    }
+}
+
+/// The palette's built-in steps, for red, green and blue.
+priv const STEPS: [i16; 216] = [
+    0, 0, 0, 4, 4, 4, 11, 0, 0, 0, 0, -13, 0, -12, 0, -10, -10, -10,
+    -18, -18, -18, -27, -27, -27, -18, -18, 0, 0, 0, -32, -32, 0, 0, -37, -37, -37,
+    0, -32, -32, 24, 24, 45, 50, 50, 50, -45, -24, -24, -24, -45, -45, 0, -24, -24,
+    -34, -34, 0, -24, 0, -24, -45, -45, -24, 64, 64, 64, -32, 0, -32, 0, -32, 0,
+    -32, 0, 32, -24, -45, -24, 45, 24, 45, 24, -24, -45, -45, -24, 24, 80, 80, 80,
+    64, 0, 0, 0, 0, -64, 0, -64, -64, -24, -24, 45, 96, 96, 96, 64, 64, 0,
+    45, -24, -24, 34, -34, 0, 112, 112, 112, 24, -45, -45, 45, 45, -24, 0, -32, 32,
+    24, -24, 45, 0, 96, 96, 45, -24, 24, 24, -45, -24, -24, -45, 24, 0, -64, 0,
+    96, 0, 0, 128, 128, 128, 64, 0, 64, 144, 144, 144, 96, 96, 0, -36, -36, 36,
+    45, -24, -45, 45, -45, -24, 0, 0, -96, 0, 128, 128, 0, 96, 0, 45, 24, -45,
+    -128, 0, 0, 24, -45, 24, -45, 24, -45, 64, 0, -64, 64, -64, -64, 96, 0, 96,
+    45, -45, 24, 24, 45, -45, 64, 64, -64, 128, 128, 0, 0, 0, -128, -24, 45, -45,
+]
