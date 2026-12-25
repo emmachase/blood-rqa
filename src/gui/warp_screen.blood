@@ -440,12 +440,14 @@ priv fn rail_ticket(a: App, mut ui: sp.Ui, summary: rqa.warps.Summary, stats: rq
             return
         }
         // The selected ticket lies exactly over the plain one, its frame and the head above it spilling out
-        ui.stack(
-            key: "framed-$whose", place: .Absolute, left: SELECTED_LEFT * k, top: 0.0 - (pic.size.y - SELECTED_BELOW - own.y) * k, w: .Px(pic.size.x * k), h: .Px(pic.size.y * k)
+        let (left, top, w, h) = (SELECTED_LEFT * k, 0.0 - (pic.size.y - SELECTED_BELOW - own.y) * k, sp.Len.Px(pic.size.x * k), sp.Len.Px(pic.size.y * k))
+        ui.block(
+            key: "framed-$whose", place: .Absolute, left: left, top: top, w: w, h: h, label: " ", image: pic.id
             enter: .{ opacity: 0.0 }, enter_motion: .Spring { response: 0.35, bounce: 0.0 }, exit: .{ opacity: 0.0 }, exit_motion: .Spring { response: 0.18, bounce: 0.0 }
-        ) { ui =>
-            ui.block(w: .Fill, h: .Fill, label: " ", image: pic.id)
-            if a.warps.picked is .Some(p) && p.pool == pool { shine(mut ui, pic.id, p.at) }
+        )
+        // Beside it, not in it: it's bright from the start, while the ticket still fades in
+        if a.warps.picked is .Some(p) && p.pool == pool {
+            ui.stack(key: "shine", place: .Absolute, left: left, top: top, w: w, h: h, ghost: true) { ui => shine(mut ui, pic.id, p.at) }
         }
     }
 }
@@ -453,8 +455,8 @@ priv fn rail_ticket(a: App, mut ui: sp.Ui, summary: rqa.warps.Summary, stats: rq
 /// Light catching a ticket that was picked `at`: the ticket itself in white, seen where a slanted band of light sweeps
 /// over it once. It's new with each pick, so each sweeps
 priv fn shine(mut ui: sp.Ui, ticket: sp.ImageId, at: u64) {
-    // Where the band starts, as a part of the ticket's width: from before the ticket to past it
-    let from = ui.play("shine-$at", 0.0 - 0.52 - 0.5, [sp.Keyframe { to: -1.02, secs: 0.06 }, sp.Keyframe { to: 1.5, secs: 0.5, curve: .Linear }])
+    // Where the band starts, as a part of the ticket's width: from just inside the ticket, so it's seen at once, to past it
+    let from = ui.play("shine-$at", -0.4, [sp.Keyframe { to: 1.0, secs: 0.3, curve: .Linear }])
     let to = from + 0.52
     if to <= 0.0 || from >= 1.0 { return }
     let (soft, clear) = (0.52f32 * 0.18, sp.WHITE.alpha(0.0))

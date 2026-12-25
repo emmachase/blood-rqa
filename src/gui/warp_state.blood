@@ -1,7 +1,7 @@
 /// The warp tracker's part of the window's state: what the warp database reports, and the warp screen's own.
 namespace rqa.gui
 
-/// How long a ticket picked on the warp screen's rail shines: the shine's delay and sweep, and enough over that frames
+/// How long a ticket picked on the warp screen's rail shines: the shine's sweep, and enough over that frames
 /// that take long (its art comes in at the same time) don't cut it short
 pub const SHINE_FOR: u64 = 1_000_000_000
 
