@@ -333,9 +333,9 @@ fn segments(mut ui: sp.Ui, t: Theme, name: str, chosen: u64, items: [str], wide:
     if now != chosen { .Some(now) } else { .None }
 }
 
-/// A plate over a dimmed window, with a title, closed by its ring button, Escape or a click beside it. True while it
-/// stays open.
-fn sheet(mut ui: sp.Ui, t: Theme, title: str, open: bool, width: f32, body: (mut sp.Ui) -> ()) -> bool {
+/// A plate over a dimmed window, with a title, closed by its ring button, Escape or a click beside it. `.Some` when
+/// it was.
+fn sheet(mut ui: sp.Ui, t: Theme, title: str, open: bool, width: f32, body: (mut sp.Ui) -> ()) -> Option<sp.Closed> {
     let sheen = t.sheen()
     ui.dialog(
         title, open, bare: true, outside: true, scroll: false

@@ -164,12 +164,23 @@ priv fn CardPlace.piece(p: CardPlace, card: Card, rect: sp.Rect, angle: f32) -> 
 
 // The picture
 
+/// How far a banner's layers slide on the game's screen, from the back
+priv const LAYER_TRAVEL: [f32; 3] = [77.0, 93.0, 104.0]
+/// How far a light cone's shadow, back glass, art and front glass slide, in the card's units
+priv const CONE_TRAVEL: [f32; 4] = [180.0, 230.0, 310.0, 400.0]
+
 /// Art in the place, back to front: stretched to an area of the window, then turned about its middle.
 @derive(Copy)
 pub struct Slab {
     pub art: Art
     pub at: sp.Rect
     pub angle: f32 = 0.0
+    /// Which of the art's pieces it is, from the back: those further front come in a little later
+    pub piece: u32 = 0
+    /// How far it slides in from, and goes back to when it leaves
+    pub travel: f32 = 0.0
+    /// Seconds before it comes in
+    pub wait: f32 = 0.0
     /// Its edges fade away, so it reads as part of the place rather than a picture on it
     pub soft: bool = false
 }
@@ -187,6 +198,8 @@ pub enum Ground {
 }
 
 pub struct Place {
+    /// Whose art it is
+    pub item: u32 = 0
     pub fit: Fit
     pub ground: Ground
     pub slabs: Vec<Slab> = []
@@ -198,6 +211,7 @@ pub fn App.place(a: App, hero: Option<u32>, accent: sp.Color, room: sp.Vec2, wra
     let fit = Fit.of(room.x)
     let p = Place { fit, ground: .Nothing }
     let .Some(item) = hero else { return p }
+    p.item = item
     let banner = a.art.banner(item)
     let card = a.art.card(item)
     let own: Art = .Piece { item, layer: .Backdrop }
@@ -211,7 +225,13 @@ pub fn App.place(a: App, hero: Option<u32>, accent: sp.Color, room: sp.Vec2, wra
         let f = frame_art(main.canvas, main.rect, on_screen, main.weight, room, fit)
         // The layers come in together, so the art arrives whole rather than a piece at a time
         let coming = false
+        let next: u32 = 0
         for layer in [Layer.Back, Layer.Back2, Layer.Main, Layer.Front, Layer.Front2] {
+            // A second background takes the character's place in the entrance, and the character the front's, as the
+            // game has them. Without one the others keep theirs
+            if layer == .Back2 && !b.has(.Back2) { continue }
+            let i = next
+            next += 1
             let .Some(piece) = b.layer(layer) else { continue }
             let .Some(on) = piece.on_screen else { continue }
             let art: Art = .Piece { item, layer }
@@ -222,7 +242,8 @@ pub fn App.place(a: App, hero: Option<u32>, accent: sp.Color, room: sp.Vec2, wra
             let scale = on.w / piece.canvas.x * f.k
             let x = f.x + (on.x + piece.rect.x * on.w / piece.canvas.x) * f.k
             let y = f.y + (on.y + piece.rect.y * on.h / piece.canvas.y) * f.k
-            p.slabs.push(Slab { art, at: sp.Rect { x, y: y, w: piece.rect.w * scale, h: piece.rect.h * scale } })
+            let at = sp.Rect { x, y: y, w: piece.rect.w * scale, h: piece.rect.h * scale }
+            p.slabs.push(Slab { art, at, piece: i, travel: LAYER_TRAVEL[std.num.min(i, 2)] * f.k * 1.6, wait: i.to_f32() * 0.06 })
         }
         if coming { p.slabs.clear() }
         return p
@@ -235,13 +256,14 @@ pub fn App.place(a: App, hero: Option<u32>, accent: sp.Color, room: sp.Vec2, wra
         let whole = sp.Rect { x: 0.0, y: 0.0, w: c.size.x, h: c.size.y }
         let pieces: [(Art, sp.Rect, f32); 4] = [(shadow, c.shadow.at, 0.0), (.Card(.Back), c.back.at, c.angle), (.Portrait(item), whole, c.angle), (.Card(.Front), c.front.at, c.angle)]
         let coming = a.art.get(.Portrait(item)) is .None
-        for (art, rect, angle) in pieces {
+        for i in 0..pieces.len() {
+            let (art, rect, angle) = pieces[i]
             if a.art.get(art) is .None {
                 if a.art.coming(art) { coming = true }
                 continue
             }
             let box = at.piece(c, rect, angle)
-            p.slabs.push(Slab { art, at: sp.Rect { x: box.x, y: box.y, w: box.w, h: box.h }, angle })
+            p.slabs.push(Slab { art, at: sp.Rect { x: box.x, y: box.y, w: box.w, h: box.h }, angle, piece: i.to_u32(), travel: CONE_TRAVEL[i] * at.scale, wait: i.to_f32() * 0.05 })
         }
         // Empty until all of it is there, so it arrives whole
         if coming { p.slabs.clear() }
@@ -257,7 +279,7 @@ pub fn App.place(a: App, hero: Option<u32>, accent: sp.Color, room: sp.Vec2, wra
             let side = std.f32.max(std.f32.min(room.y - ART_TOP - PAD, room.x - from - PAD), 240.0)
             sp.Rect { x: (from + room.x - PAD) / 2.0 - side / 2.0, y: ART_TOP + (room.y - ART_TOP - PAD - side) / 2.0, w: side, h: side }
         }
-        p.slabs.push(Slab { art: .Portrait(item), at: sp.Rect { x: at.x, y: at.y, w: at.w, h: at.h }, soft: true })
+        p.slabs.push(Slab { art: .Portrait(item), at: sp.Rect { x: at.x, y: at.y, w: at.w, h: at.h }, travel: 90.0, soft: true })
     }
     p
 }

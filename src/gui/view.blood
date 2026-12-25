@@ -14,9 +14,12 @@ pub fn view(mut a: App, mut ui: sp.Ui) needs { std.sys.Clock } {
     let t = a.theme()
     ui.theme = t.widgets()
     ui.stack(key: "window", w: .Fill, h: .Fill, align: .Stretch, clip: true, bg: t.bg, fg: t.text) { ui =>
+        // One fades into the other
         if a.screen is .Warps { warp_screen(mut a, mut ui, t) } else {
-            backdrop(a, mut ui, t)
-            home(mut a, mut ui, t)
+            ui.stack(key: "home-screen", w: .Fill, h: .Fill, align: .Stretch, enter: .{ opacity: 0.0 }, exit: .{ opacity: 0.0 }) { ui =>
+                backdrop(a, mut ui, t)
+                home(mut a, mut ui, t)
+            }
         }
         title_strip(mut ui, t)
         settings_sheet(mut a, mut ui, t)

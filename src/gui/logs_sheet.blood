@@ -5,8 +5,7 @@ namespace rqa.gui
 priv const LEVELS: [std.log.Level; 3] = [std.log.Level.Info, std.log.Level.Debug, std.log.Level.Trace]
 
 fn logs_sheet(mut a: App, mut ui: sp.Ui, t: Theme) {
-    let was = a.panel == .Some(Panel.Logs)
-    let open = sheet(mut ui, t, "Logs", was, 680.0) { ui =>
+    if (sheet(mut ui, t, "Logs", a.panel == .Some(Panel.Logs), 680.0) { ui =>
         ui.col(w: .Fill, pad_x: 22.0, pad_t: 16.0, pad_b: 22.0, gap: 12.0) { ui =>
             ui.row(w: .Fill, gap: 8.0, align: .Center, wrap: true) { ui =>
                 ui.text("Detail", GROUP.ink(t.muted))
@@ -24,8 +23,7 @@ fn logs_sheet(mut a: App, mut ui: sp.Ui, t: Theme) {
             }
             ui.text("Last $LOG_TAIL lines. Copy or save the full log for bug reports.", SMALL.ink(t.faint))
         }
-    }
-    if was && !open { a.panel = .None }
+    }) is .Some(_) { a.panel = .None }
 }
 
 /// A line with its time faded and its level colored, wrapping as one paragraph.

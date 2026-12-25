@@ -32,7 +32,7 @@ fn history_page(mut a: App, mut ui: sp.Ui, s: WarpShown, fit: Fit, t: Theme) nee
     if width < TWO_COLUMNS {
         ui.col(.{ key: "warp-page-history", scroll_y: true, fade_ends: 16.0, ..page_style(fit) }) { ui =>
             history_heading(mut a, mut ui, stats, s, t)
-            ui.col(w: .Fill, gap: GAP) { ui =>
+            ui.col(.{ gap: GAP, ..history_part(s, "cards", 0.08) }) { ui =>
                 fives_card(mut a, mut ui, stats, s, false, t)
                 latest_card(mut a, mut ui, stats, false, t)
             }
@@ -43,17 +43,22 @@ fn history_page(mut a: App, mut ui: sp.Ui, s: WarpShown, fit: Fit, t: Theme) nee
     // scrolling one leaves the other where it is
     ui.col(.{ key: "warp-page-history", pad_b: PAGE_FOOT + 24.0, ..page_style(fit) }) { ui =>
         history_heading(mut a, mut ui, stats, s, t)
-        ui.row(w: .Fill, h: .Fill, min_h: 0.0, gap: GAP) { ui =>
+        ui.row(.{ h: .Fill, min_h: 0.0, gap: GAP, ..history_part(s, "cards", 0.08) }) { ui =>
             ui.col(w: .Fill, h: .Fill, min_w: 0.0) { ui => fives_card(mut a, mut ui, stats, s, true, t) }
             ui.col(w: .Px(std.f32.clamp(width * 0.36, 320.0, 400.0)), h: .Fill) { ui => latest_card(mut a, mut ui, stats, true, t) }
         }
     }
 }
 
+/// A part of the history that's each warp's own, and rises when another warp shows
+priv fn history_part(s: WarpShown, part: str, delay: f32) -> sp.Style {
+    sp.Style { key: "history-$part-${s.pool.gacha_type()}", w: .Fill, delay, enter: RISEN, enter_motion: RISE }
+}
+
 /// The warp's name, and its numbers in a row
 priv fn history_heading(mut a: App, mut ui: sp.Ui, stats: rqa.warps.PoolStats, s: WarpShown, t: Theme) {
     let known = if a.warps_summary() is .Some(summary) { summary.uid != rqa.warps.NO_ACCOUNT } else { false }
-    ui.col(key: "history-heading", w: .Fill, gap: 14.0) { ui =>
+    ui.col(.{ gap: 14.0, ..history_part(s, "heading", 0.0) }) { ui =>
         ui.row(w: .Fill, gap: 10.0, align: .Center) { ui =>
             crumbs(mut ui, "${pool_label(s.pool)} warp", "History", s.accent, t)
             if heading_link(mut ui, t, "Set pity", EDIT, "Set the pity and guarantee from now on, when the history is missing pulls", !known) { a.edit_counters(s.pool, false) }
@@ -382,10 +387,9 @@ priv fn profile_picker(mut a: App, mut ui: sp.Ui, t: Theme) {
 
 /// The sheet that corrects a pull's pity and how its 50/50 went, or the counters and the guarantee after a pull
 fn correction_sheet(mut a: App, mut ui: sp.Ui, t: Theme) {
-    let was = a.warps.editing is .Some(_)
     let (save, reset) = (false, false)
     let editing = std.mem.take(mut a.warps.editing)
-    let open = sheet(mut ui, t, "Pity Correction", was, 440.0) { ui => if editing is .Some(e) {
+    let closed = sheet(mut ui, t, "Pity Correction", editing is .Some(_), 440.0) { ui => if editing is .Some(e) {
         let error: str = if (try e.correction()) is .Err(bad) { bad.text.clone() } else { "" }
         ui.col(w: .Fill, pad_x: 22.0, pad_t: 14.0, pad_b: 20.0, gap: 12.0) { ui =>
             ui.text(
@@ -423,7 +427,7 @@ fn correction_sheet(mut a: App, mut ui: sp.Ui, t: Theme) {
             }
         }
     } }
-    if was && !open { return }
+    if closed is .Some(_) { return }
     a.warps.editing = move editing
     if save { a.save_correction() } else if reset { a.remove_correction() }
 }

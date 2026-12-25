@@ -17,12 +17,11 @@ pub fn settings_width(page: f32) -> (f32, f32) {
 }
 
 fn settings_sheet(mut a: App, mut ui: sp.Ui, t: Theme) {
-    let was = a.panel == .Some(Panel.Settings)
     // As tall as the window leaves room for under the sheet's title
     let tall = std.f32.clamp(ui.size.y - TITLE_STRIP - 170.0, 320.0, 900.0)
     let (width, room) = settings_width(ui.size.x)
     let split = ui.size.x >= SPLIT
-    let open = sheet(mut ui, t, "Settings", was, width) { ui =>
+    if (sheet(mut ui, t, "Settings", a.panel == .Some(Panel.Settings), width) { ui =>
         // A wide window has the background on the right, with room for its preview, and the rest on the left; a
         // narrow one has them all in one column, the background after the appearance
         if split {
@@ -41,8 +40,7 @@ fn settings_sheet(mut a: App, mut ui: sp.Ui, t: Theme) {
                 other_settings(mut a, mut ui, t)
             }
         }
-    }
-    if was && !open {
+    }) is .Some(_) {
         a.panel = .None
         a.background.trial = .None
     }
