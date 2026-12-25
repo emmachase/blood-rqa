@@ -289,49 +289,26 @@ fn tile(mut ui: sp.Ui, w: f32, h: f32, look: Tile, icon: str = "") {
     }
 }
 
-/// A switch, its knob to the right when it's on. True when it was just flipped.
-fn switch(mut ui: sp.Ui, t: Theme, label: str, mut on: bool) -> bool {
-    let base = if on { t.accent } else { t.text.alpha(if t.dark { 0.13 } else { 0.17 }).on(t.solid()) }
-    let low = sp.WHITE.alpha(if on { 0.1 } else { 0.2 }).on(base)
-    let knob = if t.dark { t.text } else { t.bg }
-    let flipped = false
-    ui.choice(key: label.clone(), label: label.clone(), flow: .Row, w: .Px(44.0), h: .Px(20.0), min_h: 0.0, pad: 2.0, gap: 0.0, radius: 10.0, align: .Center, justify: if on { .End } else { .Start }, gradient: sp.linear(base, low)) { ui =>
-        flipped = ui.flip(mut on)
-        // White where the light falls on it, down to the text's color, with a white rim
-        ui.block(
-            key: "knob", w: .Px(26.0), h: .Px(16.0), radius: 8.0, bg: knob, gradient: sp.linear(sp.WHITE, knob), border: 0.5, border_color: sp.WHITE
-            shadow: sp.Shadow { y: 0.5, blur: 0.5, color: sp.BLACK.alpha(0.3) }, layout_motion: sp.SNAPPY
-        )
-    }
-    flipped
-}
-
 /// How a field for text looks, `w` wide.
-fn field_style(t: Theme, w: sp.Len, bad: bool = false) -> sp.Style {
-    sp.Style {
-        w: w, min_w: 0.0, h: .Px(28.0), min_h: 0.0, pad_x: 8.0, border: if bad { 1.0 } else { 0.5 }, border_color: if bad { t.bad } else { t.text.alpha(0.12) }
+fn field_style(t: Theme, w: sp.Len) -> sp.Style { sp.Style { w: w, min_w: 0.0, h: .Px(28.0), min_h: 0.0, pad_x: 8.0, border: 0.5, border_color: t.text.alpha(0.12) } }
+
+/// Something that's on or off: its name, and under it what it means if there's more to say, and a switch. All of it can be
+/// pressed. True when it was just changed.
+fn toggle(mut ui: sp.Ui, t: Theme, label: str, detail: str, mut on: bool) -> bool {
+    let changed = false
+    ui.choice(key: label.clone(), label: label.clone(), w: .Fill, gap: 12.0) { ui =>
+        changed = ui.flip(mut on)
+        ui.col(w: .Fill, min_w: 0.0, gap: 2.0) { ui =>
+            ui.text(label, BODY.ink(t.text))
+            if !detail.is_empty() { note(mut ui, t, detail) }
+        }
+        ui.choice_mark()
     }
+    changed
 }
 
-/// Choices in a groove, the chosen one raised. The place of the one that's picked, when that's another. It takes its
-/// content's width, or its parent's when `wide`.
-fn segments(mut ui: sp.Ui, t: Theme, name: str, chosen: u64, items: [str], wide: bool = false) -> Option<u64> {
-    let now = chosen
-    let edge = t.text.alpha(if t.dark { 0.11 } else { 0.1 })
-    ui.choices(name, key: name.clone(), flow: .Grid, cols: items.len().to_u32(), w: if wide { .Fill } else { .Fit }, h: .Px(28.0), gap: 0.0, radius: 4.0, bg: t.solid(), border: 1.0, border_color: edge) { ui =>
-        for i in 0..items.len() {
-            let on = i == chosen
-            ui.choice(
-                key: items[i].clone(), label: items[i].clone(), w: .Fill, min_w: 0.0, h: .Fill, min_h: 0.0, pad_x: 12.0, gap: 0.0, align: .Center, justify: .Center, radius: 4.0
-                bg: if on { t.bg } else { t.bg.alpha(0.0) }, border: 1.0, border_color: t.text.alpha(if on { 0.2 } else { 0.0 })
-            ) { ui =>
-                let _ = ui.choose(mut now, i)
-                ui.text(items[i], .{ lines: 1, ..CONTROL.ink(if on { t.text } else { t.quiet }) })
-            }
-        }
-    }
-    if now != chosen { .Some(now) } else { .None }
-}
+/// A line of small print under a setting.
+fn note(mut ui: sp.Ui, t: Theme, content: str) { ui.text(content, SMALL.ink(t.faint)) }
 
 /// A plate over a dimmed window, with a title, closed by its ring button, Escape or a click beside it. `.Some` when
 /// it was.

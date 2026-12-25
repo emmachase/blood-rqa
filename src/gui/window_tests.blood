@@ -1,0 +1,288 @@
+/// The whole window as a user has it: scenes of it, clicked, typed in and turned through, with nothing captured or served.
+/// What it would have carried out is in [[App]].orders.
+namespace rqa.gui
+
+priv struct Bench { app: App, ui: sp.Ui, d: sp.drive.Drive }
+
+/// The window `w` by `h`, showing a scene.
+priv fn bench(scene: str, w: u32 = 1280, h: u32 = 800) -> Bench needs { std.sys.Clock } {
+    let k = Bench { app: App.new(Settings {}, std.sys.Clock.now(), 1_794_500_000), ui: sp.Ui.new(), d: sp.drive.Drive.new() }
+    assert(set_scene(mut k.app, scene, rqa.Database.load()))
+    k.app.orders = []
+    let _ = tell(mut k, "resize $w $h")
+    k
+}
+
+/// Does what `sp` would do with the line, and gives what it would say. It has to work.
+priv fn tell(mut k: Bench, line: str) -> str needs { std.sys.Clock } {
+    // The closure can't hold a part of `k` while the rest is in use
+    let app = std.mem.replace(mut k.app, App.new(Settings {}, 0, 0))
+    let text = provide { sp.Fonts.Mono } { k.d.tell(mut k.ui, line) { ui => view(mut app, mut ui) } }
+    k.app = move app
+    // Says both when it didn't
+    if !k.d.ok { assert text == line }
+    text
+}
+
+/// What there is on the screen with this role and name.
+priv fn shows(k: Bench, role: sp.Role, name: str) -> bool { k.ui.semantics().any({ s => s.role == role && s.name == name }) }
+
+/// The name of what has the focus.
+priv fn focused(k: Bench) -> str {
+    for s in k.ui.semantics() { if s.focused { return s.name.clone() } }
+    ""
+}
+
+/// Where something is, by its key.
+priv fn place_of(k: Bench, key: str) -> sp.Rect {
+    for s in k.ui.semantics() { if k.ui.nodes[s.node].style.key == key { return s.bounds } }
+    assert false
+}
+
+test "the logs and the settings open and close" {
+    provide { std.sys.Clock.Live } {
+        let k = bench("waiting", 540, 828)
+        let _ = tell(mut k, "click '#open-settings'")
+        assert(k.app.panel == .Some(Panel.Settings))
+        let _ = tell(mut k, "key Escape")
+        assert(k.app.panel is .None)
+        let _ = tell(mut k, "click '#open-logs'")
+        assert(k.app.panel == .Some(Panel.Logs))
+        let _ = tell(mut k, "click '#close-sheet'")
+        assert(k.app.panel is .None)
+    }
+}
+
+/// Whether something was asked of the rest of the program, and forgets what was.
+priv fn asked(mut k: Bench, what: (Order) -> bool) -> bool {
+    let orders = std.mem.take(mut k.app.orders)
+    for order in orders { if what(order) { return true } }
+    false
+}
+
+test "in a small window the cards scroll and leave the header and the footer alone" {
+    provide { std.sys.Clock.Live } {
+        let k = bench("waiting", 420, 648)
+        let foot = place_of(k, "open-capture-file")
+        assert(foot.bottom() < 648.0 && foot.y > 560.0)
+        assert(place_of(k, "stage").bottom() <= foot.y)
+        let before = place_of(k, "warps").y
+        assert(place_of(k, "warps").bottom() > foot.y)
+        let _ = tell(mut k, "scroll '#stage' 2000")
+        assert(place_of(k, "warps").y < before && place_of(k, "warps").bottom() < foot.y)
+        assert(place_of(k, "open-capture-file") == foot)
+        let _ = tell(mut k, "click '#open-capture-file'")
+        assert(asked(mut k) { o => o is .Ask(.CaptureFile) })
+    }
+}
+
+test "the cards stay where they're anchored when they fit" {
+    provide { std.sys.Clock.Live } {
+        let k = bench("waiting", 1000, 1000)
+        let top = place_of(k, "warps")
+        k.app.settings.card_anchor = ANCHORS[ANCHORS.len - 1]
+        let _ = tell(mut k, "idle")
+        let end = place_of(k, "warps")
+        assert(end.x > top.x && end.y > top.y && end.right() == 1000.0 - GUTTER)
+    }
+}
+
+test "a notice waits while it's pointed at, shows its file and goes" {
+    provide { std.sys.Clock.Live } {
+        let k = bench("saved", 540, 828)
+        assert(shows(k, .Status, "Export saved archive_output-2026-11-07T21-14-03.json Show in folder") || shows(k, .Text, "Export saved"))
+        let _ = tell(mut k, "hover 'text \"Export saved\"'")
+        let _ = tell(mut k, "step 9000")
+        assert(shows(k, .Text, "Export saved"))
+        let _ = tell(mut k, "click 'button \"Show in folder\"'")
+        assert(asked(mut k) { o => if o is .Reveal(path) { path == "archive_output-2026-11-07T21-14-03.json" } else { false } })
+        let _ = tell(mut k, "hover '#open-logs'")
+        // The next takes its place, and has nothing to show in a folder
+        k.app.notify_error("Couldn't save", "The disk is full")
+        k.app.notify_error("Couldn't save the logs", "The disk is full")
+        let _ = tell(mut k, "idle")
+        assert(shows(k, .Text, "Couldn't save the logs") && !shows(k, .Text, "Couldn't save") && !shows(k, .Text, "Export saved"))
+        assert(!shows(k, .Button, "Show in folder"))
+        let _ = tell(mut k, "step 7000")
+        let _ = tell(mut k, "idle")
+        assert(!shows(k, .Text, "Couldn't save the logs"))
+    }
+}
+
+test "all of a setting's row can be pressed" {
+    provide { std.sys.Clock.Live } {
+        let k = bench("settings", 540, 828)
+        let was = k.app.settings.start_minimized
+        // On its words, not on the switch
+        let _ = tell(mut k, "click '#\"Start minimized\"' --at 10,10")
+        assert(k.app.settings.start_minimized != was)
+        assert(asked(mut k) { o => o is .SaveSettings })
+        let _ = tell(mut k, "key space")
+        assert(k.app.settings.start_minimized == was)
+        let _ = tell(mut k, "click 'radio \"Light\"'")
+        assert(k.app.settings.theme == .Light)
+        let _ = tell(mut k, "key left")
+        assert(k.app.settings.theme == .Dark)
+    }
+}
+
+test "the port field says what's wrong with a port until it's typed in" {
+    provide { std.sys.Clock.Live } {
+        let k = bench("settings", 540, 828)
+        let _ = tell(mut k, "type 'textfield \"Port\"' 99999 --replace --enter")
+        assert(k.app.port.error is .Some(_))
+        assert(shows(k, .Alert, "\"99999\" isn't a port, use a number from 0 to 65535"))
+        assert(!asked(mut k) { o => o is .OpenPort(_) })
+        // No more than five digits, so this has no room for the sixth
+        let _ = tell(mut k, "type 'textfield \"Port\"' 234567 --replace")
+        assert(k.app.port.error is .None && k.app.port.edit == "23456")
+        let _ = tell(mut k, "click 'button \"Apply\"'")
+        assert(asked(mut k) { o => if o is .OpenPort(port) { port == 23456 } else { false } })
+        assert(shows(k, .Text, "Switching to port 23456…"))
+    }
+}
+
+test "several log lines are selected and copied at once, as they were logged" {
+    provide { std.sys.Clock.Live } {
+        let k = bench("logs", 1000, 828)
+        k.app.log_tail = ["2026-11-07T21:12:40.120Z  INFO one", "two", "2026-11-07T21:12:41.120Z  WARN three"]
+        let _ = tell(mut k, "click '#log-lines' --at 20,20")
+        let _ = tell(mut k, "key ctrl+a")
+        let text = tell(mut k, "key ctrl+c")
+        assert(text.contains("21:12:40.120Z  INFO one") && text.contains("two") && text.contains("21:12:41.120Z  WARN three"))
+    }
+}
+
+test "more than one account can be picked from" {
+    provide { std.sys.Clock.Live } {
+        let k = bench("accounts", 540, 828)
+        let _ = tell(mut k, "click 'radio \"UID 700514288\"'")
+        assert(k.app.selected == .Some(700514288u32))
+        assert(asked(mut k) { o => o is .SelectAccount(700514288) })
+    }
+}
+
+test "every way to turn the warp screen's pages" {
+    provide { std.sys.Clock.Live } {
+        let k = bench("warp-screen")
+        assert(k.app.warps.page is .Banner)
+        let _ = tell(mut k, "click '#warp-history'")
+        assert(k.app.warps.page is .History)
+        let _ = tell(mut k, "click 'button \"Import / Export\"'")
+        assert(k.app.warps.page is .ImportExport)
+        let _ = tell(mut k, "click '#warp-history'")
+        assert(k.app.warps.page is .Banner)
+        // The dots, and from one the keyboard
+        let _ = tell(mut k, "click 'tab \"Import / Export\"'")
+        assert(k.app.warps.page is .ImportExport)
+        let _ = tell(mut k, "key up")
+        assert(k.app.warps.page is .History)
+        let _ = tell(mut k, "click 'tab \"Banner\"'")
+        assert(k.app.warps.page is .Banner)
+        let _ = tell(mut k, "click '#history-strip'")
+        assert(k.app.warps.page is .History)
+        let _ = tell(mut k, "key Escape")
+        assert(k.app.screen is .Main)
+    }
+}
+
+test "tickets are picked, load their art when pointed at, and keep the keyboard" {
+    provide { std.sys.Clock.Live } {
+        for (w, h) in [(1280u32, 800u32), (540, 828)] {
+            let k = bench("warp-screen", w, h)
+            let _ = tell(mut k, "hover 'tab /^Standard warp/'")
+            assert(k.app.warps.art_pools.contains(.Standard) && k.app.warps.pool == .Character)
+            let _ = tell(mut k, "click 'tab /^Light cone warp/'")
+            assert(k.app.warps.pool == .LightCone)
+            let _ = tell(mut k, if w == 540 { "key right" } else { "key down" })
+            assert(k.app.warps.pool == .Standard && focused(k).starts_with("Standard warp"))
+            // The chosen one is in view, in a window that hasn't room for all too
+            let _ = tell(mut k, "key end")
+            let _ = tell(mut k, "idle")
+            for s in k.ui.semantics() { if s.focused { assert(s.bounds.x >= 0.0 && s.bounds.right() <= w.to_f32()) } }
+        }
+    }
+}
+
+test "what the warps are counted from is picked by its row" {
+    provide { std.sys.Clock.Live } {
+        let k = bench("warp-screen")
+        let _ = tell(mut k, "click '#warp-budget'")
+        assert(k.app.warps.funds_open && k.app.settings.warp_funds.stellar_jade)
+        let _ = tell(mut k, "click 'text \"Stellar Jade\"'")
+        assert(!k.app.settings.warp_funds.stellar_jade && k.app.warps.funds_open)
+        let _ = tell(mut k, "key Escape")
+        assert(!k.app.warps.funds_open && k.app.screen is .Warps)
+    }
+}
+
+test "the account shown is picked with the pointer and the keyboard" {
+    provide { std.sys.Clock.Live } {
+        let k = bench("warps-import-uid")
+        let accounts = k.app.warp_accounts()
+        assert(accounts.len() == 2 && k.app.warps_uid() == .Some(accounts[0]))
+        let _ = tell(mut k, "click '#warp-account'")
+        let _ = tell(mut k, "click 'listitem \"UID ${accounts[1]}\"'")
+        assert(k.app.warps_uid() == .Some(accounts[1]))
+        let _ = tell(mut k, "key Enter")
+        let _ = tell(mut k, "key up")
+        assert(k.app.warps_uid() == .Some(accounts[1]))
+        let _ = tell(mut k, "key Enter")
+        assert(k.app.warps_uid() == .Some(accounts[0]))
+    }
+}
+
+test "the latest pulls are all there, down to what's before the first" {
+    provide { std.sys.Clock.Live } {
+        let k = bench("warp-history")
+        let held = if k.app.warps_stats(.Character) is .Some(stats) { stats.recent.len() } else { 0 }
+        assert(held == rqa.warps.RECENT)
+        // Only those that can be seen are declared
+        let most: u32 = 0
+        let seen: u64 = 0
+        let _ = tell(mut k, "scroll '#latest-pulls' 20000")
+        let _ = tell(mut k, "idle")
+        let list = place_of(k, "latest-pulls")
+        for s in k.ui.semantics() {
+            if s.role != .ListItem || s.bounds.x < list.x { continue }
+            seen += 1
+            for m in k.ui.said { if m.node == s.node { most = std.num.max(most, m.meaning.pos) } }
+        }
+        assert(most.to_u64() >= held && seen < 60)
+    }
+}
+
+test "a pity is corrected with the keyboard alone once its pull is pressed" {
+    provide { std.sys.Clock.Live } {
+        let k = bench("warp-history")
+        let five = if k.app.warps_stats(.Character) is .Some(stats) { stats.fives[0] } else { assert false }
+        let _ = tell(mut k, "click '#five nth=1'")
+        assert(k.app.warps.editing is .Some(_) && focused(k) == "Pity")
+        let _ = tell(mut k, "type 95")
+        // What's typed takes the place of what it was
+        let _ = tell(mut k, "key Enter")
+        assert(k.app.warps.editing is .Some(_) && shows(k, .Alert, "A pity is from 1 to 90"))
+        let _ = tell(mut k, "type 'textfield \"Pity\"' 33 --replace")
+        // Enter saves from the choices too
+        let _ = tell(mut k, "click 'radio \"Lost\"'")
+        let _ = tell(mut k, "key Enter")
+        assert(k.app.warps.editing is .None)
+        assert(asked(mut k) { o => if o is .Warp { command, .. } && command is .Correct { anchor, correction, .. } {
+            five.row == .Some(anchor) && correction.pity5 == .Some(33u32) && correction.outcome == .Some(rqa.warps.Outcome.Lost)
+        } else { false } })
+    }
+}
+
+test "each of the counters says what's wrong with it" {
+    provide { std.sys.Clock.Live } {
+        let k = bench("warp-set-pity")
+        let _ = tell(mut k, "type 'textfield \"4-star pity\"' 12 --replace")
+        assert(shows(k, .Alert, "A pity is from 1 to 9"))
+        let (five, four) = (place_of(k, "5-star pity"), place_of(k, "4-star pity"))
+        for s in k.ui.semantics() { if s.role == .Alert { assert(s.bounds.x >= four.x && four.x > five.right()) } }
+        let _ = tell(mut k, "key Enter")
+        assert(k.app.warps.editing is .Some(_))
+        let _ = tell(mut k, "type 'textfield \"4-star pity\"' 7 --replace --enter")
+        assert(k.app.warps.editing is .None)
+    }
+}

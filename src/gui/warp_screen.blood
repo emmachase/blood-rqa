@@ -151,7 +151,30 @@ fn warp_screen(mut a: App, mut ui: sp.Ui, t: Theme) needs { std.sys.Clock } {
                 }
             }
         }
+        if shown is .Some(_) { page_dots(mut a, mut ui, narrow, t) }
         correction_sheet(mut a, mut ui, t)
+    }
+}
+
+/// The pages as dots down the right edge, the one that shows long. For the keyboard and the pointer, as the pages also turn
+/// by scrolling past their ends and with the header's button.
+priv fn page_dots(mut a: App, mut ui: sp.Ui, narrow: bool, t: Theme) {
+    // A narrow window has no more room beside the cards
+    let wide: f32 = if narrow { 16.0 } else { 24.0 }
+    if (ui.tabs_of(
+        "warp-dots", a.warps.page.index(), PAGES.len, bare: true, names: [p.name() for p in PAGES]
+        tab: .{ w: .Px(wide), h: .Px(24.0), pad_x: 0.0, pad_y: 0.0, justify: .Center }
+        style: .{ label: "Pages", flow: .Column, place: .Absolute, right: if narrow { 0.0 } else { 8.0 }, top: (ui.size.y + TITLE_STRIP) / 2.0 - 36.0, gap: 0.01 }
+    ) { ui, i, on =>
+        // With a soft shade around, for over the art
+        ui.block(
+            w: .Px(6.0), h: .Px(if on { 18.0 } else { 6.0 }), radius: 3.0, bg: t.text.alpha(if on { 1.0 } else if ui.hovered() { 0.8 } else { 0.5 })
+            shadow: sp.Shadow { blur: 6.0, color: t.bg.alpha(0.8) }
+        )
+        ui.tip(PAGES[i].name(), place: .LeftOf)
+    }) is .Some(to) {
+        a.warps.page = PAGES[to]
+        a.close_popovers()
     }
 }
 
@@ -282,19 +305,15 @@ priv fn account_chip(mut a: App, mut ui: sp.Ui, t: Theme) needs { std.sys.Clock 
     let status = SyncStatus.of(a)
     let accounts = a.warp_accounts()
     let current = a.warps_uid()
+    let names: Vec<str> = ["UID $uid" for uid in accounts]
+    let now = accounts.find_index({ uid => current == .Some(uid) }) ?? accounts.len()
     ui.row(key: "warp-account-chip", h: .Px(PILL_HEIGHT), radius: PILL_HEIGHT / 2.0, align: .Center, bg: wash(t), pad_l: if accounts.is_empty() { 0.0 } else { 6.0 }) { ui =>
         if !accounts.is_empty() {
-            let pressed = ui.button_with(.{ key: "warp-account", label: "Account", h: .Px(24.0), pad_x: 0.0, pad_l: 8.0, pad_r: 4.0, gap: 4.0, radius: 4.0, bg: t.text.alpha(0.0), hover: .{ bg: t.text.alpha(0.06) }, ..chip(t) }) { ui =>
-                ui.text(if current is .Some(uid) { "UID $uid" } else { "" }, .{ nowrap: true, ..PICKER.ink(t.text) })
-                glyph(mut ui, CHEVRON_DOWN, 14.0, t.muted)
-                if (ui.popover(a.warps.switcher_open, align: .Stretch, style: .{ label: "Accounts", min_w: 140.0, pad: 4.0 }) { ui =>
-                    for uid in accounts { if account_row(mut ui, uid, current == .Some(uid), t) {
-                        a.view_warps_of(uid)
-                        ui.close()
-                    } }
-                }) is .Some(_) { a.warps.switcher_open = false }
-            }
-            if pressed { a.warps.switcher_open = !a.warps.switcher_open }
+            let clear = t.text.alpha(0.0)
+            if ui.combo(
+                "Account", mut now, names
+                style: .{ key: "warp-account", h: .Px(24.0), pad_l: 8.0, pad_r: 4.0, gap: 4.0, bg: clear, border_color: clear, hover: .{ bg: t.text.alpha(0.06) }, press: .{ bg: t.text.alpha(0.1) }, ..PICKER.ink(t.text) }
+            ) { a.view_warps_of(accounts[now]) }
             ui.block(w: .Px(1.0), h: .Px(16.0), bg: t.text.alpha(0.12))
         }
         let pressed = ui.button_with(.{ key: "warp-status", label: "Sync", pad_x: 0.0, pad_l: if accounts.is_empty() { 14.0 } else { 10.0 }, pad_r: 14.0, gap: 8.0, bg: t.text.alpha(0.0), hover: .{ bg: t.text.alpha(0.06) }, ..chip(t) }) { ui =>
@@ -303,15 +322,6 @@ priv fn account_chip(mut a: App, mut ui: sp.Ui, t: Theme) needs { std.sys.Clock 
             ui.tip("${status.long()}. Press to sync", place: .Below)
         }
         if pressed { a.sync_warps() }
-    }
-}
-
-/// A line of a list of accounts, the current one with a check.
-priv fn account_row(mut ui: sp.Ui, uid: u32, current: bool, t: Theme) -> bool {
-    ui.button_with(key: "account-$uid", tone: .Quiet, w: .Fill, h: .Px(28.0), min_h: 0.0, pad_x: 8.0, gap: 8.0, radius: 4.0, align: .Center, bg: t.text.alpha(0.0), hover: .{ bg: t.text.alpha(0.06) }) { ui =>
-        ui.describe(checked: if current { .On } else { .Off })
-        ui.text("UID $uid", .{ w: .Fill, lines: 1, ..PICKER.ink(t.text) })
-        if current { glyph(mut ui, CHECK, 14.0, t.text) }
     }
 }
 
@@ -342,11 +352,12 @@ priv fn funds_body(mut a: App, mut ui: sp.Ui, funds: Purse, budget: Budget, t: T
 
 priv fn fund_row(a: App, mut ui: sp.Ui, item: u32, name: str, amount: u32, mut on: bool, t: Theme) {
     let ink = if on { t.text } else { t.faint }
-    ui.row(key: name.clone(), w: .Fill, gap: 10.0, align: .Center) { ui =>
+    ui.choice(key: name.clone(), label: name.clone(), w: .Fill, gap: 10.0) { ui =>
+        let _ = ui.flip(mut on)
         item_icon(a, mut ui, item, 24.0, 24.0)
         ui.text(name, .{ w: .Fill, min_w: 0.0, lines: 1, ..BODY.ink(ink) })
         ui.text(grouped(amount.to_u64()), .{ features: "tnum", ..BODY.ink(ink) })
-        let _ = switch(mut ui, t, name, mut on)
+        ui.choice_mark()
     }
 }
 
@@ -355,42 +366,36 @@ priv fn fund_row(a: App, mut ui: sp.Ui, item: u32, name: str, amount: u32, mut o
 /// a window nearer square; a row across the top of a narrow one, scrolling
 priv fn rail(mut a: App, mut ui: sp.Ui, selected: rqa.warps.Pool, fit: Fit, t: Theme) {
     let narrow = fit is .Narrow
-    let head = HEADROOM * COMPACT_TICKET.y / TICKET_ART.y
-    let chosen = selected
-    let count: u64 = if a.warps_summary() is .Some(summary) { summary.pools.len() } else { 0 }
-    // Room above for the selected ticket's head and below for its frame, which the row would clip
-    if narrow { ui.block(h: .Px(NARROW_GAP)) }
-    ui.col(
-        key: "warp-rail-scroll", scroll_x: narrow, scroll_y: !narrow, w: if narrow { .Fill } else { .Fit }, h: if narrow { .Px(narrow_rail()) } else { .Fill }
-        pad_l: if narrow { 16.0 } else { PAD }, pad_r: if narrow { 16.0 } else { 10.0 }, pad_t: if narrow { head } else { 32.0 }
-    ) { ui =>
-        ui.choices("Warps", key: "warp-rail", flow: if narrow { .Row } else { .Column }, gap: 14.0) { ui =>
-            for i in 0..count { ticket_choice(mut a, mut ui, i, mut chosen, fit, t) }
-        }
-    }
-    if chosen != selected { a.pick_warp(chosen) }
-}
-
-priv fn ticket_choice(mut a: App, mut ui: sp.Ui, i: u64, mut chosen: rqa.warps.Pool, fit: Fit, t: Theme) {
-    let size = fit.ticket()
-    let full = fit is .Wide
-    let over: Option<rqa.warps.Pool> = .None
+    let pools: Vec<rqa.warps.Pool> = []
+    let names: Vec<str> = []
     if a.warps_summary() is .Some(summary) {
-        let stats = summary.pools[i]
-        let pool = stats.pool
-        let on = pool == chosen
-        ui.choice(
-            key: "rail-${pool.gacha_type()}", flow: .Row, w: .Px(size.x), h: .Px(size.y), align: .Stretch
-            label: if stats.finished() { "${pool_label(pool)} warp, finished" } else { "${pool_label(pool)} warp, pity ${stats.pity5} of ${pool.hard_pity()}" }
-        ) { ui =>
-            let _ = ui.choose(mut chosen, pool)
-            if ui.hovered() { over = .Some(pool) }
-            ticket_figures(mut ui, stats, on, full, t)
-            rail_ticket(a, mut ui, summary, stats, on, size.y, t)
+        for stats in summary.pools {
+            pools.push(stats.pool)
+            names.push(if stats.finished() { "${pool_label(stats.pool)} warp, finished" } else { "${pool_label(stats.pool)} warp, pity ${stats.pity5} of ${stats.pool.hard_pity()}" })
         }
     }
+    let size = fit.ticket()
+    let over: Option<rqa.warps.Pool> = .None
+    // Light sweeps over a ticket when it's picked: where its band starts, as a part of the ticket's width, from just inside
+    // the ticket, so it's seen at once, to past it
+    let sweep = ui.play_on("shine", selected.gacha_type().to_u64(), -0.4, [sp.Keyframe { to: 1.0, secs: 0.3, curve: .Linear }])
+    if narrow { ui.block(h: .Px(NARROW_GAP)) }
+    // Room above for the selected ticket's head and below for its frame, which would be cut off
+    let picked = ui.tabs_of(
+        "warp-rail", pools.find_index({ p => p == selected }) ?? pools.len(), pools.len(), bare: true, names: names, ids: [p.gacha_type().to_u64() for p in pools]
+        tab: .{ w: .Px(size.x), h: .Px(size.y), min_h: 0.0, pad_x: 0.0, pad_y: 0.0, gap: 0.01, align: .Stretch, radius: 4.0 }
+        style: .{
+            label: "Warps", flow: if narrow { .Row } else { .Column }, w: if narrow { .Fill } else { .Fit }, h: if narrow { .Px(narrow_rail()) } else { .Fill }, gap: 14.0
+            pad_l: if narrow { 16.0 } else { PAD }, pad_r: if narrow { 16.0 } else { 10.0 }, pad_t: if narrow { HEADROOM * COMPACT_TICKET.y / TICKET_ART.y } else { 32.0 }
+        }
+    ) { ui, i, on => if a.warps_summary() is .Some(summary) {
+        if ui.hovered() { over = .Some(pools[i]) }
+        ticket_figures(mut ui, summary.pools[i], on, fit is .Wide, t)
+        rail_ticket(a, mut ui, summary, summary.pools[i], on, size.y, sweep, t)
+    } }
     // Its art loads, to show at once if it's picked
     if over is .Some(pool) { a.point_at_warp(pool) }
+    if picked is .Some(i) { a.pick_warp(pools[i]) }
 }
 
 /// A ticket's pity (a check once the warp's finished), and its name when it's shown in `full`, left of it and set
@@ -412,8 +417,9 @@ priv fn ticket_figures(mut ui: sp.Ui, stats: rqa.warps.PoolStats, chosen: bool, 
     }
 }
 
-/// A warp's ticket on the rail, `h` tall: the game's own where there's one, else one drawn like it
-priv fn rail_ticket(a: App, mut ui: sp.Ui, summary: rqa.warps.Summary, stats: rqa.warps.PoolStats, chosen: bool, h: f32, t: Theme) {
+/// A warp's ticket on the rail, `h` tall: the game's own where there's one, else one drawn like it. The chosen one shines
+/// where the light is, see [[shine]]
+priv fn rail_ticket(a: App, mut ui: sp.Ui, summary: rqa.warps.Summary, stats: rqa.warps.PoolStats, chosen: bool, h: f32, light: f32, t: Theme) {
     let pool = stats.pool
     // The picked 5 star's banner when several run, so the ticket follows the pick
     let ticket = Ticket.of(summary, pool, a.warps.featured.get_cloned(pool))
@@ -446,17 +452,12 @@ priv fn rail_ticket(a: App, mut ui: sp.Ui, summary: rqa.warps.Summary, stats: rq
             enter: .{ opacity: 0.0 }, enter_motion: .Spring { response: 0.35, bounce: 0.0 }, exit: .{ opacity: 0.0 }, exit_motion: .Spring { response: 0.18, bounce: 0.0 }
         )
         // Beside it, not in it: it's bright from the start, while the ticket still fades in
-        if a.warps.picked is .Some(p) && p.pool == pool {
-            ui.stack(key: "shine", place: .Absolute, left: left, top: top, w: w, h: h, ghost: true) { ui => shine(mut ui, pic.id, p.at) }
-        }
+        ui.stack(key: "shine", place: .Absolute, left: left, top: top, w: w, h: h, ghost: true) { ui => shine(mut ui, pic.id, light) }
     }
 }
 
-/// Light catching a ticket that was picked `at`: the ticket itself in white, seen where a slanted band of light sweeps
-/// over it once. It's new with each pick, so each sweeps
-priv fn shine(mut ui: sp.Ui, ticket: sp.ImageId, at: u64) {
-    // Where the band starts, as a part of the ticket's width: from just inside the ticket, so it's seen at once, to past it
-    let from = ui.play("shine-$at", -0.4, [sp.Keyframe { to: 1.0, secs: 0.3, curve: .Linear }])
+/// Light catching a ticket: the ticket itself in white, seen in a slanted band that starts at `from`, as a part of its width
+priv fn shine(mut ui: sp.Ui, ticket: sp.ImageId, from: f32) {
     let to = from + 0.52
     if to <= 0.0 || from >= 1.0 { return }
     let (soft, clear) = (0.52f32 * 0.18, sp.WHITE.alpha(0.0))
@@ -493,7 +494,7 @@ priv fn banner_page(mut a: App, mut ui: sp.Ui, s: WarpShown, fit: Fit, t: Theme)
             // Room for the art, its name over its foot
             ui.col(w: .Fill, h: .Px(narrow_band(ui.size.y - TITLE_STRIP)), justify: .End, align: .End) { ui => name_tags(a, mut ui, s, t) }
             ui.col(w: .Fill, gap: 22.0) { ui =>
-                banner_card(mut a, mut ui, s, ui.size.x - 32.0, t)
+                banner_card(mut a, mut ui, s, t)
                 session_row(a, mut ui, s, t)
             }
         }
@@ -502,7 +503,7 @@ priv fn banner_page(mut a: App, mut ui: sp.Ui, s: WarpShown, fit: Fit, t: Theme)
     let card = fit.card(ui.size.x)
     ui.col(key: "warp-page-banner", w: .Fill, h: .Fill, pad_r: PAD, pad_b: 24.0, gap: 24.0) { ui =>
         ui.row(w: .Fill, h: .Fill, min_h: 0.0, gap: GAP) { ui =>
-            ui.col(key: "warp-card-scroll", scroll_y: true, w: .Px(card + 32.0), h: .Fill, pad_x: 16.0, pad_t: 24.0, pad_b: 24.0, fade_ends: 16.0) { ui => banner_card(mut a, mut ui, s, card, t) }
+            ui.col(key: "warp-card-scroll", scroll_y: true, w: .Px(card + 32.0), h: .Fill, pad_x: 16.0, pad_t: 24.0, pad_b: 24.0, fade_ends: 16.0) { ui => banner_card(mut a, mut ui, s, t) }
             ui.col(w: .Fill, h: .Fill, min_w: 0.0, justify: .End, align: .End) { ui => name_tags(a, mut ui, s, t) }
         }
         session_row(a, mut ui, s, t)
@@ -512,7 +513,7 @@ priv fn banner_page(mut a: App, mut ui: sp.Ui, s: WarpShown, fit: Fit, t: Theme)
 /// The banner's ticket: what's featured and the pick between the running banners, the pity on its track, and past the
 /// tear what the warps in hand buy and how far towards copies. A warp that's finished has only its history past the
 /// tear
-priv fn banner_card(mut a: App, mut ui: sp.Ui, s: WarpShown, width: f32, t: Theme) needs { std.sys.Clock } {
+priv fn banner_card(mut a: App, mut ui: sp.Ui, s: WarpShown, t: Theme) needs { std.sys.Clock } {
     let .Some(stats) = a.warps_stats(s.pool) else { return }
     let finished = stats.finished()
     ui.col(.{ key: "warp-card-rise", w: .Fill, delay: 0.05, enter: RISEN, enter_motion: RISE, enter_nested: true }) { ui =>
@@ -521,7 +522,7 @@ priv fn banner_card(mut a: App, mut ui: sp.Ui, s: WarpShown, width: f32, t: Them
             ui.col(key: "lead", w: .Fill, pad_x: 22.0, pad_t: 12.0, pad_b: 18.0, gap: 16.0) { ui =>
                 banner_line(mut a, mut ui, s, t)
                 rule(mut ui, t)
-                if finished { finished_block(mut ui, stats, t) } else { pity_block(mut ui, stats, width - 44.0, t) }
+                if finished { finished_block(mut ui, stats, t) } else { pity_block(mut ui, stats, t) }
             }
             if !finished {
                 tear(mut ui, t, "tear")
@@ -531,7 +532,7 @@ priv fn banner_card(mut a: App, mut ui: sp.Ui, s: WarpShown, width: f32, t: Them
                 }
             }
             tear(mut ui, t, "tear-history")
-            if history_strip(a, mut ui, stats, width - 44.0, t) { a.turn_page() }
+            if history_strip(a, mut ui, stats, t) { a.turn_page() }
         }
     }
 }
@@ -626,7 +627,7 @@ priv fn big_pill(mut ui: sp.Ui, words: str, tint: sp.Color) {
 
 /// The pity, big, with the 50/50, and a meter of the warps to hard pity: gold for the ones spent, ticks at hard pity
 /// and, where there is one, soft pity
-priv fn pity_block(mut ui: sp.Ui, stats: rqa.warps.PoolStats, w: f32, t: Theme) {
+priv fn pity_block(mut ui: sp.Ui, stats: rqa.warps.PoolStats, t: Theme) {
     let rates = rqa.warps.Rates.of(stats.pool)
     let hard = rates.hard.to_f32()
     let soft_pity = rates.soft_pity()
@@ -648,6 +649,7 @@ priv fn pity_block(mut ui: sp.Ui, stats: rqa.warps.PoolStats, w: f32, t: Theme) 
         }
         // Gold for the warps spent, faintly gold through soft pity. No knob at the pity, so it doesn't look like a slider
         ui.stack(key: "pity-meter", w: .Fill, h: .Px(44.0), role: .Progress, label: "${stats.pity5} of ${rates.hard} warps to hard pity") { ui =>
+            let w = ui.laid().w
             // Fills from nothing whenever another warp shows, once its card has had a moment
             let pool = stats.pool.gacha_type()
             let due = ui.play("due-$pool", 0.0, [sp.Keyframe { to: 0.0, secs: 0.25 }, sp.Keyframe { to: 1.0, secs: 0.0 }])
@@ -785,10 +787,12 @@ priv fn strip(mut ui: sp.Ui, key: str, tint: sp.Color, body: (mut sp.Ui) -> ()) 
 
 /// Every 5 star of the pool as a bar of its pity, oldest on the left, colored by its 50/50: the warp card's last
 /// section, in its palette, the bars soft enough not to outshout the art. True when it's pressed
-priv fn history_strip(a: App, mut ui: sp.Ui, stats: rqa.warps.PoolStats, width: f32, t: Theme) -> bool needs { std.sys.Clock } {
+priv fn history_strip(a: App, mut ui: sp.Ui, stats: rqa.warps.PoolStats, t: Theme) -> bool needs { std.sys.Clock } {
     let (wide, gap, tall): (f32, f32, f32) = (6.0, 3.0, 44.0)
     let rates = rqa.warps.Rates.of(stats.pool)
     let hard = rates.hard.to_f32()
+    // As many as fit in the card
+    let width = ui.laid().w - 44.0
     let n = std.num.min(std.f32.max(std.f32.floor((width + gap) / (wide + gap)), 1.0).to_u64(), stats.fives.len())
     let words: str = if stats.count5 == 1 { "1 5-star" } else { "${stats.count5} 5-stars" }
     if stats.avg_pity5 is .Some(avg) { words.push("  ·  avg ${fixed(avg, 0)}") }

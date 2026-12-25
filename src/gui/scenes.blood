@@ -273,8 +273,7 @@ pub fn set_scene(mut s: App, name: str, db: rqa.Database) -> bool {
         }
         "saved" => {
             linked(mut s)
-            let file = "archive_output-2026-11-07T21-14-03.json"
-            s.notice = .Some(Notice { id: 0, title: "Export saved", detail: .Some(file.clone()), error: false, file: .Some(file), until: s.clock + 60_000_000_000 })
+            s.notify_saved("Export saved", "archive_output-2026-11-07T21-14-03.json")
         }
         _ => return false
     }

@@ -6,22 +6,16 @@ namespace rqa.gui
 priv const SPLIT: f32 = 900.0
 /// The sheet's width in a narrower window
 priv const NARROW: f32 = 420.0
+/// Its width beside them, where the window has the room
+priv const WIDE: f32 = 1040.0
 /// The width of the other settings beside the background
 priv const LEFT: f32 = 400.0
-
-/// The sheet's width in a window, and the room the background's settings have in it.
-pub fn settings_width(page: f32) -> (f32, f32) {
-    if page < SPLIT { return (std.f32.min(NARROW, page - 36.0), std.f32.min(NARROW, page - 36.0) - 44.0) }
-    let width = std.f32.min(page - 36.0, 1040.0)
-    (width, width - LEFT - 1.0 - 44.0)
-}
 
 fn settings_sheet(mut a: App, mut ui: sp.Ui, t: Theme) {
     // As tall as the window leaves room for under the sheet's title
     let tall = std.f32.clamp(ui.size.y - TITLE_STRIP - 170.0, 320.0, 900.0)
-    let (width, room) = settings_width(ui.size.x)
     let split = ui.size.x >= SPLIT
-    if (sheet(mut ui, t, "Settings", a.panel == .Some(Panel.Settings), width) { ui =>
+    if (sheet(mut ui, t, "Settings", a.panel == .Some(Panel.Settings), if split { WIDE } else { NARROW }) { ui =>
         // A wide window has the background on the right, with room for its preview, and the rest on the left; a
         // narrow one has them all in one column, the background after the appearance
         if split {
@@ -31,12 +25,12 @@ fn settings_sheet(mut a: App, mut ui: sp.Ui, t: Theme) {
                     other_settings(mut a, mut ui, t)
                 }
                 ui.block(w: .Px(1.0), bg: t.line)
-                ui.col(key: "settings-background", scroll_y: true, w: .Fill, min_w: 0.0, max_h: tall, pad_t: 16.0, fade_ends: 12.0) { ui => background_settings(mut a, mut ui, room, t) }
+                ui.col(key: "settings-background", scroll_y: true, w: .Fill, min_w: 0.0, max_h: tall, pad_t: 16.0, fade_ends: 12.0) { ui => background_settings(mut a, mut ui, t) }
             }
         } else {
             ui.col(key: "settings-body", scroll_y: true, w: .Fill, max_h: tall, pad_t: 16.0, fade_ends: 12.0) { ui =>
                 appearance(mut a, mut ui, t)
-                background_settings(mut a, mut ui, room, t)
+                background_settings(mut a, mut ui, t)
                 other_settings(mut a, mut ui, t)
             }
         }
@@ -70,29 +64,18 @@ priv fn setting_row(mut ui: sp.Ui, t: Theme, label: str, detail: str, control: (
     }
 }
 
-/// A setting that's on or off. True when it was just changed.
-priv fn toggle(mut ui: sp.Ui, t: Theme, label: str, detail: str, mut on: bool) -> bool {
-    let changed = false
-    setting_row(mut ui, t, label, detail) { ui => changed = switch(mut ui, t, label, mut on) }
-    changed
-}
-
-/// A line of small print under a setting.
-priv fn note(mut ui: sp.Ui, t: Theme, content: str) { ui.text(content, SMALL.ink(t.faint)) }
-
 /// A [[note]] that something went wrong.
 priv fn error_note(mut ui: sp.Ui, t: Theme, content: str) { ui.text(content, .{ role: .Alert, ..SMALL.ink(t.bad) }) }
 
 priv fn live_sync_settings(mut a: App, mut ui: sp.Ui, t: Theme) {
     section(mut ui, t, "Live sync") { ui =>
-        setting_row(mut ui, t, "Port", "") { ui =>
-            ui.row(gap: 8.0, align: .Center) { ui =>
-                let _ = ui.text_field("Port", mut a.port.edit, hint: "23313", style: field_style(t, .Px(120.0), a.port.error is .Some(_)))
-                let entered = ui.submitted()
-                if pill(mut ui, t, "Apply", off: !(a.port_edited() && a.port.pending is .None)) || entered { a.apply_port() }
-            }
+        let help: str = if a.port.pending is .Some(port) { "Switching to port $port…" } else { "Port 0 picks a free port." }
+        ui.row(w: .Fill, gap: 8.0, align: .Baseline) { ui =>
+            // What was wrong with the last one doesn't say anything about what's typed now
+            if ui.text_field("Port", mut a.port.edit, titled: true, hint: "23313", limit: 5, helper: help.clone(), error: a.port.error.clone() ?? "", style: field_style(t, .Fill)) { a.port.error = .None }
+            let entered = ui.submitted()
+            if pill(mut ui, t, "Apply", off: !(a.port_edited() && a.port.pending is .None)) || entered { a.apply_port() }
         }
-        if a.port.error is .Some(error) { error_note(mut ui, t, error) } else if a.port.pending is .Some(port) { note(mut ui, t, "Switching to port $port…") } else { note(mut ui, t, "Port 0 picks a free port.") }
     }
 }
 
@@ -117,8 +100,8 @@ priv fn appearance(mut a: App, mut ui: sp.Ui, t: Theme) {
             let names: Vec<str> = [m.name() for m in THEMES]
             let now: u64 = 0
             for i in 0..THEMES.len { if THEMES[i] == a.settings.theme { now = i } }
-            if segments(mut ui, t, "Theme", now, names) is .Some(i) {
-                a.settings.theme = THEMES[i]
+            if ui.segmented("Theme", mut now, names) {
+                a.settings.theme = THEMES[now]
                 a.save_settings()
             }
         }
@@ -173,7 +156,7 @@ priv fn anchor_picker(mut a: App, mut ui: sp.Ui, t: Theme) {
     }
 }
 
-priv fn background_settings(mut a: App, mut ui: sp.Ui, room: f32, t: Theme) {
+priv fn background_settings(mut a: App, mut ui: sp.Ui, t: Theme) {
     section(mut ui, t, "Background") { ui =>
         image_row(mut a, mut ui, t)
         if a.settings.background_image.is_empty() {
@@ -187,13 +170,13 @@ priv fn background_settings(mut a: App, mut ui: sp.Ui, room: f32, t: Theme) {
             let names: Vec<str> = [f.1.clone() for f in FIT_CHOICES]
             let now: u64 = 0
             for i in 0..FIT_CHOICES.len { if FIT_CHOICES[i].0 == a.settings.image_fit { now = i } }
-            if segments(mut ui, t, "Fit", now, names) is .Some(i) {
-                a.settings.image_fit = FIT_CHOICES[i].0
+            if ui.segmented("Fit", mut now, names) {
+                a.settings.image_fit = FIT_CHOICES[now].0
                 a.save_settings()
             }
         }
         // Side by side when there's room for both
-        let beside = room >= 520.0
+        let beside = ui.laid().w - 44.0 >= 520.0
         ui.col(key: "sliders", flow: if beside { .Row } else { .Column }, w: .Fill, gap: if beside { 28.0 } else { 12.0 }) { ui =>
             let usual = Settings {}
             let zoom = zoom_along(a.settings.background_zoom)
@@ -210,7 +193,7 @@ priv fn background_settings(mut a: App, mut ui: sp.Ui, room: f32, t: Theme) {
             }
         }
         if toggle(mut ui, t, "Fade top and bottom", "Darkens the image behind the header and footer so they stay readable.", mut a.settings.background_vignette) { a.save_settings() }
-        fill_picker(mut a, mut ui, room, t)
+        fill_picker(mut a, mut ui, t)
     }
 }
 
@@ -262,18 +245,15 @@ priv fn image_row(mut a: App, mut ui: sp.Ui, t: Theme) {
     }
 }
 
-/// The preview the settings have, in a window.
-pub fn App.trial(a: App) -> Option<Trial> {
-    let .Some(image) = a.background.shown else { return .None }
-    .Some(Trial.new(settings_width(a.page.x).1, a.page, sp.vec2(image.size.x / a.scale, image.size.y / a.scale)))
-}
-
 /// Where the image sits, as a preview to place it on. Dragging the image moves it; dragging the pin picks the
 /// point that holds still when the window resizes, the image staying put; dragging the frame's corner tries the
 /// window at another size; and Ctrl + scroll zooms.
 priv fn placement(mut a: App, mut ui: sp.Ui, t: Theme) {
-    let .Some(stage) = a.trial() else { return }
+    if a.background.shown is .None { return }
     ui.col(key: "background-placement", w: .Fill, gap: 8.0) { ui =>
+        let own = if a.background.shown is .Some(image) { sp.vec2(image.size.x / a.scale, image.size.y / a.scale) } else { return }
+        // As wide as the sheet has room for
+        let stage = Trial.new(ui.laid().w, a.page, own)
         ui.stack(
             key: "background-stage", label: "Where the image sits in the window", role: .Slider, w: .Px(stage.size.x), h: .Px(stage.size.y), radius: 8.0, clip: true, bg: t.well, border: 1.0, border_color: t.line
             pressable: true, focusable: true, cursor: .Move, focus: ui.theme.ring_look()
@@ -342,19 +322,19 @@ priv fn staged_image(a: App, mut ui: sp.Ui, stage: Trial, t: Theme) {
 
 /// What fills the window around an image smaller than it: each choice as a tile showing the image with that fill
 /// around it.
-priv fn fill_picker(mut a: App, mut ui: sp.Ui, room: f32, t: Theme) {
+priv fn fill_picker(mut a: App, mut ui: sp.Ui, t: Theme) {
     if !a.background.is_shown() { return }
     let s = a.settings.clone()
     // Zoomed out, even a covering fit leaves room around the image
     let covers = (s.image_fit == .Cover || s.image_fit == .Fill) && s.background_zoom >= 1.0
-    let wide = (room - 24.0) / 4.0
-    // Taller as they widen, short of crowding out what follows
-    let high = std.f32.clamp(wide * 0.62, 58.0, 80.0)
     ui.col(key: "background-fill", w: .Fill, gap: 8.0, opacity: if covers { 0.55 } else { 1.0 }) { ui =>
         ui.col(gap: 2.0) { ui =>
             ui.text("Around the image", BODY.ink(t.text))
             note(mut ui, t, if covers { "Not visible at this fit. Try Fit, Shrink, Original, or zoom out." } else { "Fills the space around the image." })
         }
+        let wide = (ui.laid().w - 24.0) / 4.0
+        // Taller as they widen, short of crowding out what follows
+        let high = std.f32.clamp(wide * 0.62, 58.0, 80.0)
         let fill = s.background_fill
         ui.choices("Around the image", flow: .Grid, cols: 4, w: .Fill, gap: 8.0, gap_cross: 10.0) { ui =>
             for i in 0..FILLS.len {
@@ -379,15 +359,15 @@ priv fn fill_picker(mut a: App, mut ui: sp.Ui, room: f32, t: Theme) {
             a.settings.background_fill = fill
             a.save_settings()
         }
-        if fill == .Color && !covers { color_settings(mut a, mut ui, room, t) }
+        if fill == .Color && !covers { color_settings(mut a, mut ui, t) }
     }
 }
 
 /// The color around the image: picked on the picker, typed as a code, or one of the image's own edge colors, black,
 /// white or the window's own.
-priv fn color_settings(mut a: App, mut ui: sp.Ui, room: f32, t: Theme) {
+priv fn color_settings(mut a: App, mut ui: sp.Ui, t: Theme) {
     ui.col(key: "background-color", w: .Fill, pad_t: 6.0, gap: 12.0) { ui =>
-        if a.background.dropper { dropper(mut a, mut ui, room, t) }
+        if a.background.dropper { dropper(mut a, mut ui, t) }
         ui.row(w: .Fill, align: .Center) { ui =>
             ui.text("Color around the image", .{ w: .Fill, ..KIT_SMALL.ink(t.text) })
             let can_drop = a.background.shown is .Some(p) && p.sample is .Some(_)
@@ -402,11 +382,11 @@ priv fn color_settings(mut a: App, mut ui: sp.Ui, room: f32, t: Theme) {
 
 /// The image to pick a color from with the eyedropper, as wide as the sheet: pressing picks the color under the
 /// pointer, dragging picks as it goes, and letting go puts the eyedropper away.
-priv fn dropper(mut a: App, mut ui: sp.Ui, room: f32, t: Theme) {
+priv fn dropper(mut a: App, mut ui: sp.Ui, t: Theme) {
     let (picture, own) = if a.background.shown is .Some(image) { (image.image, image.size) } else { return }
-    let high = std.f32.min(room * own.y / own.x, 240.0)
-    let wide = high * own.x / own.y
     ui.col(key: "dropper", w: .Fill, gap: 6.0, align: .Center) { ui =>
+        let high = std.f32.min(ui.laid().w * own.y / own.x, 240.0)
+        let wide = high * own.x / own.y
         ui.stack(label: "Pick a color from the image", role: .Button, w: .Px(wide), h: .Px(high), radius: 6.0, clip: true, border: 2.0, border_color: t.accent, image: picture, fit: .Stretch, pressable: true, cursor: .Crosshair) { ui =>
             let at = ui.at()
             if ui.pressed() || ui.press_started() { a.pick_background_color(sp.vec2(std.f32.clamp(at.x / wide, 0.0, 1.0), std.f32.clamp(at.y / high, 0.0, 1.0))) }

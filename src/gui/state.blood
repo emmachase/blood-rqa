@@ -9,8 +9,6 @@ namespace rqa.gui
 priv const SECOND: u64 = 1_000_000_000
 /// A capture error that isn't repeated for this long has resolved itself
 pub const CAPTURE_ERROR_TTL: u64 = 15 * SECOND
-/// How long a notice stays up
-priv const NOTICE_TTL: u64 = 6 * SECOND
 /// How long the window can be off screen (in the tray, minimized) before the warp screen's art is let go
 /// of. Coming back sooner finds it all still there
 priv const HIDDEN_ART_FOR: u64 = 120 * SECOND
@@ -87,7 +85,10 @@ pub struct App {
     /// Why run on startup couldn't be changed
     pub run_on_start_error: Option<str>
     pub panel: Option<Panel>
+    /// To be put up when the window is next drawn
     pub notice: Option<Notice>
+    /// The file that the notice that's up can show in its folder
+    pub noticed: Option<str>
     pub log_level: std.log.Level
     /// The most recent log lines, kept current while the logs panel is open
     pub log_tail: Vec<str>
@@ -201,14 +202,11 @@ pub enum Panel { Settings, Logs }
 
 @derive(Eq)
 pub struct Notice {
-    /// Tells notices apart
-    pub id: u64
     pub title: str
-    pub detail: Option<str>
+    pub detail: str
     pub error: bool
     /// A file the notice can show in its folder
     pub file: Option<str>
-    pub until: u64
 }
 
 /// Where getting an account's data stands, which is what the window leads with
@@ -242,6 +240,7 @@ pub fn App.new(settings: Settings, clock: u64, now: i64) -> App {
         run_on_start_error: .None
         panel: .None
         notice: .None
+        noticed: .None
         log_level: .Info
         log_tail: []
         log_first: 0
@@ -287,17 +286,16 @@ fn App.order(mut a: App, move order: Order) { a.orders.push(move order) }
 pub fn App.save_settings(mut a: App) { a.order(.SaveSettings) }
 
 /// Puts up a notice that something went wrong
-pub fn App.notify_error(mut a: App, title: str, detail: str) { a.notify(title, .Some(detail.clone()), true, .None) }
+pub fn App.notify_error(mut a: App, title: str, detail: str) { a.notify(title, detail, true, .None) }
 
 /// Puts up a notice that something was done
-pub fn App.notify_info(mut a: App, title: str, detail: str) { a.notify(title, .Some(detail.clone()), false, .None) }
+pub fn App.notify_info(mut a: App, title: str, detail: str) { a.notify(title, detail, false, .None) }
 
 /// Puts up a notice that a file was saved at `path`, which it can show in its folder
-pub fn App.notify_saved(mut a: App, title: str, path: str) { a.notify(title, .Some(file_name(path)), false, .Some(path.clone())) }
+pub fn App.notify_saved(mut a: App, title: str, path: str) { a.notify(title, file_name(path), false, .Some(path.clone())) }
 
-fn App.notify(mut a: App, title: str, move detail: Option<str>, error: bool, move file: Option<str>) {
-    let id: u64 = if a.notice is .Some(n) { n.id + 1 } else { 0 }
-    a.notice = .Some(Notice { id, title: title.clone(), detail: move detail, error, file: move file, until: a.clock + NOTICE_TTL })
+fn App.notify(mut a: App, title: str, detail: str, error: bool, move file: Option<str>) {
+    a.notice = .Some(Notice { title: title.clone(), detail: detail.clone(), error, file: move file })
 }
 
 /// The name of the file at a path.
@@ -310,15 +308,6 @@ pub fn file_name(path: str) -> str {
 /// Drops what has timed out. True when that changed anything
 pub fn App.expire(mut a: App) -> bool {
     let changed = false
-    if a.notice is .Some(n) && n.until <= a.clock {
-        a.notice = .None
-        changed = true
-    }
-    // A picked ticket's shine has swept: it goes, so nothing of it lingers at rest
-    if a.warps.picked is .Some(p) && a.clock - p.at >= SHINE_FOR {
-        a.warps.picked = .None
-        changed = true
-    }
     if a.capture.error is .Some(e) && a.clock - e.at >= CAPTURE_ERROR_TTL {
         a.capture.error = .None
         changed = true
@@ -337,8 +326,6 @@ pub fn App.expire(mut a: App) -> bool {
 /// When [[App.expire]] next has something to drop.
 pub fn App.next_expiry(a: App) -> Option<u64> {
     let next: Option<u64> = .None
-    if a.notice is .Some(n) { next = sooner(next, n.until) }
-    if a.warps.picked is .Some(p) { next = sooner(next, p.at + SHINE_FOR) }
     if a.capture.error is .Some(e) { next = sooner(next, e.at + CAPTURE_ERROR_TTL) }
     if a.hidden_since is .Some(at) { next = sooner(next, at + HIDDEN_ART_FOR) }
     next

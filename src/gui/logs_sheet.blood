@@ -10,17 +10,18 @@ fn logs_sheet(mut a: App, mut ui: sp.Ui, t: Theme) {
             ui.row(w: .Fill, gap: 8.0, align: .Center, wrap: true) { ui =>
                 ui.text("Detail", GROUP.ink(t.muted))
                 let level: u64 = match a.log_level { .Debug => 1, .Trace => 2, _ => 0 }
-                if segments(mut ui, t, "Detail", level, ["Info", "Debug", "Trace"]) is .Some(i) {
-                    a.log_level = LEVELS[i]
-                    a.order(.SetLogLevel(LEVELS[i]))
+                if ui.segmented("Detail", mut level, ["Info", "Debug", "Trace"]) {
+                    a.log_level = LEVELS[level]
+                    a.order(.SetLogLevel(LEVELS[level]))
                 }
                 ui.block(w: .Fill)
                 if pill(mut ui, t, "Copy all") { a.order(.CopyLogs) }
                 if pill(mut ui, t, "Save…") { a.order(.Ask(.Logs)) }
             }
-            ui.list("log-lines", a.log_tail.len(), 16.0, vary: true, stick_end: true, first: a.log_first.to_i64(), row: .{ pad_b: 3.0 }, style: .{ w: .Fill, h: .Px(340.0), pad: 12.0, bg: t.well, border: 1.0, border_color: t.line }) { ui, i =>
+            ui.list("log-lines", a.log_tail.len(), 16.0, vary: true, stick_end: true, first: a.log_first.to_i64(), row: .{ pad_b: 3.0 }, style: .{ w: .Fill, h: .Px(340.0), pad: 12.0, bg: t.well, border: 1.0, border_color: t.line, selectable: true }) { ui, i =>
                 log_line(mut ui, a.log_tail[i], t)
             }
+            ui.copy_rows("log-lines") { i => a.log_tail[i].clone() }
             ui.text("Last $LOG_TAIL lines. Copy or save the full log for bug reports.", SMALL.ink(t.faint))
         }
     }) is .Some(_) { a.panel = .None }
@@ -34,7 +35,7 @@ priv fn log_line(mut ui: sp.Ui, line: str, t: Theme) {
     }
     // One that isn't a time and a level, as it is
     if !ink.is_set() {
-        ui.text(line, .{ w: .Fill, selectable: true, ..MONO.ink(t.muted) })
+        ui.text(line, .{ w: .Fill, ..MONO.ink(t.muted) })
         return
     }
     let (time, level) = (words[0].clone(), words[1].clone())
@@ -44,7 +45,7 @@ priv fn log_line(mut ui: sp.Ui, line: str, t: Theme) {
     let from = time.find("T") ?? time.len()
     if time.len() >= from + 9 { time = time[from + 1..from + 9].clone() }
     let gap = std.text.repeat(" ", 5 - std.num.min(level.len(), 5))
-    ui.rich(.{ w: .Fill, selectable: true, ..MONO.ink(t.text) }) { mut p =>
+    ui.rich(.{ w: .Fill, ..MONO.ink(t.text) }) { mut p =>
         p.text("$time  ", fg: t.faint)
         p.text("$level$gap  ", fg: ink)
         p.text(message)

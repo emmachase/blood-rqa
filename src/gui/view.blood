@@ -1,5 +1,5 @@
 /// Everything in the window, over what's behind it: the strip with the window's buttons, the main window or the warp
-/// screen, and the sheets and the notice over them.
+/// screen, the sheets over them and the notice over all.
 namespace rqa.gui
 
 pub const GITHUB_URL: str = "https://github.com/IceDynamix/reliquary-archiver"
@@ -24,8 +24,8 @@ pub fn view(mut a: App, mut ui: sp.Ui) needs { std.sys.Clock } {
         title_strip(mut ui, t)
         settings_sheet(mut a, mut ui, t)
         logs_sheet(mut a, mut ui, t)
-        notice_band(mut a, mut ui, t)
     }
+    show_notice(mut a, mut ui)
 }
 
 /// The strip along the top that the window is dragged by, in place of the system's title bar, a little darker than

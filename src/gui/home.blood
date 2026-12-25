@@ -11,11 +11,12 @@ const TITLE_STRIP: f32 = 28.0
 
 fn home(mut a: App, mut ui: sp.Ui, t: Theme) needs { std.sys.Clock } {
     let (across, down) = a.settings.card_anchor.cell()
-    ui.col(key: "home", w: .Fill, h: .Fill, pad: GUTTER, pad_t: TITLE_STRIP + GUTTER, gap: 14.0) { ui =>
+    ui.col(key: "home", w: .Fill, h: .Fill, pad_t: TITLE_STRIP + GUTTER, pad_b: GUTTER) { ui =>
         header(mut a, mut ui, t)
-        // The space between header and footer, with the plates placed in it as the settings say
-        ui.col(
-            key: "stage", w: .Fill, h: .Fill, min_h: 0.0, pad_t: 6.0
+        // The space between header and footer, with the plates placed in it as the settings say. They scroll where they
+        // don't fit. The room around them is for what sticks out of them, as it cuts off what's outside
+        ui.scroll(
+            key: "stage", w: .Fill, h: .Fill, min_h: 0.0, pad_x: GUTTER, pad_y: 20.0, fade_ends: 16.0
             align: match across { 0 => .Start, 1 => .Center, _ => .End }, justify: match down { 0 => .Start, 1 => .Center, _ => .End }
         ) { ui =>
             ui.col(key: "cards", w: .Fill, max_w: CARD_WIDTH, gap: 22.0, layout_motion: .Default) { ui =>
@@ -31,7 +32,7 @@ fn home(mut a: App, mut ui: sp.Ui, t: Theme) needs { std.sys.Clock } {
 }
 
 priv fn header(mut a: App, mut ui: sp.Ui, t: Theme) {
-    ui.row(key: "header", w: .Fill, align: .Center, gap: 8.0) { ui =>
+    ui.row(key: "header", w: .Fill, pad_x: GUTTER, align: .Center, gap: 8.0) { ui =>
         ui.row(w: .Fill, align: .Center, gap: 10.0) { ui =>
             tile(mut ui, 24.0, 31.0, face_up(t), ZHONG)
             ui.col(gap: 1.0) { ui =>
@@ -63,7 +64,7 @@ priv fn update_banner(mut a: App, mut ui: sp.Ui, t: Theme) {
 }
 
 priv fn footer(mut a: App, mut ui: sp.Ui, t: Theme) {
-    ui.row(key: "footer", w: .Fill, align: .Center, gap: 8.0) { ui =>
+    ui.row(key: "footer", w: .Fill, pad_x: GUTTER, align: .Center, gap: 8.0) { ui =>
         let label = if a.reading_file { "Reading capture file…" } else { "Open capture file" }
         if entry(mut ui, t, "open-capture-file", FOLDER, label, a.reading_file, "Load a Wireshark or pktmon capture") { a.order(.Ask(.CaptureFile)) }
         ui.block(w: .Fill)
@@ -85,24 +86,19 @@ priv fn entry(mut ui: sp.Ui, t: Theme, key: str, svg: str, label: str, off: bool
     }
 }
 
-/// What just happened, in a band across the bottom of the window.
-fn notice_band(mut a: App, mut ui: sp.Ui, t: Theme) {
-    let .Some(notice) = a.notice.clone() else { return }
-    ui.col(key: "notices", place: .Window, left: GUTTER, right: GUTTER, bottom: 64.0, z: 1500, align: .Start) { ui =>
-        ui.each(notice.id) { ui =>
-            ui.col(key: "notice", w: .Fill, max_w: CARD_WIDTH, role: .Status, enter: .{ opacity: 0.0, y: 14.0 }, exit: .{ opacity: 0.0, y: 8.0 }) { ui =>
-                plate(mut ui, t, .{ key: "band" }) { ui =>
-                    ui.row(w: .Fill, pad: 14.0, gap: 12.0, align: .Center) { ui =>
-                        if notice.error { glyph(mut ui, ALERT, 18.0, t.bad) } else { glyph(mut ui, CHECK, 18.0, t.good) }
-                        ui.col(w: .Fill, min_w: 0.0, gap: 2.0) { ui =>
-                            ui.text(notice.title, TITLE.ink(t.text))
-                            if notice.detail is .Some(detail) { ui.text(detail, SMALL.ink(t.muted)) }
-                        }
-                        if notice.file is .Some(file) { if pill(mut ui, t, "Show in folder") { a.order(.Reveal(file.clone())) } }
-                        if ring_button(mut ui, t, "dismiss-notice", CLOSE, "Dismiss") { a.notice = .None }
-                    }
-                }
-            }
-        }
+/// Says what just happened over the bottom of the window. A new notice takes the place of the one before.
+fn show_notice(mut a: App, mut ui: sp.Ui) {
+    ui.toast_place = .BottomLeft
+    ui.toast_pad = sp.Edges { l: GUTTER, t: TITLE_STRIP + GUTTER, r: GUTTER, b: 64.0 }
+    if std.mem.take(mut a.notice) is .Some(notice) {
+        a.noticed = notice.file.clone()
+        ui.toast(
+            notice.title, key: NOTICE, detail: notice.detail, tone: if notice.error { .Danger } else { .Good }, icon: if notice.error { ALERT } else { CHECK }
+            action: if notice.file is .Some(_) { "Show in folder" } else { "" }, secs: 6.0
+        )
     }
+    if ui.toast_pressed(NOTICE) && a.noticed is .Some(file) { a.order(.Reveal(file.clone())) }
 }
+
+/// The key of the notice's toast
+priv const NOTICE: str = "notice"

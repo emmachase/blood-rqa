@@ -41,7 +41,7 @@ blood build -o rqa.exe
 | `src/jxl/` | reads the warp art's JPEG XL |
 | `src/gen/` | generated: message layouts, keys, game data, fonts |
 
-the window is made with Spectrin. `state.blood` and `warp_state.blood` are what it knows, `view.blood` and the files it calls (`home`, `settings_sheet`, `warp_screen`, ...) declare what's on it from that, in `parts.blood`'s buttons, plates and switches. what a press asks of the rest of the app goes into `App.orders`, and `host.blood` runs the loop that carries those out.
+the window is made with Spectrin. `state.blood` and `warp_state.blood` are what it knows, `view.blood` and the files it calls (`home`, `settings_sheet`, `warp_screen`, ...) declare what's on it from that, in `parts.blood`'s buttons and plates and Spectrin's widgets. what a press asks of the rest of the app goes into `App.orders`, and `host.blood` runs the loop that carries those out. `window_tests.blood` clicks through all of it without a window.
 
 the only C is `native/crash.c`, which writes a crash log: Blood has no hook for a trap.
 
@@ -91,7 +91,13 @@ what it does differently from the Rust version, on purpose or because Blood can'
 - control packets and commands that are too short are errors rather than panics
 - https is Blood's own client: TLS 1.3 and IPv4 only, no system proxy, and Blood calls it early and unaudited
 - an update is checked against GitHub's sha-256 before it replaces anything
-- light theme switches have a light knob, the Rust version's fade to black
+- the home cards scroll when they don't fit, the Rust version's cover the footer
+- switches, the choices beside each other, the account picker and notices are Spectrin's own. a notice waits while it's pointed at, and can be swiped away
+- a setting is flipped by pressing anywhere on its row, and Enter saves from anywhere in the pity dialog
+- the port has its label above it, and says what's wrong right below
+- several log lines can be selected at once
+- the warp screen has dots for its pages, and in a wide window its history lists all the pulls it has (200), not 150
+- a picked ticket shines right away
 - hints in empty fields are a bit brighter
 - no `--snap`, `--scene` or test controller, `rqa.dev` and `sp` do what they're for
 

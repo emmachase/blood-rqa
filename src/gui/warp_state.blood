@@ -1,10 +1,6 @@
 /// The warp tracker's part of the window's state: what the warp database reports, and the warp screen's own.
 namespace rqa.gui
 
-/// How long a ticket picked on the warp screen's rail shines: the shine's sweep, and enough over that frames
-/// that take long (its art comes in at the same time) don't cut it short
-pub const SHINE_FOR: u64 = 1_000_000_000
-
 pub struct Warps {
     /// Why the database couldn't be opened
     pub unavailable: Option<str>
@@ -26,8 +22,6 @@ pub struct Warps {
     pub choose: Option<ProfilePick>
     /// The account picked on the warp screen, in place of the one logged in
     pub viewing: Option<u32>
-    /// The warp screen's account switcher is open
-    pub switcher_open: bool
     /// The warps popover is open
     pub funds_open: bool
     /// The account imports go into, as typed or picked. Filled in with the account shown, see
@@ -43,15 +37,10 @@ pub struct Warps {
     pub rosters: Map<u32, Roster>
     /// When this run started: pulls seen live since make up the session
     pub session_start: i64
-    /// The ticket last picked on the warp screen's rail, and when: its shine plays for a moment after
-    pub picked: Option<Picked>
     /// Warps whose art is held besides the one the screen shows: pointed at on the rail, so that picking them
     /// shows it at once. Let go of once the screen is left
     pub art_pools: Vec<rqa.warps.Pool>
 }
-
-@derive(Copy)
-pub struct Picked { pub pool: rqa.warps.Pool, pub at: u64 }
 
 /// The warp screen's views of a warp, one over the other: what its banner is and what the warps in hand buy,
 /// below it the whole history, and below that importing and exporting it
@@ -60,6 +49,9 @@ pub enum WarpPage { Banner, History, ImportExport }
 
 pub const PAGES: [WarpPage; 3] = [WarpPage.Banner, WarpPage.History, WarpPage.ImportExport]
 
+/// What a page is called where it's picked.
+pub fn WarpPage.name(p: WarpPage) -> str { match p { .Banner => "Banner", .History => "History", .ImportExport => "Import / Export" } }
+
 /// Where a page is among them, from the top.
 pub fn WarpPage.index(p: WarpPage) -> u64 { match p { .Banner => 0, .History => 1, .ImportExport => 2 } }
 
@@ -67,10 +59,9 @@ pub fn WarpPage.index(p: WarpPage) -> u64 { match p { .Banner => 0, .History => 
 /// button and the warp card's history do
 pub fn App.turn_page(mut a: App) { a.warps.page = if a.warps.page is .Banner { .History } else { .Banner } }
 
-/// Picks a warp on the warp screen's rail: it shows, and its ticket shines for a moment
+/// Picks a warp on the warp screen's rail
 pub fn App.pick_warp(mut a: App, pool: rqa.warps.Pool) {
     a.warps.pool = pool
-    a.warps.picked = .Some(Picked { pool, at: a.clock })
     a.order(.Preload)
 }
 
@@ -107,7 +98,6 @@ pub fn Warps.new(now: i64) -> Warps {
         link_edit: ""
         choose: .None
         viewing: .None
-        switcher_open: false
         funds_open: false
         import_uid: ""
         import_uid_for: .None
@@ -115,7 +105,6 @@ pub fn Warps.new(now: i64) -> Warps {
         featured: Map.new()
         rosters: Map.new()
         session_start: now
-        picked: .None
         art_pools: []
     }
 }
@@ -147,7 +136,11 @@ pub struct Editing {
 
 /// Why a correction can't be saved as it's typed.
 @derive(Eq)
-pub struct BadPity { pub text: str }
+pub struct BadPity {
+    pub text: str
+    /// It's what was typed for the 4 star counter, beside the 5 star one
+    pub four: bool = false
+}
 
 priv fn parse_number(text: str) -> Option<u32> {
     if text.is_empty() || text.len() > 9 { return .None }
@@ -186,7 +179,7 @@ pub fn Editing.correction(e: Editing) -> rqa.warps.Correction fails { BadPity } 
     } else {
         // After a pull, the counters count the pulls since: 0 straight after a 5 star
         c.pity5 = typed_pity(e.pity5, e.shown5, existing.pity5, hard - 1, true)?
-        c.pity4 = typed_pity(e.pity4, e.shown4, existing.pity4, 9, true)?
+        c.pity4 = typed_pity(e.pity4, e.shown4, existing.pity4, 9, true) catch { bad => fail BadPity { four: true, ..bad } }
         if e.guarantee5 is .Some(g) && (e.shown_guarantee != .Some(g) || existing.guarantee5 is .Some(_)) { c.guarantee5 = .Some(g) }
     }
     c
@@ -216,7 +209,6 @@ pub fn App.warp_accounts(a: App) -> Vec<u32> {
 /// Shows an account's warps on the warp screen
 pub fn App.view_warps_of(mut a: App, uid: u32) {
     a.warps.viewing = .Some(uid)
-    a.warps.switcher_open = false
     if !a.warps.summaries.contains(uid) { a.warp_command(.Show(uid)) }
     a.refill_import_uid()
     a.order(.Preload)
@@ -353,7 +345,6 @@ pub fn App.remove_mark(mut a: App, pool: rqa.warps.Pool, anchor: i64) {
 /// Closes what's open over the warp screen
 pub fn App.close_popovers(mut a: App) {
     a.warps.funds_open = false
-    a.warps.switcher_open = false
 }
 
 /// Removes the correction the sheet is for
@@ -452,7 +443,7 @@ pub fn App.warp_update(mut a: App, move update: rqa.warps.WarpUpdate) {
             a.warps.busy_job = if what is .Some(_) { .Some(job) } else { .None }
             a.warps.busy = move what
         }
-        .Notice(notice) => a.notify(notice.title(), notice.detail(), notice.is_error(), .None)
+        .Notice(notice) => a.notify(notice.title(), notice.detail() ?? "", notice.is_error(), .None)
         .ChooseProfile { path, uid, profiles } => {
             a.warps.choose = .Some(ProfilePick { path: move path, uid, profiles: move profiles })
             // The pick is on the warp screen's import and export page, under where backups are imported

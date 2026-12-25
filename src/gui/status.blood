@@ -143,6 +143,6 @@ priv fn account_picker(mut a: App, mut ui: sp.Ui, t: Theme) {
     for i in 0..a.accounts.len() { if a.selected is .Some(uid) && a.accounts[i].uid == uid { chosen = i } }
     ui.row(w: .Fill, gap: 10.0, align: .Center) { ui =>
         ui.text("Account", GROUP.ink(t.muted))
-        if segments(mut ui, t, "Accounts", chosen, names) is .Some(i) { a.select(a.accounts[i].uid) }
+        if ui.segmented("Accounts", mut chosen, names) { a.select(a.accounts[chosen].uid) }
     }
 }
