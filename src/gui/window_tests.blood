@@ -232,6 +232,24 @@ test "the account shown is picked with the pointer and the keyboard" {
     }
 }
 
+test "the import field has an arrow when a press opens its accounts" {
+    provide { std.sys.Clock.Live } {
+        // None known, only the one that's filled in, and two
+        for (scene, arrow) in [("warps-no-account-import", false), ("warp-import-export", false), ("warps-import-uid", true)] {
+            let k = bench(scene)
+            assert(k.ui.nodes.any({ n => n.style.key == "import-arrow" }) == arrow)
+            let _ = tell(mut k, "click 'textfield \"Import into UID\"'")
+            assert(shows(k, .Group, "Suggestions") == arrow)
+        }
+        // With something else in it the only one is worth offering again
+        let k = bench("warp-import-export")
+        let _ = tell(mut k, "type 'textfield \"Import into UID\"' 7 --replace")
+        assert(k.ui.nodes.any({ n => n.style.key == "import-arrow" }))
+        let _ = tell(mut k, "click 'textfield \"Import into UID\"'")
+        assert(shows(k, .Group, "Suggestions"))
+    }
+}
+
 test "the latest pulls are all there, down to what's before the first" {
     provide { std.sys.Clock.Live } {
         let k = bench("warp-history")

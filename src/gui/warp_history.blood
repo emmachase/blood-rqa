@@ -362,8 +362,10 @@ priv fn import_export(mut a: App, mut ui: sp.Ui, t: Theme) needs { std.sys.Clock
             ui.text(uid_note, SMALL.ink(if target is .None && typed { t.bad } else { t.muted }))
         }
         let uids: Vec<str> = ["$uid" for uid in a.warp_accounts()]
+        // The arrow is there when a press opens something: not when the only account is the one that's filled in
+        let opens = uids.len() > 1 || (uids.len() == 1 && uids[0] != a.warps.import_uid)
         let _ = ui.text_field_with("Import into UID", mut a.warps.import_uid, hint: "UID", style: field_style(t, .Px(IMPORT_UID_W))) { ui, end =>
-            if end == .After && !uids.is_empty() { glyph(mut ui, CHEVRON_DOWN, 14.0, t.text) }
+            if end == .After && opens { ui.icon(CHEVRON_DOWN, key: "import-arrow", label: " ", w: .Px(14.0), h: .Px(14.0), fg: t.text) }
         }
         if !uids.is_empty() { let _ = ui.suggest(ui.field_id("Import into UID"), mut a.warps.import_uid, uids, opens: .Pressed) }
     }
