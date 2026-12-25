@@ -731,8 +731,8 @@ priv fn targets(a: App, mut ui: sp.Ui, stats: rqa.warps.PoolStats, s: WarpShown,
         ui.row(key: "copies", w: .Fill, align: .Start) { ui =>
             for copy in 1..most + 1 {
                 if copy > 1 {
-                    // It reaches up to the medallions either side
-                    ui.stack(w: .Fill, h: .Px(size)) { ui => ui.block(place: .Absolute, left: -4.0, right: -4.0, top: size / 2.0 - 1.5, h: .Px(3.0), radius: 1.5, bg: if copy <= have { t.gold } else { t.text.alpha(0.14) }, z: -1) }
+                    // It reaches up to the medallions either side, and under them
+                    ui.stack(w: .Fill, h: .Px(size), z: -1) { ui => ui.block(place: .Absolute, left: -4.0, right: -4.0, top: size / 2.0 - 1.5, h: .Px(3.0), radius: 1.5, bg: if copy <= have { t.gold } else { t.text.alpha(0.14) }) }
                 }
                 let level = s.pool.copy_level(copy)
                 let next: Option<u64> = if copy > have && copy - have <= count { .Some((copy - have - 1).to_u64()) } else { .None }
